@@ -29,6 +29,7 @@ export class OrchestratorController {
     this.planNudgeAfterSteps = planNudgeAfterSteps
     this.executorNudgeAfterSteps = executorNudgeAfterSteps
     this.runtime = new Map()
+    this._agents = new Map()
   }
 
   _runtimeFor(sessionId) {
@@ -46,6 +47,11 @@ export class OrchestratorController {
         executorStepsInTurn: 0,
         hadHandbackInTurn: false,
         toolErrorsInTurn: 0,
+        consecutiveToolErrors: 0,
+        lastToolErrorSnippet: '',
+        hadAutoFailoverInTurn: false,
+        hadExecutedInTurn: false,
+        turnOutcomeRecorded: false,
         lastBilledInput: 0,
         compactedBeforeReturn: false,
       }
@@ -92,8 +98,12 @@ export class OrchestratorController {
         reviewEverySteps: effective.reviewEverySteps,
         enforceReadOnlyInPlan: effective.enforceReadOnlyInPlan,
         compactBeforePlannerTokens: effective.compactBeforePlannerTokens,
+        failoverConsecutiveErrors: effective.failoverConsecutiveErrors,
         executorStepsSinceReview: s.executorStepsSinceReview,
         totalHandoffs: s.totalHandoffs,
+        completedTurns: s.completedTurns || 0,
+        firstPassTurns: s.firstPassTurns || 0,
+        autoFailoverCount: s.autoFailoverCount || 0,
         updatedAt: s.updatedAt,
         historyCount: s.history.length,
         history: s.history.slice(),
@@ -128,6 +138,7 @@ export class OrchestratorController {
   onAgentCreated(agent) {
     if (!agent) return
     const sessionId = agent.id
+    this._agents.set(sessionId, agent)
     const state = this.store.ensureSession(sessionId)
     this._runtimeFor(sessionId)
     const effective = this.store.getEffective(sessionId)
@@ -140,6 +151,7 @@ export class OrchestratorController {
 
   onAgentDisposed(agent) {
     if (!agent) return
+    this._agents.delete(agent.id)
     this.clearRuntime(agent.id)
   }
 
@@ -167,6 +179,11 @@ export class OrchestratorController {
     rt.executorStepsInTurn = 0
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
+    rt.consecutiveToolErrors = 0
+    rt.lastToolErrorSnippet = ''
+    rt.hadAutoFailoverInTurn = false
+    rt.hadExecutedInTurn = false
+    rt.turnOutcomeRecorded = false
     rt.compactedBeforeReturn = false
 
     if (wasExecuting) {
@@ -323,8 +340,51 @@ export class OrchestratorController {
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
-      if (state?.phase === 'executing' && (event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)) {
-        rt.toolErrorsInTurn += 1
+      if (state?.phase === 'executing') {
+        const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
+        if (isErr) {
+          rt.toolErrorsInTurn += 1
+          rt.consecutiveToolErrors += 1
+          const rawErr = event.data?.error
+            || event.data?.message?.content?.[0]?.text
+            || event.data?.result?.error
+            || ''
+          rt.lastToolErrorSnippet = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 180)
+          const effective = this.store.getEffective(sessionId)
+          const maxErr = effective.failoverConsecutiveErrors || 0
+          if (maxErr > 0 && rt.consecutiveToolErrors >= maxErr) {
+            state.phase = 'planning'
+            state.executorStepsSinceReview = 0
+            state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
+            state.updatedAt = Date.now()
+            rt.hadAutoFailoverInTurn = true
+            rt.consecutiveToolErrors = 0
+            rt.scheduledReviewAfterStep = null
+            rt.planningStepsInPhase = 0
+            rt.pendingPhaseAnchor = false
+            rt.pendingReview = {
+              kind: 'error_failover',
+              errors: maxErr,
+              detail: rt.lastToolErrorSnippet,
+            }
+            this.store.pushHistory(sessionId, {
+              type: 'error_failover',
+              fromModel: formatRoute(effective.executor),
+              toModel: formatRoute(effective.planner),
+              summary: `Auto-failover after ${maxErr} consecutive tool errors`,
+              ...(rt.lastToolErrorSnippet ? { reason: rt.lastToolErrorSnippet } : {}),
+            })
+            const liveAgent = this._agents.get(sessionId)
+            const plannerSel = toModelSelection(effective.planner)
+            if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
+              liveAgent.model.select(plannerSel)
+            }
+            this.store.scheduleSave()
+            return
+          }
+        } else {
+          rt.consecutiveToolErrors = 0
+        }
       }
       if (callId && rt.askQuestionCallId && callId === rt.askQuestionCallId) {
         rt.askQuestionCallId = null
@@ -382,6 +442,20 @@ export class OrchestratorController {
     return false
   }
 
+  _recordTurnOutcome(state, rt) {
+    if (!rt.hadExecutedInTurn || rt.turnOutcomeRecorded) return
+    state.completedTurns = (state.completedTurns || 0) + 1
+    const cleanFirstPass = !rt.hadHandbackInTurn
+      && !rt.hadAutoFailoverInTurn
+      && state.handoffsInTurn === 1
+      && rt.toolErrorsInTurn === 0
+    if (cleanFirstPass) {
+      state.firstPassTurns = (state.firstPassTurns || 0) + 1
+    }
+    rt.turnOutcomeRecorded = true
+    rt.hadExecutedInTurn = false
+  }
+
   /**
    * Fires when the turn is about to close (no live tool calls, no nextStep input).
    * If in Execution phase and finalReview policy triggers, steer the turn into a Planner review step.
@@ -405,8 +479,11 @@ export class OrchestratorController {
     if (state.phase !== 'executing') {
       if (rt.pendingReview?.kind === 'scheduled_checkpoint') {
         rt.pendingReview = null
+        this._recordTurnOutcome(state, rt)
         rt.hadHandbackInTurn = false
         rt.toolErrorsInTurn = 0
+        rt.consecutiveToolErrors = 0
+        rt.hadAutoFailoverInTurn = false
         if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
           rt.activeReviewKind = 'final_review'
           this.store.pushHistory(sessionId, {
@@ -423,7 +500,11 @@ export class OrchestratorController {
           }))
         } else {
           rt.activeReviewKind = null
+          this.store.scheduleSave()
         }
+      } else {
+        this._recordTurnOutcome(state, rt)
+        this.store.scheduleSave()
       }
       return
     }
@@ -446,6 +527,7 @@ export class OrchestratorController {
       return
     }
 
+    this._recordTurnOutcome(state, rt)
     state.executorStepsSinceReview = 0
     state.phase = 'planning'
     state.updatedAt = Date.now()
@@ -457,6 +539,8 @@ export class OrchestratorController {
     rt.executorStepsInTurn = 0
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
+    rt.consecutiveToolErrors = 0
+    rt.hadAutoFailoverInTurn = false
     rt.compactedBeforeReturn = false
 
     if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
@@ -604,6 +688,19 @@ export class OrchestratorController {
       || firstHeading(planText)
       || 'Execution plan'
 
+    const normFiles = Array.isArray(args?.targetFiles)
+      ? args.targetFiles.map((f) => String(f || '').trim()).filter(Boolean)
+      : []
+    const normVerify = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
+    const normReplan = Array.isArray(args?.replanIf)
+      ? args.replanIf.map((r) => String(r || '').trim()).filter(Boolean)
+      : []
+    const sections = [planText]
+    if (normFiles.length > 0) sections.push(`Target files:\n${normFiles.map((f) => `- ${f}`).join('\n')}`)
+    if (normVerify) sections.push(`Verify:\n\`${normVerify}\``)
+    if (normReplan.length > 0) sections.push(`Re-plan if:\n${normReplan.map((r) => `- ${r}`).join('\n')}`)
+    const enrichedPlan = sections.join('\n\n')
+
     const rt = this._runtimeFor(sessionId)
     rt.pendingReview = null
     rt.activeReviewKind = null
@@ -614,9 +711,13 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.compactedBeforeReturn = false
+    rt.consecutiveToolErrors = 0
+    rt.lastToolErrorSnippet = ''
+    rt.hadExecutedInTurn = true
+    rt.turnOutcomeRecorded = false
 
     state.phase = 'executing'
-    state.activePlan = planText
+    state.activePlan = enrichedPlan
     state.activePlanSummary = summary
     state.executorStepsSinceReview = 0
     state.handoffsInTurn += 1
@@ -639,6 +740,9 @@ export class OrchestratorController {
       handedOff: true,
       executor: formatRoute(effective.executor),
       summary,
+      ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
+      ...(normVerify ? { verifyCommand: normVerify } : {}),
+      ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
     }
   }
 

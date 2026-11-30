@@ -174,13 +174,15 @@ export function buildProtocolSection({ effective }) {
       ? '- All shell tools blocked in Planning.'
       : '',
     `- Subagents: set \`provider: "${execProv}"\`, \`model: "${execModel}"\` for scans/reviews.`,
-    `- Plan: small task → 5–10 bullets; milestone → structured spec (files, contracts/formulas, verify/rollback cmds, \`Re-plan if:\`), **no full code**. Call \`${HANDOFF_TOOL}({ summary, plan })\`.`,
+    `- Plan: small task → 5–10 bullets; milestone → structured spec (pass \`targetFiles\`, \`verifyCommand\`, \`replanIf\` alongside \`plan\`), **no full code**. Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf })\`.`,
     '',
     `### Execution (Executor: ${executorLabel})`,
     '- Batch independent `read`/`read_image`/`grep`/`edit` in parallel & chain shell checks with `&&` (no 1-call loops); prefer `edit`/`write` over heredocs; cap screenshot polish to 1–2 batched passes.',
     '- Avoid premature `compress` (keep active plan intact).',
     `- **On verification pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
-    `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verification fails 2×, or \`Re-plan if:\` hits.`,
+    effective.failoverConsecutiveErrors > 0
+      ? `- Call \`${HANDBACK_TOOL}({ reason, report })\` if blocked or \`Re-plan if:\` hits (auto-failover triggers after ${effective.failoverConsecutiveErrors} consecutive tool errors).`
+      : `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verification fails 2×, or \`Re-plan if:\` hits.`,
     '',
     '### Review (`[plan review]` back on Planner)',
     '- Read existing outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
@@ -294,6 +296,11 @@ export function buildReviewNotice(kind, info = {}) {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
     summary = 'Final plan review before closing turn'
     text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.`
+  } else if (kind === 'error_failover') {
+    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    const errCount = info.errors ?? 3
+    summary = `Auto-failover after ${errCount} consecutive Executor tool errors`
+    text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause and either revise the plan and call ${HANDOFF_TOOL}, or explain the blocker directly.`
   } else if (kind === 'user_interrupt') {
     summary = 'User input interrupted execution; returned to Planner'
     text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or call ${HANDOFF_TOOL} with a concise updated plan.`

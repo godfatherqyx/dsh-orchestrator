@@ -142,7 +142,21 @@ export default class OrchestratorService extends Service {
         plan: {
           type: 'string',
           required: true,
-          description: 'Concise bullets for small tasks or structured milestone spec (target files, key interfaces/formulas, edge cases, verification/rollback commands, Re-plan if triggers). Never paste full function bodies, scripts, or test files—leave coding and builds to the Executor.',
+          description: 'Concise bullets for small tasks or structured milestone spec (never paste full function bodies—leave coding and builds to the Executor).',
+        },
+        targetFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of target file paths the Executor should read/modify.',
+        },
+        verifyCommand: {
+          type: 'string',
+          description: 'Optional exact command to verify completion (e.g. "npm test && npm run build").',
+        },
+        replanIf: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional explicit triggers requiring Executor to hand control back to Planner.',
         },
       },
       output: {
@@ -153,22 +167,38 @@ export default class OrchestratorService extends Service {
             handedOff: { type: 'boolean', required: true },
             executor: { type: 'string', required: true },
             summary: { type: 'string', required: true },
+            targetFiles: { type: 'array', items: { type: 'string' } },
+            verifyCommand: { type: 'string' },
+            replanIf: { type: 'array', items: { type: 'string' } },
           },
         },
-        render: (_args, res) => [{
-          type: 'text',
-          text: res.handedOff
-            ? `[orchestrator: phase -> executing] Plan handed off to Executor (${res.executor}): ${res.summary}. Begin carrying out the plan in batches from the next step. File tools (edit/write) are FULLY UNLOCKED in Execution phase — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
-            : `Handoff paused (${res.summary}); remaining in Planning phase.`,
-        }],
+        render: (_args, res) => {
+          const extras = []
+          if (Array.isArray(res.targetFiles) && res.targetFiles.length > 0) extras.push(`Target files: ${res.targetFiles.join(', ')}`)
+          if (res.verifyCommand) extras.push(`Verify: ${res.verifyCommand}`)
+          if (Array.isArray(res.replanIf) && res.replanIf.length > 0) extras.push(`Re-plan if: ${res.replanIf.join('; ')}`)
+          const extraText = extras.length > 0 ? `\n${extras.join('\n')}` : ''
+          return [{
+            type: 'text',
+            text: res.handedOff
+              ? `[orchestrator: phase -> executing] Plan handed off to Executor (${res.executor}): ${res.summary}.${extraText}\nBegin carrying out the plan in batches from the next step. File tools (edit/write) are FULLY UNLOCKED in Execution phase — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
+              : `Handoff paused (${res.summary}); remaining in Planning phase.`,
+          }]
+        },
       },
       execute: (args, exec) => this.controller.executeHandoff(args, exec),
-      presentCall: (args) => ({
-        card: 'generic',
-        title: args.summary || 'Orchestrator Plan Handoff',
-        kind: 'other',
-        content: [{ type: 'text', text: args.plan }],
-      }),
+      presentCall: (args) => {
+        const parts = [args.plan]
+        if (Array.isArray(args.targetFiles) && args.targetFiles.length > 0) parts.push(`\nTarget files:\n${args.targetFiles.map((f) => `- ${f}`).join('\n')}`)
+        if (args.verifyCommand) parts.push(`\nVerify: \`${args.verifyCommand}\``)
+        if (Array.isArray(args.replanIf) && args.replanIf.length > 0) parts.push(`\nRe-plan if:\n${args.replanIf.map((r) => `- ${r}`).join('\n')}`)
+        return {
+          card: 'generic',
+          title: args.summary || 'Orchestrator Plan Handoff',
+          kind: 'other',
+          content: [{ type: 'text', text: parts.join('\n') }],
+        }
+      },
       presentResult: (_args, result) => ({
         card: 'generic',
         title: 'Handoff to Executor',
@@ -284,6 +314,9 @@ export default class OrchestratorService extends Service {
     let aggSwitchBilled = 0
     let aggSwitchRead = 0
     let aggSwitchUncached = 0
+    let totalCompletedTurns = 0
+    let totalFirstPassTurns = 0
+    let totalAutoFailovers = 0
 
     const sessions = rawSessions.map((s) => {
       const tel = telMap.get(s.sessionId) || null
@@ -291,6 +324,12 @@ export default class OrchestratorService extends Service {
       const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0)))
       const savings = steps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
       const cacheMetrics = steps.length > 0 ? analyzeCacheTelemetry(steps) : null
+
+      if (isOrchestrated && (steps.length > 0 || (s.completedTurns || 0) > 0)) {
+        totalCompletedTurns += s.completedTurns || 0
+        totalFirstPassTurns += s.firstPassTurns || 0
+        totalAutoFailovers += s.autoFailoverCount || 0
+      }
 
       if (isOrchestrated && steps.length > 0) {
         orchestratedCount += 1
@@ -343,6 +382,7 @@ export default class OrchestratorService extends Service {
     })
 
     const impactSummary = summarizeSteps(orchestratedSteps)
+    const firstPassRate = totalCompletedTurns > 0 ? totalFirstPassTurns / totalCompletedTurns : null
     const impact = {
       sessionCount: orchestratedCount,
       pricedSessionCount,
@@ -354,6 +394,11 @@ export default class OrchestratorService extends Service {
       switchHitRate: aggSwitchBilled > 0 ? aggSwitchRead / aggSwitchBilled : null,
       switchUncachedTokens: aggSwitchUncached,
       switchTaxUsd: pricedSessionCount > 0 ? totalSwitchTaxUsd : null,
+      completedTurns: totalCompletedTurns,
+      firstPassTurns: totalFirstPassTurns,
+      firstPassRate,
+      autoFailoverCount: totalAutoFailovers,
+      lowFirstPassWarning: totalCompletedTurns >= 3 && firstPassRate !== null && firstPassRate < 0.70,
       stepOffloadRate: impactSummary.stepCount > 0 ? impactSummary.byRole.executor.stepCount / impactSummary.stepCount : null,
       actualUsd: totalActualUsd,
       actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd },

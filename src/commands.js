@@ -23,6 +23,7 @@ function renderStatus(controller, sessionId) {
     `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
     `- Final review: ${eff.finalReview}`,
     `- Pre-return compact: ${eff.compactBeforePlannerTokens > 0 ? `>= ${Math.round(eff.compactBeforePlannerTokens / 1000)}K on Executor` : 'off'}`,
+    `- Error failover: ${eff.failoverConsecutiveErrors > 0 ? `after ${eff.failoverConsecutiveErrors} consecutive errors` : 'off'}`,
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
   ]
@@ -46,6 +47,7 @@ function renderHelp() {
     '  review <N|off>                     Review after every N executor steps',
     '  final-review <smart|always|off>   Control final review when Executor finishes',
     '  compact <120k|off>                 Compact on Executor before Planner when context >= threshold',
+    '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
@@ -232,6 +234,20 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       text: eff.compactBeforePlannerTokens > 0
         ? `Pre-return compact set to >= ${Math.round(eff.compactBeforePlannerTokens / 1000)}K tokens on Executor.`
         : 'Pre-return compact turned off.',
+    }
+  }
+
+  if (sub === 'failover') {
+    const raw = (tokens[1] || '').toLowerCase()
+    if (!raw) return { kind: 'error', text: 'Usage: /orchestrator failover <N|off> (0..10)' }
+    const n = raw === 'off' || raw === '0' ? 0 : Number.parseInt(raw, 10)
+    if (!Number.isFinite(n) || n < 0 || n > 10) {
+      return { kind: 'error', text: 'Failover threshold must be 0..10 or "off".' }
+    }
+    store.updateSession(sessionId, { failoverConsecutiveErrors: n })
+    return {
+      kind: 'success',
+      text: n === 0 ? 'Consecutive error auto-failover turned off.' : `Auto-failover set to ${n} consecutive tool errors.`,
     }
   }
 

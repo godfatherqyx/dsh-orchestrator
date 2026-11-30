@@ -549,3 +549,75 @@ test('pre-return compact & pacing: Executor compacts once when context >= thresh
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.3.0 fast-failover, first-pass accounting, structured handoff, and /orchestrator failover', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-v03-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 0,
+      finalReview: 'off',
+      failoverConsecutiveErrors: 3,
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-failover')
+    controller.onAgentCreated(agent)
+
+    // 1. Clean 1-handoff turn -> completedTurns=1, firstPassTurns=1
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    const handoffRes = await controller.executeHandoff({
+      summary: 'Structured task',
+      plan: '- Step 1\n- Step 2',
+      targetFiles: ['src/a.js', 'src/b.js'],
+      verifyCommand: 'npm test',
+      replanIf: ['tests fail twice'],
+    }, { agent, callId: 'hf-s1', signal: new AbortController().signal })
+    assert.equal(handoffRes.handedOff, true)
+    assert.deepEqual(handoffRes.targetFiles, ['src/a.js', 'src/b.js'])
+    assert.match(store.getSession('sess-failover').activePlan, /Target files:/)
+    assert.match(store.getSession('sess-failover').activePlan, /Verify:\n`npm test`/)
+    assert.match(store.getSession('sess-failover').activePlan, /Re-plan if:/)
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession('sess-failover').completedTurns, 1)
+    assert.equal(store.getSession('sess-failover').firstPassTurns, 1)
+
+    // 2. 2 errors + 1 success resets consecutive counter (no failover); then 3 consecutive errors triggers auto-failover
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Failover test', plan: '- Run' }, { agent, callId: 'hf-s2', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'err1', message: { toolCallId: 'e1' } } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'err2', message: { toolCallId: 'e2' } } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: false, message: { toolCallId: 'ok1' } } })
+    assert.equal(store.getSession('sess-failover').phase, 'executing')
+
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'boom-1', message: { toolCallId: 'f1' } } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'boom-2', message: { toolCallId: 'f2' } } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'boom-3', message: { toolCallId: 'f3' } } })
+
+    const st = store.getSession('sess-failover')
+    assert.equal(st.phase, 'planning')
+    assert.equal(st.autoFailoverCount, 1)
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(controller._runtimeFor('sess-failover').pendingReview?.kind, 'error_failover')
+
+    controller.onTurnStopping({ agent })
+    assert.equal(st.completedTurns, 2)
+    assert.equal(st.firstPassTurns, 1)
+
+    // 3. /orchestrator failover command
+    const f4 = await handleOrchestratorCommand({ agent, rawInput: 'failover 4', controller, store, llm })
+    assert.equal(f4.kind, 'success')
+    assert.equal(store.getEffective('sess-failover').failoverConsecutiveErrors, 4)
+    const fOff = await handleOrchestratorCommand({ agent, rawInput: 'failover off', controller, store, llm })
+    assert.equal(fOff.kind, 'success')
+    assert.equal(store.getEffective('sess-failover').failoverConsecutiveErrors, 0)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

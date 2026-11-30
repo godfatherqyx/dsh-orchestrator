@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { fetchModelCatalog } from '../src/catalog.js'
-import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, resolveModelPricing } from '../src/pricing.js'
+import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, evaluatePairEconomics, resolveModelPricing } from '../src/pricing.js'
 import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from '../src/telemetry.js'
 
 test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, contextWindow, and modalities', async () => {
@@ -168,6 +168,31 @@ test('pricing: model-bound official rates, free promos, long-context tiers, and 
   ], { 'openai/gpt-6.2-sol': { input: 5.0, cacheRead: 0.5, cacheWrite: 5.0, output: 20.0 } })
   assert.ok(Math.abs(overridden.totalUsd - 5.0) < 1e-9)
   assert.deepEqual(overridden.unpricedModels, ['unknown-vendor/mystic-model'])
+
+  // Pair economics: free, >=8x optimal, 3..8x moderate, <3x weak, same-model effort tier
+  const ecoFree = evaluatePairEconomics({ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'workbuddy', model: 'hy4flash-free' })
+  assert.equal(ecoFree.matched, true)
+  assert.equal(ecoFree.tier, 'optimal')
+  assert.equal(ecoFree.breakEvenSteps, 1)
+
+  const ecoMod = evaluatePairEconomics({ provider: 'anthropic', model: 'claude-opus-4-6' }, { provider: 'qwen-token-plan-cn', model: 'qwen3-coder-plus' })
+  assert.equal(ecoMod.tier, 'moderate')
+  assert.ok(ecoMod.blendedRatio >= 3 && ecoMod.blendedRatio < 8)
+
+  const ecoOpt = evaluatePairEconomics({ provider: 'anthropic', model: 'claude-opus-4-6' }, { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' })
+  assert.equal(ecoOpt.tier, 'optimal')
+  assert.ok(ecoOpt.blendedRatio >= 8)
+
+  const ecoWeak = evaluatePairEconomics({ provider: 'openai', model: 'gpt-5.3' }, { provider: 'qwen-token-plan-cn', model: 'qwen3-max' })
+  assert.equal(ecoWeak.tier, 'weak')
+  assert.ok(ecoWeak.blendedRatio < 3)
+
+  const ecoEffort = evaluatePairEconomics(
+    { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high' },
+    { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'low' },
+  )
+  assert.equal(ecoEffort.mode, 'effort-tier')
+  assert.equal(ecoEffort.tier, 'optimal')
 })
 
 test('package & RPC contract: index.js REMOTE_METHODS matches client.js and package.json uses dsh-orchestrator', async () => {

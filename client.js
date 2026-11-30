@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
       'policy.finalAlways': 'Always',
       'policy.finalOff': 'Off',
       'policy.compactBeforePlanner': 'Pre-return compact on Executor before Planner (K tokens, 0 = off; cuts Planner cold-start cacheWrite)',
+      'policy.failover': 'Auto-failover to Planner after N consecutive Executor tool errors (0 = off)',
       'policy.readOnly': 'Read-only guard during Planning phase (blocks file edits & mutating shell commands)',
       'policy.blockShell': 'Block all shell tools during Planning phase (including read-only)',
       'policy.requireApproval': 'Ask user approval before handing off to Executor',
@@ -74,6 +75,12 @@ window.__ModuleLoader__.load({
       'impact.offload': 'Executor Offload',
       'impact.cacheHit': 'Overall Cache Hit',
       'impact.sessionsCount': 'Orchestrated Sessions',
+      'impact.lowFirstPassWarn': 'First-pass rate is below 70% — rework may erode savings. Consider upgrading Executor or tightening handoff specs.',
+      'pair.effortTier': 'Same model, tiered thinking effort · ~1 step break-even',
+      'pair.freeExec': 'Free Executor · 1 step break-even (optimal)',
+      'pair.optimal': 'Price gap {ratio}× · ~{steps} step(s) break-even at 100K ctx',
+      'pair.moderate': 'Price gap {ratio}× · ~{steps} step(s) break-even (watch rework)',
+      'pair.weak': 'Price gap {ratio}× (<3×) — API savings may be thin after switch tax',
       'impact.costCard': 'Cost Quantification (Counterfactual Planner-Only vs Actual)',
       'impact.plannerOnly': 'If Planner-Only',
       'impact.actualCost': 'Actual Orchestrated',
@@ -156,6 +163,7 @@ window.__ModuleLoader__.load({
       'policy.finalAlways': '每轮必审',
       'policy.finalOff': '关闭',
       'policy.compactBeforePlanner': '收尾切回 Planner 前由 Executor 预压缩阈值（K tokens，0 = 关闭；大幅降低贵模型开局 cacheWrite）',
+      'policy.failover': 'Executor 连续工具报错 N 次后自动熔断切回 Planner（0 = 关闭）',
       'policy.readOnly': '规划阶段启用只读守卫（同时拦截改文件工具及带写/部署副作用的 Shell 命令）',
       'policy.blockShell': '规划阶段完全禁止所有 Shell 命令（含只读查询）',
       'policy.requireApproval': '交接给执行模型前弹出用户确认',
@@ -171,6 +179,12 @@ window.__ModuleLoader__.load({
       'impact.offload': '执行卸载率',
       'impact.cacheHit': '全量缓存命中率',
       'impact.sessionsCount': '已编排会话',
+      'impact.lowFirstPassWarn': 'Executor 首过率低于 70%，返工成本可能吞噬价差收益；建议升级 Executor 档位或收紧交接契约。',
+      'pair.effortTier': '同模型思考强度分层 · 约 1 步回本',
+      'pair.freeExec': '免费 Executor · 1 步回本（极佳）',
+      'pair.optimal': '价差 {ratio}× · 100K 上下文约 {steps} 步回本',
+      'pair.moderate': '价差 {ratio}× · 100K 上下文约 {steps} 步回本（注意控制返工）',
+      'pair.weak': '价差仅 {ratio}×（<3×）— 按量 API 扣税后收益偏薄，建议换更快/更低价执行模型',
       'impact.costCard': '成本量化对比（假设全程高阶模型 vs 实际双模型编排）',
       'impact.plannerOnly': '若全程使用 Planner',
       'impact.actualCost': '实际双模型编排',
@@ -223,6 +237,57 @@ window.__ModuleLoader__.load({
     function shortModelName(route) {
       if (!route || !route.model) return ''
       return route.model
+    }
+
+    function computeClientPairEconomics(planner, executor, catalog) {
+      if (!planner?.model || !executor?.model) return null
+      const pk = routeKey(planner)
+      const ek = routeKey(executor)
+      if (pk && ek && pk === ek && planner.reasoningEffort && executor.reasoningEffort && planner.reasoningEffort !== executor.reasoningEffort) {
+        return { mode: 'effort-tier', tier: 'optimal', breakEvenSteps: 1 }
+      }
+      const pp = resolveClientPricing(planner.provider, planner.model, catalog)
+      const ep = resolveClientPricing(executor.provider, executor.model, catalog)
+      if (!pp.matched || !ep.matched) return null
+      if (ep.isFree) return { mode: 'model-tier', tier: 'optimal', isFreeExecutor: true, breakEvenSteps: 1 }
+      const inRatio = ep.input > 0 ? pp.input / ep.input : 1
+      const outRatio = ep.output > 0 ? pp.output / ep.output : 1
+      const ratio = 0.6 * outRatio + 0.4 * inRatio
+      const ctx = 100000
+      const coldUsd = (ctx * (ep.input || 0)) / 1_000_000
+      const steadyP = ((ctx * 0.95 * (pp.cacheRead || 0)) + (ctx * 0.05 * (pp.input || 0)) + (600 * (pp.output || 0))) / 1_000_000
+      const steadyE = ((ctx * 0.95 * (ep.cacheRead || 0)) + (ctx * 0.05 * (ep.input || 0)) + (600 * (ep.output || 0))) / 1_000_000
+      const savePerStep = steadyP - steadyE
+      const breakEvenSteps = savePerStep > 0 ? Math.max(1, Math.ceil(coldUsd / savePerStep)) : null
+      const tier = ratio >= 8 ? 'optimal' : (ratio >= 3 ? 'moderate' : 'weak')
+      return { mode: 'model-tier', tier, ratio, breakEvenSteps }
+    }
+
+    function PairEconomicsBadge({ planner, executor, catalog, t }) {
+      const eco = useMemo(() => computeClientPairEconomics(planner, executor, catalog), [planner, executor, catalog])
+      if (!eco) return null
+      let text = ''
+      let cls = 'exec'
+      if (eco.mode === 'effort-tier') {
+        text = t('pair.effortTier')
+      } else if (eco.isFreeExecutor) {
+        text = t('pair.freeExec')
+      } else {
+        const r = eco.ratio >= 10 ? Math.round(eco.ratio) : eco.ratio.toFixed(1)
+        const s = eco.breakEvenSteps != null ? String(eco.breakEvenSteps) : '∞'
+        if (eco.tier === 'optimal') {
+          text = t('pair.optimal', { ratio: r, steps: s })
+        } else if (eco.tier === 'moderate') {
+          text = t('pair.moderate', { ratio: r, steps: s })
+          cls = 'plan'
+        } else {
+          text = t('pair.weak', { ratio: r })
+          cls = 'warn'
+        }
+      }
+      return h('div', { style: { marginTop: 6 } },
+        h('span', { className: `dsho-badge ${cls}`, style: { fontSize: 11 } }, text),
+      )
     }
 
     function fmtTime(ts) {
@@ -851,8 +916,14 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, t('impact.sessionsCount')),
             h('span', { className: 'dsho-strip-val' }, String(impact.sessionCount)),
-            h('span', { className: 'dsho-strip-sub' }, `${fmtNum(s.total || 0)} total tokens`),
+            h('span', { className: 'dsho-strip-sub' }, impact.completedTurns > 0
+              ? `First-pass ${fmtPct(impact.firstPassRate)} (${impact.firstPassTurns}/${impact.completedTurns}) · ${impact.autoFailoverCount || 0} failovers`
+              : `${fmtNum(s.total || 0)} total tokens`),
           ),
+        ),
+
+        impact.lowFirstPassWarning && h('div', { className: 'dsho-err', style: { borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+          t('impact.lowFirstPassWarn'),
         ),
 
         impact.plannerOnlyUsd != null && h('section', { className: 'dsho-card' },
@@ -1074,7 +1145,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: `dsho-tl-node ${nodeKind}` }, h(TimelineGlyph, { type: ev.type })),
                     h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
                       h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' ? 'warn' : 'plan')}` }, ev.type),
+                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' || ev.type === 'error_failover' ? 'warn' : 'plan')}` }, ev.type),
                         h('span', { className: 'dsho-mono' }, `${ev.fromModel || '?'} → ${ev.toModel || '?'}`),
                       ),
                       h('span', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } }, `${fmtTime(ev.ts)}${delta}`),
@@ -1384,6 +1455,7 @@ window.__ModuleLoader__.load({
               }, t('saved.global')),
             }, t('saveGlobal')),
           ),
+          h(PairEconomicsBadge, { planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
           snap.catalog?.suggestedPair?.planner && (!eff.planner || !eff.executor) && h('div', {
             className: 'dsho-row',
             style: { marginTop: 8, justifyContent: 'space-between', padding: '6px 8px', borderRadius: 8, background: 'rgba(128,128,128,.08)' },
@@ -1473,6 +1545,7 @@ window.__ModuleLoader__.load({
         reviewEverySteps: 0,
         finalReview: 'smart',
         compactBeforePlannerTokens: 120000,
+        failoverConsecutiveErrors: 3,
         requireUserApproval: false,
         enforceReadOnlyInPlan: true,
         blockShellInPlan: false,
@@ -1559,7 +1632,8 @@ window.__ModuleLoader__.load({
                   t,
                   onChange: (route) => void store.updateGlobal({ executor: route }, t('saved.global')),
                 }),
-                h('div', { className: 'dsho-row', style: { marginTop: 6, flexWrap: 'wrap' } },
+                h(PairEconomicsBadge, { planner: g.planner, executor: g.executor, catalog: snap.catalog, t }),
+                h('div', { className: 'dsho-row', style: { marginTop: 8, flexWrap: 'wrap' } },
                   h('button', {
                     type: 'button',
                     className: 'dsho-btn',
@@ -1652,6 +1726,21 @@ window.__ModuleLoader__.load({
                     onChange: (e) => {
                       const k = Math.max(0, Math.min(500, Number(e.target.value) || 0))
                       void store.updateGlobal({ compactBeforePlannerTokens: k === 0 ? 0 : k * 1000 }, t('saved.global'))
+                    },
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.failover')),
+                  h('input', {
+                    className: 'dsho-input',
+                    style: { width: 64, textAlign: 'right' },
+                    type: 'number',
+                    min: 0,
+                    max: 10,
+                    value: g.failoverConsecutiveErrors ?? 3,
+                    onChange: (e) => {
+                      const n = Math.max(0, Math.min(10, Number(e.target.value) || 0))
+                      void store.updateGlobal({ failoverConsecutiveErrors: n }, t('saved.global'))
                     },
                   }),
                 ),

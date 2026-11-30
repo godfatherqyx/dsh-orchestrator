@@ -20,6 +20,7 @@ export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
   blockShellInPlan: false,
   maxHandoffsPerTurn: 20,
   compactBeforePlannerTokens: 120000,
+  failoverConsecutiveErrors: 3,
 })
 
 /** Normalize finalReview policy ('smart' | 'always' | 'off'), tolerating legacy booleans. */
@@ -75,6 +76,7 @@ function normalizeGlobal(raw) {
     blockShellInPlan: typeof g.blockShellInPlan === 'boolean' ? g.blockShellInPlan : DEFAULT_GLOBAL_CONFIG.blockShellInPlan,
     maxHandoffsPerTurn: normalizePositiveInt(g.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50),
     compactBeforePlannerTokens: normalizeCompactThreshold(g.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens),
+    failoverConsecutiveErrors: normalizePositiveInt(g.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10),
   }
 }
 
@@ -99,6 +101,9 @@ export function createDefaultSessionState(now = Date.now()) {
     executorStepsSinceReview: 0,
     handoffsInTurn: 0,
     totalHandoffs: 0,
+    completedTurns: 0,
+    firstPassTurns: 0,
+    autoFailoverCount: 0,
     entered: false,
     updatedAt: now,
     history: [],
@@ -121,12 +126,16 @@ function normalizeSession(raw) {
   if (typeof raw.blockShellInPlan === 'boolean') base.blockShellInPlan = raw.blockShellInPlan
   if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
   if (raw.compactBeforePlannerTokens !== undefined) base.compactBeforePlannerTokens = normalizeCompactThreshold(raw.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
+  if (raw.failoverConsecutiveErrors !== undefined) base.failoverConsecutiveErrors = normalizePositiveInt(raw.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
   base.phase = raw.phase === 'executing' ? 'executing' : 'planning'
   base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
   base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
   base.executorStepsSinceReview = normalizePositiveInt(raw.executorStepsSinceReview, 0, 0, 10000)
   base.handoffsInTurn = normalizePositiveInt(raw.handoffsInTurn, 0, 0, 10000)
   base.totalHandoffs = normalizePositiveInt(raw.totalHandoffs, 0, 0, 1000000)
+  base.completedTurns = normalizePositiveInt(raw.completedTurns, 0, 0, 1000000)
+  base.firstPassTurns = normalizePositiveInt(raw.firstPassTurns, 0, 0, 1000000)
+  base.autoFailoverCount = normalizePositiveInt(raw.autoFailoverCount, 0, 0, 1000000)
   base.entered = Boolean(raw.entered)
   if (Array.isArray(raw.history)) {
     base.history = raw.history.map(normalizeHistoryEntry).filter(Boolean).slice(-DEFAULT_MAX_HISTORY)
@@ -149,6 +158,7 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     blockShellInPlan: session && typeof session.blockShellInPlan === 'boolean' ? session.blockShellInPlan : globalCfg.blockShellInPlan,
     maxHandoffsPerTurn: session && typeof session.maxHandoffsPerTurn === 'number' ? session.maxHandoffsPerTurn : globalCfg.maxHandoffsPerTurn,
     compactBeforePlannerTokens: session && typeof session.compactBeforePlannerTokens === 'number' ? session.compactBeforePlannerTokens : globalCfg.compactBeforePlannerTokens,
+    failoverConsecutiveErrors: session && typeof session.failoverConsecutiveErrors === 'number' ? session.failoverConsecutiveErrors : globalCfg.failoverConsecutiveErrors,
   }
 }
 
@@ -287,6 +297,9 @@ export class OrchestratorStore {
     if (typeof config.compactBeforePlannerTokens === 'number' && force) {
       g.compactBeforePlannerTokens = normalizeCompactThreshold(config.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
     }
+    if (typeof config.failoverConsecutiveErrors === 'number' && force) {
+      g.failoverConsecutiveErrors = normalizePositiveInt(config.failoverConsecutiveErrors, g.failoverConsecutiveErrors, 0, 10)
+    }
   }
 
   _hasExplicitPersistedGlobal() {
@@ -353,6 +366,7 @@ export class OrchestratorStore {
     if (typeof patch.blockShellInPlan === 'boolean') g.blockShellInPlan = patch.blockShellInPlan
     if (patch.maxHandoffsPerTurn !== undefined) g.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
     if (patch.compactBeforePlannerTokens !== undefined) g.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
+    if (patch.failoverConsecutiveErrors !== undefined) g.failoverConsecutiveErrors = normalizePositiveInt(patch.failoverConsecutiveErrors, g.failoverConsecutiveErrors, 0, 10)
     this.scheduleSave()
     return this.getGlobal()
   }
@@ -386,6 +400,10 @@ export class OrchestratorStore {
     if ('compactBeforePlannerTokens' in patch) {
       if (patch.compactBeforePlannerTokens === undefined || patch.compactBeforePlannerTokens === null) delete s.compactBeforePlannerTokens
       else s.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
+    }
+    if ('failoverConsecutiveErrors' in patch) {
+      if (patch.failoverConsecutiveErrors === undefined || patch.failoverConsecutiveErrors === null) delete s.failoverConsecutiveErrors
+      else s.failoverConsecutiveErrors = normalizePositiveInt(patch.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
     }
     if ('requireUserApproval' in patch) {
       if (patch.requireUserApproval === undefined || patch.requireUserApproval === null) delete s.requireUserApproval

@@ -654,3 +654,74 @@ export function attachCatalogPricing(catalog, overrides = {}) {
     providerModelPricing: PROVIDER_MODEL_PRICING,
   }
 }
+
+/**
+ * Evaluate price-ratio economics and estimated break-even steps for a Planner ↔ Executor pair.
+ */
+export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {}, runtimeCostsByKey = {}, contextTokens = 100000) {
+  const pProv = String(plannerRoute?.provider || '').trim()
+  const pModel = String(plannerRoute?.model || '').trim()
+  const eProv = String(executorRoute?.provider || '').trim()
+  const eModel = String(executorRoute?.model || '').trim()
+  if (!pModel || !eModel) return { matched: false }
+
+  const pKey = pProv ? `${pProv}/${pModel}` : pModel
+  const eKey = eProv ? `${eProv}/${eModel}` : eModel
+  const pEff = String(plannerRoute?.reasoningEffort || '').trim()
+  const eEff = String(executorRoute?.reasoningEffort || '').trim()
+
+  if (pKey === eKey && pEff && eEff && pEff !== eEff) {
+    return {
+      matched: true,
+      mode: 'effort-tier',
+      tier: 'optimal',
+      isFreeExecutor: false,
+      inputRatio: 1,
+      outputRatio: 1,
+      blendedRatio: 1,
+      breakEvenSteps: 1,
+      contextTokens,
+    }
+  }
+
+  const pPrice = resolveModelPricing(pProv, pModel, overrides, runtimeCostsByKey[pKey] || null)
+  const ePrice = resolveModelPricing(eProv, eModel, overrides, runtimeCostsByKey[eKey] || null)
+  if (!pPrice.matched || !ePrice.matched) return { matched: false }
+
+  const isFreeExecutor = Boolean(ePrice.isFree)
+  const inputRatio = ePrice.input > 0 ? pPrice.input / ePrice.input : (pPrice.input > 0 ? Infinity : 1)
+  const outputRatio = ePrice.output > 0 ? pPrice.output / ePrice.output : (pPrice.output > 0 ? Infinity : 1)
+  const blendedRatio = (isFreeExecutor || !Number.isFinite(inputRatio) || !Number.isFinite(outputRatio))
+    ? Infinity
+    : (0.6 * outputRatio + 0.4 * inputRatio)
+
+  const ctx = Math.max(1000, numOr(contextTokens, 100000))
+  const switchColdUsd = (ctx * numOr(ePrice.input, 0)) / 1_000_000
+  const steadyStep = {
+    cacheRead: Math.round(ctx * 0.95),
+    uncachedInput: Math.round(ctx * 0.05),
+    cacheWrite: 0,
+    billedInput: ctx,
+    output: 600,
+  }
+  const perStepSavingUsd = calculateStepCost(steadyStep, pPrice) - calculateStepCost(steadyStep, ePrice)
+  const breakEvenSteps = isFreeExecutor
+    ? 1
+    : (perStepSavingUsd > 0 ? Math.max(1, Math.ceil(switchColdUsd / perStepSavingUsd)) : null)
+
+  const tier = (isFreeExecutor || blendedRatio >= 8)
+    ? 'optimal'
+    : (blendedRatio >= 3 ? 'moderate' : 'weak')
+
+  return {
+    matched: true,
+    mode: 'model-tier',
+    tier,
+    isFreeExecutor,
+    inputRatio,
+    outputRatio,
+    blendedRatio,
+    breakEvenSteps,
+    contextTokens: ctx,
+  }
+}
