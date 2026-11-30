@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.2.1-f59e0b?style=flat-square" alt="Version 0.2.1" />
+  <img src="https://img.shields.io/badge/Version-0.2.2-f59e0b?style=flat-square" alt="Version 0.2.2" />
 </p>
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
 - **双模型与思考强度独立配置**：分别为 **Planner** 和 **Executor** 选择任意已注册供应商的模型，并支持实时读取模型支持的 **思考强度（Thinking Effort）**（如 `minimal` / `low` / `medium` / `high` / `xhigh`；仅支持单一强度的模型自动显示 `fixed` 徽章）。
 - **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
-- **策略细粒度控制**：支持配置每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`，默认仅在异常或回退时触发终审以消除无谓冷启动税）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApprovalBeforeHandoff`）。
+- **策略细粒度控制**：支持配置每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`，默认仅在异常或回退时触发终审以消除无谓冷启动税）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`，由低价 Executor 压缩后再切回 Planner 以降低下一轮开局 `cacheWrite`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApprovalBeforeHandoff`）。
 
 ---
 
@@ -143,6 +143,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator models` | 列出当前 DSH 已发现的所有可用模型 |
 | `/orchestrator review <N\|off>` | 设置每 N 步触发一次检查点复核（或关闭） |
 | `/orchestrator final <smart\|always\|off>` | 设置结束前 Planner 终审策略（推荐 `smart`：仅异常/回退时触发） |
+| `/orchestrator compact <120k\|off>` | 设置高上下文切回 Planner 前由 Executor 预压缩的阈值 |
 | `/orchestrator readonly <on\|off>` | 开启或关闭规划阶段的只读工具守卫 |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
 | `/orchestrator reset` | 重置当前会话覆盖项，恢复全局默认配置 |

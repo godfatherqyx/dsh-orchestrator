@@ -249,7 +249,9 @@ export function buildExecutionAnchor({ executor, planSummary } = {}) {
 export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
   const execLabel = executor || 'executor'
   const planPart = planSummary ? ` (${planSummary})` : ''
-  const text = `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Batch independent tool calls in parallel (read/read_image/grep/bash with &&), stop minor visual/code micro-polishing, run final verification, and conclude.`
+  const text = steps >= 60
+    ? `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Stop single-tool-per-step micro-loops immediately: batch remaining independent reads/edits in parallel within 1–2 turns, run final verification in ONE chained shell command (&&), and conclude directly.`
+    : `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Combine multiple independent read/edit/grep calls into a single assistant turn and chain shell checks with && instead of 1-tool-per-step loops; stop minor micro-polishing and conclude once verified.`
   return freezeDeep({
     id: randomUUID(),
     role: 'user',
@@ -258,6 +260,22 @@ export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
       kind: 'dsh-orchestrator',
       form: 'notice',
       summary: `Execution pacing nudge after ${steps} steps`,
+    },
+  })
+}
+
+/** Build a one-shot pre-return compact steer when Executor finishes a turn above the token threshold. */
+export function buildPreReturnCompactNotice({ tokens = 0, executor, planner } = {}) {
+  const kTokens = Math.round((tokens || 0) / 1000)
+  const text = `[orchestrator: pre-return compact] Context reached ~${kTokens}K tokens on ${executor || 'executor'}. Before returning to ${planner || 'planner'}, call \`compress\` ONCE to compact completed history (preserving changed files, key decisions, and final verification results), then give a brief 1–2 line closing confirmation.`
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary: `Pre-return compact (~${kTokens}K) before Planner`,
     },
   })
 }

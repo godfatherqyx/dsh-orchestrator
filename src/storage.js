@@ -19,6 +19,7 @@ export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
   enforceReadOnlyInPlan: true,
   blockShellInPlan: false,
   maxHandoffsPerTurn: 20,
+  compactBeforePlannerTokens: 120000,
 })
 
 /** Normalize finalReview policy ('smart' | 'always' | 'off'), tolerating legacy booleans. */
@@ -52,6 +53,15 @@ function normalizePositiveInt(value, fallback, min = 0, max = 100) {
   return n
 }
 
+function normalizeCompactThreshold(value, fallback = DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const n = Math.trunc(value)
+  if (n <= 0) return 0
+  if (n < 20000) return 20000
+  if (n > 500000) return 500000
+  return n
+}
+
 function normalizeGlobal(raw) {
   const g = raw && typeof raw === 'object' ? raw : {}
   return {
@@ -64,6 +74,7 @@ function normalizeGlobal(raw) {
     enforceReadOnlyInPlan: typeof g.enforceReadOnlyInPlan === 'boolean' ? g.enforceReadOnlyInPlan : DEFAULT_GLOBAL_CONFIG.enforceReadOnlyInPlan,
     blockShellInPlan: typeof g.blockShellInPlan === 'boolean' ? g.blockShellInPlan : DEFAULT_GLOBAL_CONFIG.blockShellInPlan,
     maxHandoffsPerTurn: normalizePositiveInt(g.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50),
+    compactBeforePlannerTokens: normalizeCompactThreshold(g.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens),
   }
 }
 
@@ -109,6 +120,7 @@ function normalizeSession(raw) {
   if (typeof raw.enforceReadOnlyInPlan === 'boolean') base.enforceReadOnlyInPlan = raw.enforceReadOnlyInPlan
   if (typeof raw.blockShellInPlan === 'boolean') base.blockShellInPlan = raw.blockShellInPlan
   if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
+  if (raw.compactBeforePlannerTokens !== undefined) base.compactBeforePlannerTokens = normalizeCompactThreshold(raw.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
   base.phase = raw.phase === 'executing' ? 'executing' : 'planning'
   base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
   base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
@@ -136,6 +148,7 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     enforceReadOnlyInPlan: session && typeof session.enforceReadOnlyInPlan === 'boolean' ? session.enforceReadOnlyInPlan : globalCfg.enforceReadOnlyInPlan,
     blockShellInPlan: session && typeof session.blockShellInPlan === 'boolean' ? session.blockShellInPlan : globalCfg.blockShellInPlan,
     maxHandoffsPerTurn: session && typeof session.maxHandoffsPerTurn === 'number' ? session.maxHandoffsPerTurn : globalCfg.maxHandoffsPerTurn,
+    compactBeforePlannerTokens: session && typeof session.compactBeforePlannerTokens === 'number' ? session.compactBeforePlannerTokens : globalCfg.compactBeforePlannerTokens,
   }
 }
 
@@ -271,6 +284,9 @@ export class OrchestratorStore {
     if (typeof config.maxHandoffsPerTurn === 'number' && force) {
       g.maxHandoffsPerTurn = normalizePositiveInt(config.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
     }
+    if (typeof config.compactBeforePlannerTokens === 'number' && force) {
+      g.compactBeforePlannerTokens = normalizeCompactThreshold(config.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
+    }
   }
 
   _hasExplicitPersistedGlobal() {
@@ -336,6 +352,7 @@ export class OrchestratorStore {
     if (typeof patch.enforceReadOnlyInPlan === 'boolean') g.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
     if (typeof patch.blockShellInPlan === 'boolean') g.blockShellInPlan = patch.blockShellInPlan
     if (patch.maxHandoffsPerTurn !== undefined) g.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
+    if (patch.compactBeforePlannerTokens !== undefined) g.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
     this.scheduleSave()
     return this.getGlobal()
   }
@@ -365,6 +382,10 @@ export class OrchestratorStore {
         const fr = normalizeFinalReview(patch.finalReview, null)
         if (fr) s.finalReview = fr
       }
+    }
+    if ('compactBeforePlannerTokens' in patch) {
+      if (patch.compactBeforePlannerTokens === undefined || patch.compactBeforePlannerTokens === null) delete s.compactBeforePlannerTokens
+      else s.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
     }
     if ('requireUserApproval' in patch) {
       if (patch.requireUserApproval === undefined || patch.requireUserApproval === null) delete s.requireUserApproval

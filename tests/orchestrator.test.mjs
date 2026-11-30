@@ -489,3 +489,63 @@ test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('pre-return compact & pacing: Executor compacts once when context >= threshold, stays silent below threshold', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-compact-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 0,
+      finalReview: 'smart',
+      compactBeforePlannerTokens: 120000,
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-compact')
+    controller.onAgentCreated(agent)
+
+    // 1. Below threshold (80K) -> no pre-return compact steer
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Small', plan: '- Small task' }, { agent, callId: 'hc1', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 80000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } } })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 0)
+    assert.equal(store.getSession('sess-compact').phase, 'planning')
+
+    // 2. Above threshold (150K) -> steers pre_return_compact on Executor once, suppresses post-compress anchor, then exits cleanly
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Large', plan: '- Large task' }, { agent, callId: 'hc2', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 2000, cacheReadTokens: 148000, cacheWriteTokens: 0, outputTokens: 600 } } })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+    assert.match(agent.steered[0].content[0].text, /\[orchestrator: pre-return compact\]/)
+    assert.equal(store.getSession('sess-compact').phase, 'executing')
+
+    // Simulate compress tool result during pre-return compact -> must NOT set pendingPhaseAnchor
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'compress', callId: 'cmp-ret' } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { message: { toolCallId: 'cmp-ret' } } })
+    const afterRetCmp = await controller.onPreStep({ agent, messages: [], step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(afterRetCmp.messages.length, 0)
+
+    // Second onTurnStopping finishes cleanly without looping
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+    assert.equal(store.getSession('sess-compact').phase, 'planning')
+
+    // 3. /orchestrator compact 80k and off
+    const cmd80 = await handleOrchestratorCommand({ agent, rawInput: 'compact 80k', controller, store, llm })
+    assert.equal(cmd80.kind, 'success')
+    assert.equal(store.getEffective('sess-compact').compactBeforePlannerTokens, 80000)
+    const cmdOff = await handleOrchestratorCommand({ agent, rawInput: 'compact off', controller, store, llm })
+    assert.equal(cmdOff.kind, 'success')
+    assert.equal(store.getEffective('sess-compact').compactBeforePlannerTokens, 0)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

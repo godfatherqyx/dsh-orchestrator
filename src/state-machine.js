@@ -5,6 +5,7 @@ import {
   buildExecutionAnchor,
   buildExecutionNudge,
   buildPlanningNudge,
+  buildPreReturnCompactNotice,
   buildProtocolSection,
   buildReviewNotice,
   checkToolGuard,
@@ -45,6 +46,8 @@ export class OrchestratorController {
         executorStepsInTurn: 0,
         hadHandbackInTurn: false,
         toolErrorsInTurn: 0,
+        lastBilledInput: 0,
+        compactedBeforeReturn: false,
       }
       this.runtime.set(sessionId, rt)
     }
@@ -88,6 +91,7 @@ export class OrchestratorController {
         finalReview: effective.finalReview,
         reviewEverySteps: effective.reviewEverySteps,
         enforceReadOnlyInPlan: effective.enforceReadOnlyInPlan,
+        compactBeforePlannerTokens: effective.compactBeforePlannerTokens,
         executorStepsSinceReview: s.executorStepsSinceReview,
         totalHandoffs: s.totalHandoffs,
         updatedAt: s.updatedAt,
@@ -163,6 +167,7 @@ export class OrchestratorController {
     rt.executorStepsInTurn = 0
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
+    rt.compactedBeforeReturn = false
 
     if (wasExecuting) {
       rt.pendingReview = { kind: 'user_interrupt' }
@@ -305,6 +310,16 @@ export class OrchestratorController {
       }
       return
     }
+    if (event.type === 'assistant/message') {
+      const usage = event.data?.usage || event.data?.message?.usage
+      if (usage && typeof usage === 'object') {
+        const bi = (usage.inputTokens || 0) + (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0)
+        const fallback = (usage.totalTokens || 0) - (usage.outputTokens || 0)
+        const billed = bi > 0 ? bi : (fallback > 0 ? fallback : 0)
+        if (billed > 0) rt.lastBilledInput = billed
+      }
+      return
+    }
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
@@ -318,7 +333,7 @@ export class OrchestratorController {
         }
       } else if (callId && rt.compressCallId && callId === rt.compressCallId) {
         rt.compressCallId = null
-        if (state?.phase === 'executing') {
+        if (state?.phase === 'executing' && !rt.compactedBeforeReturn) {
           rt.pendingPhaseAnchor = true
         }
       }
@@ -413,6 +428,24 @@ export class OrchestratorController {
       return
     }
 
+    const compactThreshold = effective.compactBeforePlannerTokens || 0
+    if (compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold) {
+      rt.compactedBeforeReturn = true
+      this.store.pushHistory(sessionId, {
+        type: 'pre_return_compact',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(effective.executor),
+        summary: `Compact ~${Math.round(rt.lastBilledInput / 1000)}K before Planner`,
+      })
+      this.store.scheduleSave()
+      agent.steer(buildPreReturnCompactNotice({
+        tokens: rt.lastBilledInput,
+        executor: formatRoute(effective.executor),
+        planner: formatRoute(effective.planner),
+      }))
+      return
+    }
+
     state.executorStepsSinceReview = 0
     state.phase = 'planning'
     state.updatedAt = Date.now()
@@ -424,6 +457,7 @@ export class OrchestratorController {
     rt.executorStepsInTurn = 0
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
+    rt.compactedBeforeReturn = false
 
     if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
       rt.activeReviewKind = 'final_review'
@@ -579,6 +613,7 @@ export class OrchestratorController {
     rt.askQuestionCallId = null
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
+    rt.compactedBeforeReturn = false
 
     state.phase = 'executing'
     state.activePlan = planText

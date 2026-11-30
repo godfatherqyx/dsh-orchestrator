@@ -22,6 +22,7 @@ function renderStatus(controller, sessionId) {
     `- Executor: ${formatRoute(eff.executor)}`,
     `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
     `- Final review: ${eff.finalReview}`,
+    `- Pre-return compact: ${eff.compactBeforePlannerTokens > 0 ? `>= ${Math.round(eff.compactBeforePlannerTokens / 1000)}K on Executor` : 'off'}`,
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
   ]
@@ -44,6 +45,7 @@ function renderHelp() {
     '  models                             List all available models across DSH providers',
     '  review <N|off>                     Review after every N executor steps',
     '  final-review <smart|always|off>   Control final review when Executor finishes',
+    '  compact <120k|off>                 Compact on Executor before Planner when context >= threshold',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
@@ -208,6 +210,29 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     if (!mapped) return { kind: 'error', text: 'Usage: /orchestrator final-review <smart|always|off>' }
     store.updateSession(sessionId, { finalReview: mapped })
     return { kind: 'success', text: `Final review set to ${mapped}.` }
+  }
+
+  if (sub === 'compact') {
+    const raw = (tokens[1] || '').toLowerCase()
+    if (!raw) return { kind: 'error', text: 'Usage: /orchestrator compact <120k|off>' }
+    let threshold
+    if (raw === 'off' || raw === '0') {
+      threshold = 0
+    } else if (/^\d+k$/.test(raw)) {
+      threshold = Number.parseInt(raw.slice(0, -1), 10) * 1000
+    } else if (/^\d+$/.test(raw)) {
+      threshold = Number.parseInt(raw, 10)
+    } else {
+      return { kind: 'error', text: 'Usage: /orchestrator compact <120k|off> (e.g. 120k, 80k, off)' }
+    }
+    store.updateSession(sessionId, { compactBeforePlannerTokens: threshold })
+    const eff = store.getEffective(sessionId)
+    return {
+      kind: 'success',
+      text: eff.compactBeforePlannerTokens > 0
+        ? `Pre-return compact set to >= ${Math.round(eff.compactBeforePlannerTokens / 1000)}K tokens on Executor.`
+        : 'Pre-return compact turned off.',
+    }
   }
 
   if (sub === 'approve') {
