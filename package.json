@@ -1,0 +1,77 @@
+{
+  "name": "dsh-orchestrator",
+  "version": "0.2.0",
+  "type": "module",
+  "description": "Two-tier Planner ↔ Executor model orchestrator for DeepSeek Harness with thinking effort control, KV-cache preservation, and quantified savings.",
+  "license": "MIT",
+  "author": "godfatherqyx",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/godfatherqyx/dsh-orchestrator.git"
+  },
+  "homepage": "https://github.com/godfatherqyx/dsh-orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/godfatherqyx/dsh-orchestrator/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "orchestrator",
+    "multi-model",
+    "planner",
+    "executor",
+    "kv-cache"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "icon.svg",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "README_en.md",
+    "LICENSE",
+    "docs"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-theme"
+      ]
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.2.0-rc.2+": "compatible",
+        "0.2.1-rc.2+": "compatible",
+        "0.2.2-rc.1+": "compatible",
+        "0.2.2-rc.3+": "compatible"
+      }
+    }
+  }
+}

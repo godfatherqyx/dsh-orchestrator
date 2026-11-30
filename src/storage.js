@@ -1,0 +1,423 @@
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import { normalizePricingOverride } from './pricing.js'
+
+export const DEFAULT_MAX_SESSIONS = 200
+export const DEFAULT_MAX_HISTORY = 50
+export const CURRENT_STORAGE_VERSION = 3
+
+export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
+  defaultEnabled: false,
+  planner: null,
+  executor: null,
+  reviewEverySteps: 0,
+  finalReview: false,
+  requireUserApproval: false,
+  enforceReadOnlyInPlan: true,
+  blockShellInPlan: false,
+  maxHandoffsPerTurn: 20,
+})
+
+/** Normalize a route selection object or return null if invalid. */
+export function normalizeRoute(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  const effort = typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : ''
+  return effort ? { provider, model, reasoningEffort: effort } : { provider, model }
+}
+
+function normalizePositiveInt(value, fallback, min = 0, max = 100) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  const n = Math.trunc(value)
+  if (n < min) return min
+  if (n > max) return max
+  return n
+}
+
+function normalizeGlobal(raw) {
+  const g = raw && typeof raw === 'object' ? raw : {}
+  return {
+    defaultEnabled: typeof g.defaultEnabled === 'boolean' ? g.defaultEnabled : DEFAULT_GLOBAL_CONFIG.defaultEnabled,
+    planner: normalizeRoute(g.planner),
+    executor: normalizeRoute(g.executor),
+    reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
+    finalReview: typeof g.finalReview === 'boolean' ? g.finalReview : DEFAULT_GLOBAL_CONFIG.finalReview,
+    requireUserApproval: typeof g.requireUserApproval === 'boolean' ? g.requireUserApproval : DEFAULT_GLOBAL_CONFIG.requireUserApproval,
+    enforceReadOnlyInPlan: typeof g.enforceReadOnlyInPlan === 'boolean' ? g.enforceReadOnlyInPlan : DEFAULT_GLOBAL_CONFIG.enforceReadOnlyInPlan,
+    blockShellInPlan: typeof g.blockShellInPlan === 'boolean' ? g.blockShellInPlan : DEFAULT_GLOBAL_CONFIG.blockShellInPlan,
+    maxHandoffsPerTurn: normalizePositiveInt(g.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50),
+  }
+}
+
+function normalizeHistoryEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    ts: typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? raw.ts : Date.now(),
+    type: typeof raw.type === 'string' ? raw.type : 'handoff',
+    fromModel: typeof raw.fromModel === 'string' ? raw.fromModel : '',
+    toModel: typeof raw.toModel === 'string' ? raw.toModel : '',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    ...(typeof raw.reason === 'string' && raw.reason ? { reason: raw.reason } : {}),
+  }
+}
+
+/** Create a fresh default per-session state object. */
+export function createDefaultSessionState(now = Date.now()) {
+  return {
+    phase: 'planning',
+    activePlan: null,
+    activePlanSummary: null,
+    executorStepsSinceReview: 0,
+    handoffsInTurn: 0,
+    totalHandoffs: 0,
+    entered: false,
+    updatedAt: now,
+    history: [],
+  }
+}
+
+function normalizeSession(raw) {
+  if (!raw || typeof raw !== 'object') return createDefaultSessionState()
+  const base = createDefaultSessionState(typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now())
+  if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled
+  if (raw.planner !== undefined) base.planner = raw.planner === null ? null : normalizeRoute(raw.planner)
+  if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
+  if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
+  if (typeof raw.finalReview === 'boolean') base.finalReview = raw.finalReview
+  if (typeof raw.requireUserApproval === 'boolean') base.requireUserApproval = raw.requireUserApproval
+  if (typeof raw.enforceReadOnlyInPlan === 'boolean') base.enforceReadOnlyInPlan = raw.enforceReadOnlyInPlan
+  if (typeof raw.blockShellInPlan === 'boolean') base.blockShellInPlan = raw.blockShellInPlan
+  if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
+  base.phase = raw.phase === 'executing' ? 'executing' : 'planning'
+  base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
+  base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
+  base.executorStepsSinceReview = normalizePositiveInt(raw.executorStepsSinceReview, 0, 0, 10000)
+  base.handoffsInTurn = normalizePositiveInt(raw.handoffsInTurn, 0, 0, 10000)
+  base.totalHandoffs = normalizePositiveInt(raw.totalHandoffs, 0, 0, 1000000)
+  base.entered = Boolean(raw.entered)
+  if (Array.isArray(raw.history)) {
+    base.history = raw.history.map(normalizeHistoryEntry).filter(Boolean).slice(-DEFAULT_MAX_HISTORY)
+  }
+  return base
+}
+
+/** Merge global defaults with session-level overrides. */
+export function resolveEffectiveConfig(storeData, sessionId) {
+  const globalCfg = storeData.global
+  const session = sessionId ? storeData.sessions[sessionId] : undefined
+  return {
+    enabled: session && typeof session.enabled === 'boolean' ? session.enabled : globalCfg.defaultEnabled,
+    planner: session && session.planner !== undefined ? session.planner : globalCfg.planner,
+    executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
+    reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
+    finalReview: session && typeof session.finalReview === 'boolean' ? session.finalReview : globalCfg.finalReview,
+    requireUserApproval: session && typeof session.requireUserApproval === 'boolean' ? session.requireUserApproval : globalCfg.requireUserApproval,
+    enforceReadOnlyInPlan: session && typeof session.enforceReadOnlyInPlan === 'boolean' ? session.enforceReadOnlyInPlan : globalCfg.enforceReadOnlyInPlan,
+    blockShellInPlan: session && typeof session.blockShellInPlan === 'boolean' ? session.blockShellInPlan : globalCfg.blockShellInPlan,
+    maxHandoffsPerTurn: session && typeof session.maxHandoffsPerTurn === 'number' ? session.maxHandoffsPerTurn : globalCfg.maxHandoffsPerTurn,
+  }
+}
+
+/** Default directory under $DSH_HOME/storages/dsh-orchestrator. */
+export function defaultStorageDir() {
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  return join(home, 'storages', 'dsh-orchestrator')
+}
+
+function normalizePricingOverridesMap(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim()
+    if (!key) continue
+    const norm = normalizePricingOverride(v)
+    if (norm) out[key] = norm
+  }
+  return out
+}
+
+/** Durable atomic JSON store for global orchestrator config and session states. */
+export class OrchestratorStore {
+  constructor(options = {}) {
+    const dir = options.storageDir || defaultStorageDir()
+    this.filePath = options.filePath || join(dir, 'state.json')
+    this.maxSessions = options.maxSessions || DEFAULT_MAX_SESSIONS
+    this.maxHistory = options.maxHistory || DEFAULT_MAX_HISTORY
+    this.data = {
+      version: CURRENT_STORAGE_VERSION,
+      global: normalizeGlobal({}),
+      sessions: {},
+      pricingOverrides: {},
+    }
+    this._writeQueue = Promise.resolve()
+    this._loaded = false
+  }
+
+  async load() {
+    let migrated = false
+    try {
+      const raw = await readFile(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      const sessions = {}
+      if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
+        for (const [sid, val] of Object.entries(parsed.sessions)) {
+          if (!sid) continue
+          // Auto-prune orphaned ephemeral benchmark sessions left behind by aborted runs.
+          if (sid.startsWith('bench-')) {
+            migrated = true
+            continue
+          }
+          sessions[sid] = normalizeSession(val)
+        }
+      }
+      const globalCfg = normalizeGlobal(parsed && parsed.global)
+      const prevVersion = parsed?.version || 1
+      // Migrate legacy v1/v2 defaults -> v3 event-driven defaults (reviewEverySteps=0, maxHandoffsPerTurn=20)
+      if (prevVersion < CURRENT_STORAGE_VERSION) {
+        migrated = true
+        if (prevVersion < 2 && globalCfg.reviewEverySteps === 6 && globalCfg.finalReview === true) {
+          globalCfg.finalReview = DEFAULT_GLOBAL_CONFIG.finalReview
+        }
+        if (globalCfg.reviewEverySteps === 12 || globalCfg.reviewEverySteps === 6) {
+          globalCfg.reviewEverySteps = DEFAULT_GLOBAL_CONFIG.reviewEverySteps
+        }
+        if (globalCfg.maxHandoffsPerTurn === 8) {
+          globalCfg.maxHandoffsPerTurn = DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn
+        }
+      }
+      this.data = {
+        version: CURRENT_STORAGE_VERSION,
+        global: globalCfg,
+        sessions,
+        pricingOverrides: normalizePricingOverridesMap(parsed && parsed.pricingOverrides),
+      }
+      this._pruneSessions()
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        // Corrupted or unreadable file falls back cleanly without crashing host startup.
+      }
+      this.data = {
+        version: CURRENT_STORAGE_VERSION,
+        global: normalizeGlobal({}),
+        sessions: {},
+        pricingOverrides: {},
+      }
+    }
+    this._loaded = true
+    if (migrated) this.scheduleSave()
+    return this.data
+  }
+
+  /** Apply initial cordis.patch.yml defaults when persisted routes are unset or overridePersisted is true. */
+  applyHostConfig(config) {
+    if (!config || typeof config !== 'object') return
+    const force = Boolean(config.overridePersisted)
+    const g = this.data.global
+    if (force || g.planner === null) {
+      const planner = normalizeRoute({
+        provider: config.plannerProvider,
+        model: config.plannerModel,
+        reasoningEffort: config.plannerReasoningEffort,
+      })
+      if (planner) g.planner = planner
+    }
+    if (force || g.executor === null) {
+      const executor = normalizeRoute({
+        provider: config.executorProvider,
+        model: config.executorModel,
+        reasoningEffort: config.executorReasoningEffort,
+      })
+      if (executor) g.executor = executor
+    }
+    if (typeof config.defaultEnabled === 'boolean' && (force || !this._hasExplicitPersistedGlobal())) {
+      g.defaultEnabled = config.defaultEnabled
+    }
+    if (typeof config.reviewEverySteps === 'number' && force) {
+      g.reviewEverySteps = normalizePositiveInt(config.reviewEverySteps, g.reviewEverySteps, 0, 100)
+    }
+    if (typeof config.finalReview === 'boolean' && force) g.finalReview = config.finalReview
+    if (typeof config.requireUserApproval === 'boolean' && force) g.requireUserApproval = config.requireUserApproval
+    if (typeof config.enforceReadOnlyInPlan === 'boolean' && force) g.enforceReadOnlyInPlan = config.enforceReadOnlyInPlan
+    if (typeof config.blockShellInPlan === 'boolean' && force) g.blockShellInPlan = config.blockShellInPlan
+    if (typeof config.maxHandoffsPerTurn === 'number' && force) {
+      g.maxHandoffsPerTurn = normalizePositiveInt(config.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
+    }
+  }
+
+  _hasExplicitPersistedGlobal() {
+    return this.data.global.planner !== null || this.data.global.executor !== null || this.data.global.defaultEnabled
+  }
+
+  getGlobal() {
+    return { ...this.data.global }
+  }
+
+  getPricingOverrides() {
+    return { ...(this.data.pricingOverrides || {}) }
+  }
+
+  setPricingOverride(modelKey, pricing) {
+    const key = String(modelKey || '').trim()
+    if (!key) return this.getPricingOverrides()
+    if (!this.data.pricingOverrides) this.data.pricingOverrides = {}
+    if (pricing === null || pricing === undefined) {
+      delete this.data.pricingOverrides[key]
+    } else {
+      const norm = normalizePricingOverride(pricing)
+      if (!norm) return this.getPricingOverrides()
+      this.data.pricingOverrides[key] = norm
+    }
+    this.scheduleSave()
+    return this.getPricingOverrides()
+  }
+
+  resetPricingOverrides() {
+    this.data.pricingOverrides = {}
+    this.scheduleSave()
+    return {}
+  }
+
+  getSession(sessionId) {
+    return this.data.sessions[sessionId]
+  }
+
+  ensureSession(sessionId) {
+    let s = this.data.sessions[sessionId]
+    if (!s) {
+      s = createDefaultSessionState()
+      this.data.sessions[sessionId] = s
+      this._pruneSessions()
+    }
+    return s
+  }
+
+  getEffective(sessionId) {
+    return resolveEffectiveConfig(this.data, sessionId)
+  }
+
+  updateGlobal(patch) {
+    if (!patch || typeof patch !== 'object') return this.getGlobal()
+    const g = this.data.global
+    if (typeof patch.defaultEnabled === 'boolean') g.defaultEnabled = patch.defaultEnabled
+    if (patch.planner !== undefined) g.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
+    if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
+    if (typeof patch.finalReview === 'boolean') g.finalReview = patch.finalReview
+    if (typeof patch.requireUserApproval === 'boolean') g.requireUserApproval = patch.requireUserApproval
+    if (typeof patch.enforceReadOnlyInPlan === 'boolean') g.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
+    if (typeof patch.blockShellInPlan === 'boolean') g.blockShellInPlan = patch.blockShellInPlan
+    if (patch.maxHandoffsPerTurn !== undefined) g.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
+    this.scheduleSave()
+    return this.getGlobal()
+  }
+
+  updateSession(sessionId, patch) {
+    const s = this.ensureSession(sessionId)
+    if (!patch || typeof patch !== 'object') return s
+    if ('enabled' in patch) {
+      if (patch.enabled === undefined || patch.enabled === null) delete s.enabled
+      else if (typeof patch.enabled === 'boolean') s.enabled = patch.enabled
+    }
+    if ('planner' in patch) {
+      if (patch.planner === undefined) delete s.planner
+      else s.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
+    }
+    if ('executor' in patch) {
+      if (patch.executor === undefined) delete s.executor
+      else s.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    }
+    if ('reviewEverySteps' in patch) {
+      if (patch.reviewEverySteps === undefined || patch.reviewEverySteps === null) delete s.reviewEverySteps
+      else s.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
+    }
+    if ('finalReview' in patch) {
+      if (patch.finalReview === undefined || patch.finalReview === null) delete s.finalReview
+      else if (typeof patch.finalReview === 'boolean') s.finalReview = patch.finalReview
+    }
+    if ('requireUserApproval' in patch) {
+      if (patch.requireUserApproval === undefined || patch.requireUserApproval === null) delete s.requireUserApproval
+      else if (typeof patch.requireUserApproval === 'boolean') s.requireUserApproval = patch.requireUserApproval
+    }
+    if ('enforceReadOnlyInPlan' in patch) {
+      if (patch.enforceReadOnlyInPlan === undefined || patch.enforceReadOnlyInPlan === null) delete s.enforceReadOnlyInPlan
+      else if (typeof patch.enforceReadOnlyInPlan === 'boolean') s.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
+    }
+    if ('blockShellInPlan' in patch) {
+      if (patch.blockShellInPlan === undefined || patch.blockShellInPlan === null) delete s.blockShellInPlan
+      else if (typeof patch.blockShellInPlan === 'boolean') s.blockShellInPlan = patch.blockShellInPlan
+    }
+    if ('maxHandoffsPerTurn' in patch) {
+      if (patch.maxHandoffsPerTurn === undefined || patch.maxHandoffsPerTurn === null) delete s.maxHandoffsPerTurn
+      else s.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
+    }
+    s.updatedAt = Date.now()
+    this.scheduleSave()
+    return s
+  }
+
+  resetSessionOverrides(sessionId) {
+    const s = this.ensureSession(sessionId)
+    delete s.enabled
+    delete s.planner
+    delete s.executor
+    delete s.reviewEverySteps
+    delete s.finalReview
+    delete s.requireUserApproval
+    delete s.enforceReadOnlyInPlan
+    delete s.blockShellInPlan
+    delete s.maxHandoffsPerTurn
+    s.updatedAt = Date.now()
+    this.scheduleSave()
+    return s
+  }
+
+  pushHistory(sessionId, entry) {
+    const s = this.ensureSession(sessionId)
+    const normalized = normalizeHistoryEntry({ ts: Date.now(), ...entry })
+    if (!normalized) return
+    s.history.push(normalized)
+    if (s.history.length > this.maxHistory) {
+      s.history.splice(0, s.history.length - this.maxHistory)
+    }
+    s.updatedAt = Date.now()
+  }
+
+  _pruneSessions() {
+    const keys = Object.keys(this.data.sessions)
+    if (keys.length <= this.maxSessions) return
+    keys.sort((a, b) => (this.data.sessions[a]?.updatedAt || 0) - (this.data.sessions[b]?.updatedAt || 0))
+    const removeCount = keys.length - this.maxSessions
+    for (let i = 0; i < removeCount; i += 1) {
+      delete this.data.sessions[keys[i]]
+    }
+  }
+
+  scheduleSave() {
+    this._pruneSessions()
+    const payload = JSON.stringify(this.data, null, 2)
+    this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+    return this._writeQueue
+  }
+
+  async flush() {
+    await this._writeQueue
+  }
+
+  async _atomicWrite(payload) {
+    const dir = dirname(this.filePath)
+    await mkdir(dir, { recursive: true })
+    const tmp = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+    try {
+      await writeFile(tmp, payload, 'utf8')
+      await rename(tmp, this.filePath)
+    } catch (err) {
+      try { await unlink(tmp) } catch { /* ignore */ }
+      throw err
+    }
+  }
+}

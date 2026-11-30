@@ -1,0 +1,164 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { fetchModelCatalog } from '../src/catalog.js'
+import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, resolveModelPricing } from '../src/pricing.js'
+import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, computeSteadyStateHitRate, summarizeSteps } from '../src/telemetry.js'
+
+test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, contextWindow, and modalities', async () => {
+  const llm = {
+    listProviders: () => [
+      { id: 'openai', name: 'OpenAI' },
+      { id: 'workbuddy', name: 'Workbuddy' },
+    ],
+    listModels: async (p) => {
+      if (p === 'openai') return [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }]
+      if (p === 'workbuddy') return [{ id: 'hy4std', name: 'Hy4' }, { id: 'hy4flash-free', name: 'Hy4 flash' }]
+      return []
+    },
+    resolveModelInfo: async (p, m) => {
+      if (p === 'openai' && m === 'gpt-6.2-sol') {
+        return {
+          provider: 'openai',
+          id: 'gpt-6.2-sol',
+          name: 'GPT-6.2 Sol',
+          context: { contextWindow: 1000000 },
+          inputModalities: ['text', 'image'],
+          reasoning: {
+            efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+            defaultEffort: 'medium',
+          },
+        }
+      }
+      if (p === 'workbuddy' && m === 'hy4std') {
+        return {
+          provider: 'workbuddy',
+          id: 'hy4std',
+          name: 'Hy4',
+          context: { contextWindow: 960000 },
+          reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' },
+        }
+      }
+      return null
+    },
+  }
+
+  const catalog = await fetchModelCatalog(llm)
+  const oai = catalog.providers.find((p) => p.id === 'openai').models[0]
+  assert.equal(oai.contextWindow, 1000000)
+  assert.deepEqual(oai.inputModalities, ['text', 'image'])
+  assert.equal(oai.defaultEffort, 'medium')
+  assert.deepEqual(oai.reasoningEfforts.map((e) => e.id), ['low', 'medium', 'high'])
+
+  const hy4 = catalog.providers.find((p) => p.id === 'workbuddy').models.find((m) => m.id === 'hy4std')
+  assert.equal(hy4.contextWindow, 960000)
+  assert.deepEqual(hy4.reasoningEfforts.map((e) => e.id), ['high'])
+})
+
+test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner-only vs Actual ROI', async () => {
+  assert.equal(DEFAULT_MAX_STEPS_PER_SESSION, 500)
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-tel-'))
+  let store
+  try {
+    store = new TelemetryStore({ storageDir: dir })
+    await store.load()
+
+    const s1 = { id: 'sess-roi' }
+    store.recordSessionEvent(s1, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: { source: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' } },
+        usage: { inputTokens: 40000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2000 },
+      },
+    }, 'planner')
+    store.recordSessionEvent(s1, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 2,
+        message: { source: { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' } },
+        usage: { inputTokens: 42000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1000 },
+      },
+    }, 'executor')
+    store.recordSessionEvent(s1, {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 3,
+        message: { source: { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' } },
+        usage: { inputTokens: 1000, cacheReadTokens: 42000, cacheWriteTokens: 0, outputTokens: 1000 },
+      },
+    }, 'executor')
+    await store.flush()
+
+    const reloaded = new TelemetryStore({ storageDir: dir })
+    await reloaded.load()
+    const tel = reloaded.getSessionTelemetry('sess-roi')
+    assert.equal(tel.steps.length, 3)
+
+    const steady = computeSteadyStateHitRate(tel.steps, 'executor')
+    assert.ok(Math.abs(steady - (42000 / 43000)) < 1e-9)
+
+    const savings = calculateOrchestratorSavings(tel.steps, { provider: 'qwen-token-plan-cn', model: 'qwen4-max' })
+    assert.ok(savings.plannerOnlyUsd > savings.actualUsd)
+    assert.ok(savings.savedUsd > 0.05)
+    assert.ok(savings.savedPct > 0.4)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('pricing: model-bound official rates, free promos, long-context tiers, and overrides', () => {
+  const sol = resolveModelPricing('openai', 'gpt-6.2-sol')
+  assert.equal(sol.matched, true)
+  assert.equal(sol.input, 2.0)
+  assert.equal(sol.cacheRead, 0.1)
+  assert.equal(sol.output, 10.0)
+
+  const wbFree = resolveModelPricing('workbuddy', 'hy4flash-free')
+  assert.equal(wbFree.isFree, true)
+  assert.equal(wbFree.input, 0)
+
+  const normalCost = calculateStepCost({ uncachedInput: 100000, cacheRead: 100000, cacheWrite: 0, output: 10000 }, sol)
+  assert.ok(Math.abs(normalCost - 0.31) < 1e-9)
+
+  const overridden = calculateStepsCost([
+    { provider: 'openai', model: 'gpt-6.2-sol', role: 'planner', uncachedInput: 1000000, cacheRead: 0, cacheWrite: 0, output: 0 },
+    { provider: 'unknown-vendor', model: 'mystic-model', role: 'executor', uncachedInput: 1000, cacheRead: 0, cacheWrite: 0, output: 0 },
+  ], { 'openai/gpt-6.2-sol': { input: 5.0, cacheRead: 0.5, cacheWrite: 5.0, output: 20.0 } })
+  assert.ok(Math.abs(overridden.totalUsd - 5.0) < 1e-9)
+  assert.deepEqual(overridden.unpricedModels, ['unknown-vendor/mystic-model'])
+})
+
+test('package & RPC contract: index.js REMOTE_METHODS matches client.js and package.json uses dsh-orchestrator', async () => {
+  const idx = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+  const client = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+
+  assert.equal(pkg.name, 'dsh-orchestrator')
+  assert.equal(pkg.private, undefined)
+  assert.match(patch, /name:\s*dsh-orchestrator/)
+  assert.match(client, /id:\s*'dsh-orchestrator'/)
+
+  const expected = [
+    'getCatalog',
+    'getState',
+    'updateGlobal',
+    'updateSession',
+    'resetSession',
+    'forceHandback',
+    'getTelemetry',
+    'updatePricingOverride',
+  ]
+  for (const m of expected) {
+    assert.ok(idx.includes(`direct('${m}')`), `Missing direct('${m}') in index.js REMOTE_METHODS`)
+    assert.ok(client.includes(`'${m}'`), `Missing '${m}' RPC call in client.js`)
+  }
+})

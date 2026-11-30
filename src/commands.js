@@ -1,0 +1,232 @@
+import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
+
+/** Tokenize command arguments supporting single/double quoted strings. */
+function splitArgs(raw) {
+  const tokens = []
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)/g
+  let m
+  while ((m = re.exec(String(raw || ''))) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3])
+  }
+  return tokens
+}
+
+function renderStatus(controller, sessionId) {
+  const snap = controller.getSnapshot(sessionId)
+  const eff = snap.effective
+  const s = snap.session
+  const lines = [
+    `DSH Orchestrator: ${eff.enabled ? 'ON' : 'OFF'}`,
+    `- Phase: ${s?.phase || 'planning'}`,
+    `- Planner: ${formatRoute(eff.planner)}`,
+    `- Executor: ${formatRoute(eff.executor)}`,
+    `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
+    `- Final review: ${eff.finalReview ? 'on' : 'off'}`,
+    `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
+    `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
+  ]
+  if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
+  if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
+  if (eff.enabled && (!eff.planner || !eff.executor)) {
+    lines.push('Warning: Configure both Planner and Executor routes to activate orchestration (e.g. /orchestrator pair openai/gpt-6.2-sol qwen-token-plan-cn/deepseek-v4.1-flash-1017).')
+  }
+  return lines.join('\n')
+}
+
+function renderHelp() {
+  return [
+    'Usage: /orchestrator <subcommand>',
+    '  status                             Show current configuration & phase',
+    '  on | off                           Enable or disable for this session',
+    '  planner <provider/model|model> [effort]   Set high-tier Planner model',
+    '  executor <provider/model|model> [effort]  Set low-tier Executor model',
+    '  pair <planner> <executor>          Set both Planner and Executor at once',
+    '  models                             List all available models across DSH providers',
+    '  review <N|off>                     Review after every N executor steps',
+    '  final-review <on|off>              Toggle final review when Executor finishes',
+    '  approve <on|off>                   Toggle user approval prompt before handoff',
+    '  handback                           Return control to Planner now',
+    '  reset                              Clear session overrides back to global defaults',
+  ].join('\n')
+}
+
+/** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm }) {
+  const sessionId = agent?.id
+  if (!sessionId) {
+    return { kind: 'error', text: 'No active session.' }
+  }
+
+  const tokens = splitArgs(rawInput)
+  const sub = (tokens[0] || 'status').toLowerCase()
+
+  if (sub === 'help' || sub === '-h' || sub === '--help') {
+    return { kind: 'success', text: renderHelp() }
+  }
+
+  if (sub === 'status') {
+    return { kind: 'success', text: renderStatus(controller, sessionId) }
+  }
+
+  if (sub === 'on') {
+    const state = store.ensureSession(sessionId)
+    state.phase = 'planning'
+    state.executorStepsSinceReview = 0
+    state.entered = true
+    store.updateSession(sessionId, { enabled: true })
+    const eff = store.getEffective(sessionId)
+    if (!eff.planner || !eff.executor) {
+      return {
+        kind: 'success',
+        text: `Orchestrator enabled for this session, but models are not both set yet.\nPlanner: ${formatRoute(eff.planner)}\nExecutor: ${formatRoute(eff.executor)}\nRun: /orchestrator pair <planner> <executor>`,
+      }
+    }
+    controller.syncAgentModelForPhase(agent)
+    return {
+      kind: 'success',
+      text: `Orchestrator ON (${formatRoute(eff.planner)} → ${formatRoute(eff.executor)}).`,
+    }
+  }
+
+  if (sub === 'off') {
+    store.updateSession(sessionId, { enabled: false })
+    controller.clearRuntime(sessionId)
+    return { kind: 'success', text: 'Orchestrator OFF for this session.' }
+  }
+
+  if (sub === 'models') {
+    const catalog = await fetchModelCatalog(llm)
+    if (catalog.providers.length === 0) {
+      return { kind: 'error', text: 'No LLM providers are currently registered in DSH.' }
+    }
+    const lines = ['Available models across DSH providers:']
+    for (const p of catalog.providers) {
+      lines.push(`\n[${p.id}] ${p.name}`)
+      if (p.models.length === 0) {
+        lines.push('  (no models advertised)')
+      } else {
+        for (const m of p.models) {
+          const efforts = m.reasoningEfforts?.length
+            ? ` [efforts: ${m.reasoningEfforts.map((e) => e.id).join(', ')}]`
+            : ''
+          lines.push(`  - ${p.id}/${m.id} (${m.name})${efforts}`)
+        }
+      }
+    }
+    if (catalog.failures.length > 0) {
+      lines.push('\nUnavailable providers:')
+      for (const f of catalog.failures) lines.push(`  - ${f.id}: ${f.message}`)
+    }
+    return { kind: 'success', text: lines.join('\n') }
+  }
+
+  if (sub === 'planner' || sub === 'executor' || (sub === 'set' && (tokens[1] === 'planner' || tokens[1] === 'executor'))) {
+    const role = sub === 'set' ? tokens[1].toLowerCase() : sub
+    const argStart = sub === 'set' ? 2 : 1
+    const rawModel = tokens[argStart]
+    const rawEffort = tokens[argStart + 1]
+    if (!rawModel) {
+      return { kind: 'error', text: `Usage: /orchestrator ${role} <provider/model|model> [reasoningEffort]` }
+    }
+    const catalog = await fetchModelCatalog(llm)
+    const parsed = parseRouteInput(rawModel, catalog, rawEffort)
+    if (!parsed.ok) return { kind: 'error', text: parsed.error }
+    const avail = validateRouteAvailable(llm, parsed.route)
+    if (!avail.ok) return { kind: 'error', text: avail.error }
+
+    store.updateSession(sessionId, { [role]: parsed.route })
+    if (!store.getGlobal()[role]) {
+      store.updateGlobal({ [role]: parsed.route })
+    }
+    controller.syncAgentModelForPhase(agent)
+    return {
+      kind: 'success',
+      text: `${role === 'planner' ? 'Planner' : 'Executor'} set to ${formatRoute(parsed.route)}.`,
+    }
+  }
+
+  if (sub === 'pair') {
+    const rawPlanner = tokens[1]
+    const rawExecutor = tokens[2]
+    if (!rawPlanner || !rawExecutor) {
+      return { kind: 'error', text: 'Usage: /orchestrator pair <plannerRoute> <executorRoute>' }
+    }
+    const catalog = await fetchModelCatalog(llm)
+    const pRes = parseRouteInput(rawPlanner, catalog)
+    if (!pRes.ok) return { kind: 'error', text: `Planner: ${pRes.error}` }
+    const eRes = parseRouteInput(rawExecutor, catalog)
+    if (!eRes.ok) return { kind: 'error', text: `Executor: ${eRes.error}` }
+
+    const pAvail = validateRouteAvailable(llm, pRes.route)
+    if (!pAvail.ok) return { kind: 'error', text: pAvail.error }
+    const eAvail = validateRouteAvailable(llm, eRes.route)
+    if (!eAvail.ok) return { kind: 'error', text: eAvail.error }
+
+    const state = store.ensureSession(sessionId)
+    state.phase = 'planning'
+    state.executorStepsSinceReview = 0
+    state.entered = true
+    store.updateSession(sessionId, {
+      enabled: true,
+      planner: pRes.route,
+      executor: eRes.route,
+    })
+    const g = store.getGlobal()
+    if (!g.planner || !g.executor) {
+      store.updateGlobal({
+        ...(g.planner ? {} : { planner: pRes.route }),
+        ...(g.executor ? {} : { executor: eRes.route }),
+      })
+    }
+    controller.syncAgentModelForPhase(agent)
+    return {
+      kind: 'success',
+      text: `Orchestrator ON: ${formatRoute(pRes.route)} → ${formatRoute(eRes.route)}`,
+    }
+  }
+
+  if (sub === 'review') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (!val) return { kind: 'error', text: 'Usage: /orchestrator review <N|off>' }
+    const n = val === 'off' || val === '0' ? 0 : Number.parseInt(val, 10)
+    if (!Number.isFinite(n) || n < 0 || n > 100) {
+      return { kind: 'error', text: 'Review interval must be 0..100 or "off".' }
+    }
+    store.updateSession(sessionId, { reviewEverySteps: n })
+    return {
+      kind: 'success',
+      text: n === 0 ? 'Periodic checkpoint review turned off.' : `Periodic review set to every ${n} executor step(s).`,
+    }
+  }
+
+  if (sub === 'final-review') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator final-review <on|off>' }
+    store.updateSession(sessionId, { finalReview: val === 'on' })
+    return { kind: 'success', text: `Final review ${val}.` }
+  }
+
+  if (sub === 'approve') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator approve <on|off>' }
+    store.updateSession(sessionId, { requireUserApproval: val === 'on' })
+    return { kind: 'success', text: `User approval gate before handoff ${val}.` }
+  }
+
+  if (sub === 'handback') {
+    controller.forceHandback(sessionId, agent)
+    const eff = store.getEffective(sessionId)
+    return {
+      kind: 'success',
+      text: `Returned to Planning phase (${formatRoute(eff.planner)}).`,
+    }
+  }
+
+  if (sub === 'reset') {
+    store.resetSessionOverrides(sessionId)
+    controller.syncAgentModelForPhase(agent)
+    return { kind: 'success', text: `Session overrides cleared.\n${renderStatus(controller, sessionId)}` }
+  }
+
+  return { kind: 'error', text: `Unknown subcommand "${sub}".\n${renderHelp()}` }
+}

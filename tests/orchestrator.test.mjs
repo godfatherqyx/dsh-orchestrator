@@ -1,0 +1,445 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { OrchestratorStore } from '../src/storage.js'
+import { fetchModelCatalog, parseRouteInput, suggestDefaultPair, validateRouteAvailable } from '../src/catalog.js'
+import { HANDBACK_TOOL, HANDOFF_TOOL, buildProtocolSection, checkToolGuard, detectMutatingShellCommand } from '../src/protocol.js'
+import { OrchestratorController } from '../src/state-machine.js'
+import { handleOrchestratorCommand } from '../src/commands.js'
+
+function createMockLlm() {
+  const providers = [
+    { id: 'openai', name: 'OpenAI' },
+    { id: 'qwen-token-plan-cn', name: 'Qwen Token Plan' },
+    { id: 'google', name: 'Google' },
+  ]
+  const modelsByProvider = {
+    openai: [
+      { id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', reasoning: { efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } },
+      { id: 'gpt-6-luna', name: 'GPT-6 Luna' },
+    ],
+    'qwen-token-plan-cn': [
+      { id: 'deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash' },
+      { id: 'qwen4-max', name: 'Qwen4 Max' },
+    ],
+    google: [
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+    ],
+  }
+  return {
+    listProviders: () => providers,
+    listModels: async (p) => modelsByProvider[p] || [],
+  }
+}
+
+function createMockAgent(id = 'sess-1') {
+  const selections = []
+  const steered = []
+  let current = { provider: 'openai', model: 'gpt-6.2-sol' }
+  return {
+    id,
+    status: 'idle',
+    selections,
+    steered,
+    model: {
+      current: () => current,
+      select: (sel) => {
+        current = { ...sel }
+        selections.push(current)
+      },
+    },
+    steer: (msg) => steered.push(msg),
+    session: { id },
+  }
+}
+
+test('OrchestratorStore: atomic persist, reload, and session inheritance', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-store-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir, maxSessions: 3 })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 4,
+    })
+    store.updateSession('s1', { executor: { provider: 'openai', model: 'gpt-6-luna' } })
+    await store.flush()
+
+    const reloaded = new OrchestratorStore({ storageDir: dir, maxSessions: 3 })
+    await reloaded.load()
+    const eff1 = reloaded.getEffective('s1')
+    assert.equal(eff1.enabled, true)
+    assert.equal(eff1.planner.model, 'gpt-6.2-sol')
+    assert.equal(eff1.executor.model, 'gpt-6-luna')
+    assert.equal(eff1.reviewEverySteps, 4)
+
+    const eff2 = reloaded.getEffective('s2')
+    assert.equal(eff2.executor.model, 'deepseek-v4.1-flash-1017')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('catalog: multi-vendor discovery, bare-model resolution, and suggestions', async () => {
+  const llm = createMockLlm()
+  const catalog = await fetchModelCatalog(llm)
+  assert.equal(catalog.providers.length, 3)
+
+  const bare = parseRouteInput('deepseek-v4.1-flash-1017', catalog)
+  assert.equal(bare.ok, true)
+  assert.deepEqual(bare.route, { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' })
+
+  const explicit = parseRouteInput('openai/gpt-6.2-sol@high', catalog)
+  assert.equal(explicit.ok, true)
+  assert.deepEqual(explicit.route, { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high' })
+
+  const badEffort = parseRouteInput('openai/gpt-6.2-sol@ultra', catalog)
+  assert.equal(badEffort.ok, false)
+
+  const suggested = suggestDefaultPair(catalog)
+  assert.equal(suggested.planner.model, 'gpt-6.2-sol')
+  assert.equal(suggested.executor.model, 'deepseek-v4.1-flash-1017')
+
+  assert.equal(validateRouteAvailable(llm, { provider: 'google', model: 'gemini-4-neon' }).ok, true)
+  assert.equal(validateRouteAvailable(llm, { provider: 'missing', model: 'x' }).ok, false)
+})
+
+test('protocol & tool guard: enforces read-only in planning and allows edits in executing', () => {
+  const effective = {
+    enabled: true,
+    planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+    executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+    reviewEverySteps: 6,
+    finalReview: true,
+    enforceReadOnlyInPlan: true,
+    blockShellInPlan: false,
+  }
+  assert.ok(checkToolGuard('edit', { phase: 'planning' }, effective))
+  assert.ok(checkToolGuard('write', { phase: 'planning' }, effective))
+  assert.equal(checkToolGuard('read', { phase: 'planning' }, effective), undefined)
+  assert.ok(checkToolGuard(HANDBACK_TOOL, { phase: 'planning' }, effective))
+
+  assert.equal(checkToolGuard('edit', { phase: 'executing' }, effective), undefined)
+  assert.ok(checkToolGuard(HANDOFF_TOOL, { phase: 'executing' }, effective))
+
+  // Smart read-only bash guard in Planning: blocks mutating commands, allows inspection commands
+  assert.equal(detectMutatingShellCommand('ls -la && grep -n "foo" app.js 2>/dev/null').mutating, false)
+  assert.equal(detectMutatingShellCommand('python3 -c "import json; print(json.load(open(\'data.json\')))"').mutating, false)
+  assert.equal(detectMutatingShellCommand('grep "a > b" src/a.js').mutating, false)
+  assert.equal(detectMutatingShellCommand('cat > _audit/build.py <<\'EOF\'\nprint(1)\nEOF').mutating, true)
+  assert.equal(detectMutatingShellCommand('python3 -c "open(\'x.txt\', \'w\').write(\'hi\')"').mutating, true)
+  assert.equal(detectMutatingShellCommand('node -e "fs.writeFileSync(\'a\', \'b\')"').mutating, true)
+  assert.equal(detectMutatingShellCommand('sed -i "" "s/a/b/" app.js').mutating, true)
+  assert.equal(detectMutatingShellCommand('scp deploy.tar.gz lighthouse:/tmp/').mutating, true)
+  assert.ok(checkToolGuard('bash', { phase: 'planning' }, effective, null, { command: 'cat > hack.py <<EOF' }))
+  assert.equal(checkToolGuard('bash', { phase: 'planning' }, effective, null, { command: 'git status && sed -n "1,20p" app.js' }), undefined)
+  assert.equal(checkToolGuard('bash', { phase: 'executing' }, effective, null, { command: 'cat > ok.py <<EOF' }), undefined)
+
+  const planPrompt = buildProtocolSection({ phase: 'planning', effective })
+  const execPrompt = buildProtocolSection({
+    phase: 'executing',
+    effective,
+    activePlan: '# Big Plan\n1. Edit x.js',
+    activePlanSummary: 'Edit x.js',
+    reviewContext: { kind: 'scheduled_checkpoint', steps: 5 },
+    executorStepsSinceReview: 5,
+  })
+  assert.match(planPrompt, /DSH Orchestrator/)
+  assert.match(planPrompt, /gpt-6\.2-sol/)
+  assert.match(planPrompt, /deepseek-v4\.1-flash-1017/)
+  assert.match(planPrompt, /`provider: "qwen-token-plan-cn"`, `model: "deepseek-v4\.1-flash-1017"`/)
+  assert.equal(planPrompt, execPrompt, 'System prompt must remain byte-identical across phases/steps to preserve KV cache')
+  assert.ok(planPrompt.length < 1800, `Expected compact protocol (<1800 chars), got ${planPrompt.length}`)
+})
+
+test('state-machine: stabilizes {{model}}/{{provider}} variables and blocks compress/todo_write during final_review', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-freeze-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' },
+      finalReview: true,
+    })
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const agent = createMockAgent('sess-freeze')
+    controller.onAgentCreated(agent)
+
+    // Planning phase blocks compress throughout Planning (before handoff)
+    assert.ok(controller.checkGuard({ agent, name: 'compress' }))
+
+    const a1 = controller.stabilizePromptAssembly({ sections: [], contexts: [], variables: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' } }, agent)
+    await controller.executeHandoff({ summary: 'Plan', plan: '- Step 1' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    const a2 = controller.stabilizePromptAssembly({ sections: [], contexts: [], variables: { provider: 'qwen-token-plan-cn', model: 'qwen3.8-flash' } }, agent)
+    assert.deepEqual(a1.variables, a2.variables)
+    assert.equal(a1.variables.model, 'qwen4-max (Planner) / qwen3.8-flash (Executor)')
+    // Executing phase allows compress
+    assert.equal(controller.checkGuard({ agent, name: 'compress' }), undefined)
+
+    // Final review triggers activeReviewKind = 'final_review', blocking compress & todo_write
+    controller.onTurnStopping({ agent })
+    assert.ok(controller.checkGuard({ agent, name: 'compress' }))
+    assert.ok(controller.checkGuard({ agent, name: 'todo_write' }))
+    assert.equal(controller.checkGuard({ agent, name: 'read' }), undefined)
+
+    // Next user turn clears activeReviewKind (todo_write allowed again in planning; compress remains planning-blocked until handoff)
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    assert.equal(controller.checkGuard({ agent, name: 'todo_write' }), undefined)
+    assert.ok(controller.checkGuard({ agent, name: 'compress' }))
+
+    // Executing phase allows compress and edit/write
+    await controller.executeHandoff({ summary: 'Exec', plan: '- Run' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    assert.equal(controller.checkGuard({ agent, name: 'compress' }), undefined)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('state-machine: tools are admitted stably from step 1 and scheduled checkpoint + turn-stopping clears pendingReview', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-stable-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 2,
+      finalReview: false,
+    })
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const agent = createMockAgent('sess-stable')
+    controller.onAgentCreated(agent)
+    // Both tools admitted stably in planning phase
+    assert.equal(controller.isToolAdmitted(HANDOFF_TOOL, agent), true)
+    assert.equal(controller.isToolAdmitted(HANDBACK_TOOL, agent), true)
+
+    await controller.executeHandoff({ summary: 'Plan', plan: '# Plan\n1. Do' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    await controller.onPreStep({ agent, messages: [], step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    await controller.onPreStep({ agent, messages: [], step: 3, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    controller.onSessionEvent(agent.session, { type: 'step/end', data: { step: 3 } })
+    assert.equal(controller.getSnapshot('sess-stable').session.hasPendingReview, true)
+
+    // Turn stops right on the scheduled checkpoint step with finalReview=false -> pendingReview must clear cleanly
+    controller.onTurnStopping({ agent })
+    assert.equal(controller.getSnapshot('sess-stable').session.hasPendingReview, false)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('state-machine: full cycle (Planner -> Handoff -> Executor -> Checkpoint -> Handback -> Final Review)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-sm-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 2,
+      finalReview: true,
+      maxHandoffsPerTurn: 6,
+    })
+
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const agent = createMockAgent('sess-cycle')
+    controller.onAgentCreated(agent)
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+
+    // User prompt arrives -> Planner selected
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    assert.equal(store.getSession('sess-cycle').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+
+    // Step 1 on Planner -> calls handoff tool
+    const d1 = await controller.onPreStep({ agent, messages: [], step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(d1.kind, 'enter')
+    const handoffRes = await controller.executeHandoff({ summary: 'Write foo.txt', plan: '# Plan\n1. Write foo.txt' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    assert.equal(handoffRes.handedOff, true)
+    assert.equal(store.getSession('sess-cycle').phase, 'executing')
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+
+    // Executor step 1 (step=2) -> stays executing
+    await controller.onPreStep({ agent, messages: [], step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(store.getSession('sess-cycle').executorStepsSinceReview, 1)
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+
+    // Executor step 2 (step=3) -> hits reviewEverySteps=2, pre-selects Planner, then step/end flips phase
+    await controller.onPreStep({ agent, messages: [], step: 3, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    controller.onSessionEvent(agent.session, { type: 'step/end', data: { step: 3 } })
+    assert.equal(store.getSession('sess-cycle').phase, 'planning')
+
+    // Next step (step=4) on Planner receives [plan review] notice
+    const d4 = await controller.onPreStep({ agent, messages: [], step: 4, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(d4.messages.length, 1)
+    assert.match(d4.messages[0].content[0].text, /\[plan review\]/)
+
+    // Planner hands off again -> Executor -> turn-stopping triggers final review steer
+    await controller.executeHandoff({ summary: 'Continue', plan: '# Plan\n2. Finish' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession('sess-cycle').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(agent.steered.length, 1)
+    assert.match(agent.steered[0].content[0].text, /Do NOT call compress/i)
+
+    // User interrupt mid-execution flips back to Planner
+    await controller.executeHandoff({ summary: 'Fix', plan: '# Plan\n3. Fix' }, { agent, callId: 'c3', signal: new AbortController().signal })
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    assert.equal(store.getSession('sess-cycle').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('commands: /orchestrator pair, models, review, handback, reset', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-cmd-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-cmd')
+
+    const pairRes = await handleOrchestratorCommand({
+      agent,
+      rawInput: 'pair google/gemini-4-neon deepseek-v4.1-flash-1017',
+      controller,
+      store,
+      llm,
+    })
+    assert.equal(pairRes.kind, 'success')
+    assert.match(pairRes.text, /google\/gemini-4-neon/)
+    assert.match(pairRes.text, /qwen-token-plan-cn\/deepseek-v4\.1-flash-1017/)
+    assert.equal(agent.model.current().model, 'gemini-4-neon')
+
+    const modelsRes = await handleOrchestratorCommand({ agent, rawInput: 'models', controller, store, llm })
+    assert.equal(modelsRes.kind, 'success')
+    assert.match(modelsRes.text, /openai\/gpt-6\.2-sol/)
+
+    const revRes = await handleOrchestratorCommand({ agent, rawInput: 'review 10', controller, store, llm })
+    assert.equal(revRes.kind, 'success')
+    assert.equal(store.getEffective('sess-cmd').reviewEverySteps, 10)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('storage v2->v3 migration & state-machine: scheduled reviews do not burn handoffsInTurn, planning nudges fire cleanly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-v3-'))
+  let store
+  try {
+    await writeFile(join(dir, 'state.json'), JSON.stringify({
+      version: 2,
+      global: {
+        defaultEnabled: true,
+        planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+        executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+        reviewEverySteps: 12,
+        finalReview: false,
+        maxHandoffsPerTurn: 8,
+      },
+      sessions: {
+        'bench-123-base': { phase: 'planning', updatedAt: 1 },
+        'session-keep': { phase: 'planning', updatedAt: 2 },
+      },
+    }), 'utf8')
+
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const g = store.getGlobal()
+    assert.equal(g.reviewEverySteps, 0)
+    assert.equal(g.maxHandoffsPerTurn, 20)
+    assert.equal(store.getSession('bench-123-base'), undefined)
+    assert.ok(store.getSession('session-keep'))
+
+    store.updateGlobal({ reviewEverySteps: 1, maxHandoffsPerTurn: 2 })
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    assert.equal(controller.planNudgeAfterSteps, 5)
+    const agent = createMockAgent('sess-nudge')
+    controller.onAgentCreated(agent)
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+
+    // 5th planning step fires step_limit nudge (default=5); ask_user_question result fires post_answer nudge
+    for (let s = 1; s <= 4; s++) {
+      await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    }
+    const d5 = await controller.onPreStep({ agent, messages: [], step: 5, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.match(d5.messages[0].content[0].text, /planning nudge/i)
+
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'ask_user_question', callId: 'q1' } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { message: { toolCallId: 'q1' } } })
+    const d6 = await controller.onPreStep({ agent, messages: [], step: 6, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.match(d6.messages[0].content[0].text, /User answered your question/)
+
+    // Handoff 1 -> scheduled review (should NOT consume handoffsInTurn!) -> compress & todo_write blocked -> Handoff 2 allowed
+    await controller.executeHandoff({ summary: 'One', plan: '- 1' }, { agent, callId: 'h1', signal: new AbortController().signal })
+    await controller.onPreStep({ agent, messages: [], step: 7, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    controller.onSessionEvent(agent.session, { type: 'step/end', data: { step: 7 } })
+    assert.equal(store.getSession('sess-nudge').handoffsInTurn, 1)
+
+    const revStep = await controller.onPreStep({ agent, messages: [], step: 8, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.match(revStep.messages[0].content[0].text, /\[plan review\]/)
+    assert.ok(controller.checkGuard({ agent, name: 'compress' }))
+    assert.ok(controller.checkGuard({ agent, name: 'todo_write' }))
+
+    const h2 = await controller.executeHandoff({ summary: 'Two', plan: '- 2' }, { agent, callId: 'h2', signal: new AbortController().signal })
+    assert.equal(h2.handedOff, true)
+    assert.equal(store.getSession('sess-nudge').handoffsInTurn, 2)
+
+    // Executing phase compress injects one-shot [orchestrator: phase = executing] anchor on next step
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'compress', callId: 'cmp-1' } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { message: { toolCallId: 'cmp-1' } } })
+    const afterCmp = await controller.onPreStep({ agent, messages: [], step: 9, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(afterCmp.messages.length, 1)
+    assert.match(afterCmp.messages[0].content[0].text, /\[orchestrator: phase = executing\].*UNLOCKED/i)
+
+    const stepAfterAnchor = await controller.onPreStep({ agent, messages: [], step: 10, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(stepAfterAnchor.messages.length, 0)
+
+    // Executor pacing nudge fires every executorNudgeAfterSteps without switching models
+    assert.equal(controller.executorNudgeAfterSteps, 45)
+    store.updateGlobal({ reviewEverySteps: 0 })
+    const paced = new OrchestratorController({ store, llm: createMockLlm(), executorNudgeAfterSteps: 3 })
+    const agent2 = createMockAgent('sess-pace')
+    paced.onAgentCreated(agent2)
+    paced.onInboxInserted(agent2, { source: { kind: 'user' } })
+    await paced.executeHandoff({ summary: 'Pace', plan: '- Run' }, { agent: agent2, callId: 'p1', signal: new AbortController().signal })
+    for (let s = 1; s <= 2; s++) {
+      const d = await paced.onPreStep({ agent: agent2, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(d.messages.length, 0)
+    }
+    const p3 = await paced.onPreStep({ agent: agent2, messages: [], step: 3, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(p3.messages.length, 1)
+    assert.match(p3.messages[0].content[0].text, /\[orchestrator: execution pacing\]/)
+    assert.equal(store.getSession('sess-pace').phase, 'executing')
+    assert.equal(agent2.model.current().model, 'deepseek-v4.1-flash-1017')
+    const p4 = await paced.onPreStep({ agent: agent2, messages: [], step: 4, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(p4.messages.length, 0)
+    paced.onInboxInserted(agent2, { source: { kind: 'user' } })
+    assert.equal(paced._runtimeFor('sess-pace').executorStepsInTurn, 0)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

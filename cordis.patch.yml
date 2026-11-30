@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-orchestrator
+      name: dsh-orchestrator
+      disabled: !!js "[...ctx.loader.entries()].some((e) => e.options.name === 'dsh-orchestrator' && e.options.id !== 'dsh-orchestrator' && !e.disabled)"

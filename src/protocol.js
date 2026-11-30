@@ -1,0 +1,345 @@
+import { randomUUID } from 'node:crypto'
+import { formatRoute } from './catalog.js'
+
+function freezeDeep(obj) {
+  if (!obj || typeof obj !== 'object') return obj
+  Object.freeze(obj)
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === 'object' && !Object.isFrozen(val)) {
+      freezeDeep(val)
+    }
+  }
+  return obj
+}
+
+export const HANDOFF_TOOL = 'orchestrator_handoff_to_executor'
+export const HANDBACK_TOOL = 'orchestrator_handback_to_planner'
+
+export const MUTATING_TOOLS = new Set([
+  'edit',
+  'write',
+  'apply_patch',
+  'str_replace_editor',
+  'notebook_edit',
+])
+
+export const SHELL_TOOLS = new Set([
+  'bash',
+  'pwsh',
+  'terminal',
+])
+
+export const REVIEW_BLOCKED_TOOLS = new Set([
+  'compress',
+  'todo_write',
+])
+
+/** Extract the first markdown heading from a plan, if present. */
+export function firstHeading(plan) {
+  for (const line of String(plan || '').split('\n')) {
+    const match = /^#{1,6}\s+(.+?)\s*$/.exec(line)
+    if (match) return match[1].trim()
+  }
+  return undefined
+}
+
+/** Strip single/double quoted string literals (keeping heredoc markers intact) for operator scanning. */
+function stripQuotedLiterals(cmd) {
+  let out = ''
+  let i = 0
+  while (i < cmd.length) {
+    const ch = cmd[i]
+    if (ch === "'" ) {
+      out += '""'
+      i += 1
+      while (i < cmd.length && cmd[i] !== "'") i += 1
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      out += '""'
+      i += 1
+      while (i < cmd.length) {
+        if (cmd[i] === '\\' && i + 1 < cmd.length) { i += 2; continue }
+        if (cmd[i] === '"') { i += 1; break }
+        i += 1
+      }
+      continue
+    }
+    if (ch === '\\' && i + 1 < cmd.length) {
+      out += cmd[i] + cmd[i + 1]
+      i += 2
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+function extractShellCommand(toolArgs) {
+  if (!toolArgs) return ''
+  if (typeof toolArgs === 'string') {
+    try {
+      const parsed = JSON.parse(toolArgs)
+      return typeof parsed?.command === 'string' ? parsed.command : (typeof parsed?.cmd === 'string' ? parsed.cmd : toolArgs)
+    } catch {
+      return toolArgs
+    }
+  }
+  if (typeof toolArgs === 'object') {
+    if (typeof toolArgs.command === 'string') return toolArgs.command
+    if (typeof toolArgs.cmd === 'string') return toolArgs.cmd
+  }
+  return ''
+}
+
+const MUTATING_SHELL_RULES = [
+  { label: 'file redirection (> / >>)', re: /(?:^|[^<])(?:>>?|&>|\|>)(?!\s*&\d)/ },
+  {
+    label: 'file-mutating command',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?(?:tee|touch|mkdir|rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|install|patch|apply_patch)\b/,
+  },
+  { label: 'in-place sed/perl (-i)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl)\b[^\n;|&]*\s-[a-zA-Z]*i/ },
+  {
+    label: 'archive/remote/deploy command',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:(?:tar\b[^\n;|&]*(?:\s-[a-zA-Z]*[cxr]|\s--(?:create|extract)))|zip\b|unzip\b|scp\b|rsync\b|ssh\b|sftp\b|docker\s+(?:exec|cp|run|build|compose)\b)/,
+  },
+  {
+    label: 'mutating curl/wget',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:curl\b[^\n;|&]*(?:\s-[a-zA-Z]*[oOdF]\b|\s--(?:output|remote-name|data|data-raw|data-binary|upload-file)\b|\s-X\s*(?:POST|PUT|PATCH|DELETE)\b)|wget\b(?![^\n;|&]*(?:--spider|-O\s*-)))/,
+  },
+  {
+    label: 'mutating git/package command',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|stash\s+(?:push|pop|drop|apply))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
+  },
+]
+
+const INLINE_SCRIPT_WRITE_RULES = [
+  { label: 'Python file/FS write', re: /(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]|\bshutil\.(?:copy|move|rmtree)|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir)|\.unlink\s*\()/ },
+  { label: 'Node file/FS write', re: /\b(?:writeFile|appendFile|createWriteStream|rm|unlink|mkdir|copyFile|rename)(?:Sync)?\s*\(/ },
+]
+
+/**
+ * Detect whether a bash/shell command performs file writes, in-place edits, or remote deploys
+ * so Planning phase read-only guard closes the `bash cat > file` / `python write` bypass.
+ */
+export function detectMutatingShellCommand(command) {
+  if (typeof command !== 'string' || !command.trim()) return { mutating: false }
+
+  // Inspect stripped command after normalizing harmless fd/null redirections (`2>/dev/null`, `2>&1`).
+  const stripped = stripQuotedLiterals(command).replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
+  for (const rule of MUTATING_SHELL_RULES) {
+    if (rule.re.test(stripped)) {
+      return { mutating: true, pattern: rule.label }
+    }
+  }
+
+  // Inspect raw command when running inline python/node/ruby/perl scripts for FS write calls.
+  if (/\b(?:python3?|node|ruby|perl)\b/.test(command)) {
+    for (const rule of INLINE_SCRIPT_WRITE_RULES) {
+      if (rule.re.test(command)) {
+        return { mutating: true, pattern: rule.label }
+      }
+    }
+  }
+
+  return { mutating: false }
+}
+
+/**
+ * Build the static system-prompt section governing the two-phase Orchestrator protocol.
+ *
+ * CRITICAL FOR KV CACHE PRESERVATION:
+ * Must stay 100% static per session configuration (`effective` only) and compact (<1,800 chars).
+ */
+export function buildProtocolSection({ effective }) {
+  if (!effective?.enabled || !effective.planner || !effective.executor) return ''
+
+  const plannerLabel = formatRoute(effective.planner)
+  const executorLabel = formatRoute(effective.executor)
+  const execProv = effective.executor.provider
+  const execModel = effective.executor.model
+
+  const lines = [
+    `## DSH Orchestrator (${plannerLabel} ↔ ${executorLabel})`,
+    `Turns start in **Planning** (${plannerLabel}); switches use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
+    '',
+    '### Planning (Planner — Tech Lead, NOT Typist)',
+    '- **Hand off early (2–5 steps)**: batch parallel reads (no 3+ serial reads on one file); within 1–2 steps after `ask_user_question`. Reply directly on pure Q&A.',
+    effective.enforceReadOnlyInPlan
+      ? '- **Read-Only Guard**: edits, mutating `bash` (`>`, `sed -i`, `python/node` writes, `scp/ssh`), and `compress` are blocked — leave coding/deploys/compress to Executor.'
+      : '- Leave coding, deploys, and `compress` to the Executor.',
+    effective.blockShellInPlan
+      ? '- All shell tools blocked in Planning.'
+      : '',
+    `- Subagents: set \`provider: "${execProv}"\`, \`model: "${execModel}"\` for scans/reviews.`,
+    `- Plan: small task → 5–10 bullets; milestone → structured spec (files, contracts/formulas, verify/rollback cmds, \`Re-plan if:\`), **no full code**. Call \`${HANDOFF_TOOL}({ summary, plan })\`.`,
+    '',
+    `### Execution (Executor: ${executorLabel})`,
+    '- Batch independent `read`/`read_image`/`grep`/`edit` in parallel & chain shell checks with `&&` (no 1-call loops); prefer `edit`/`write` over heredocs; cap screenshot polish to 1–2 batched passes.',
+    '- Avoid premature `compress` (keep active plan intact).',
+    `- **On verification pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
+    `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verification fails 2×, or \`Re-plan if:\` hits.`,
+    '',
+    '### Review (`[plan review]` back on Planner)',
+    '- Read existing outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
+  ].filter((l) => l !== '')
+
+  if (effective.reviewEverySteps > 0) {
+    lines.push(`- Checkpoint interval: every ${effective.reviewEverySteps} Executor steps.`)
+  } else {
+    lines.push('- Execution mode: event-driven (Executor completes milestone without step checkpoints).')
+  }
+  if (effective.finalReview) {
+    lines.push('- Final Planner review enabled.')
+  }
+
+  return lines.join('\n')
+}
+
+/** Build a lightweight Planning nudge notice injected at tail when Planning drags or user answers a question. */
+export function buildPlanningNudge(kind, info = {}) {
+  const planner = info.planner || 'Planner'
+  const executor = info.executor || 'Executor'
+  let text = ''
+  let summary = ''
+
+  if (kind === 'post_answer') {
+    summary = 'User answered question; hand off to Executor soon'
+    text = `[orchestrator: planning nudge] User answered your question. Call ${HANDOFF_TOOL} within 1–2 steps so ${executor} executes; do NOT compress, do serial small reads, or mutate files in Planning.`
+  } else {
+    const steps = info.steps ?? 0
+    summary = `Planning nudge after ${steps} steps`
+    text = `[orchestrator: planning nudge] ${steps} Planning steps reached on ${planner}. Stop reading/compressing here — hand off target files, contracts, and verify commands via ${HANDOFF_TOOL} now so ${executor} executes.`
+  }
+
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary,
+    },
+  })
+}
+
+/** Build a lightweight Execution phase anchor injected on the next step after Executor runs `compress`. */
+export function buildExecutionAnchor({ executor, planSummary } = {}) {
+  const execLabel = executor || 'executor'
+  const planPart = planSummary ? ` (${planSummary})` : ''
+  const text = `[orchestrator: phase = executing] You remain in Execution phase on ${execLabel}${planPart}. File tools (edit/write) are UNLOCKED — continue executing in parallel batches and conclude directly on verification pass.`
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary: 'Post-compress execution phase anchor',
+    },
+  })
+}
+
+/** Build a zero-switch pacing nudge when Executor runs many steps in a single turn. */
+export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
+  const execLabel = executor || 'executor'
+  const planPart = planSummary ? ` (${planSummary})` : ''
+  const text = `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Batch independent tool calls in parallel (read/read_image/grep/bash with &&), stop minor visual/code micro-polishing, run final verification, and conclude.`
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary: `Execution pacing nudge after ${steps} steps`,
+    },
+  })
+}
+
+/** Build a durable [plan review] notice message injected when control returns to Planner. */
+export function buildReviewNotice(kind, info = {}) {
+  let text = ''
+  let summary = ''
+
+  if (kind === 'scheduled_checkpoint') {
+    const steps = info.steps ?? 0
+    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    summary = `Scheduled plan review after ${steps} executor step(s)`
+    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.`
+  } else if (kind === 'final_review') {
+    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    summary = 'Final plan review before closing turn'
+    text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.`
+  } else if (kind === 'user_interrupt') {
+    summary = 'User input interrupted execution; returned to Planner'
+    text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or call ${HANDOFF_TOOL} with a concise updated plan.`
+  } else {
+    summary = 'Returned to Planner for review'
+    text = `[orchestrator: phase -> planning] [plan review] Control returned to Planner (${info.detail || 'manual handback'}). Review progress and decide the next step.`
+  }
+
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary,
+    },
+  })
+}
+
+/** Check tool guard policy for the current Orchestrator phase. */
+export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null) {
+  if (!effective?.enabled) return undefined
+
+  if (sessionState.phase === 'planning') {
+    if (toolName === 'compress') {
+      return {
+        reason: `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
+      }
+    }
+    if ((activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
+      return {
+        reason: `Tool "${toolName}" is blocked during Plan Review to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
+      }
+    }
+    if (toolName === HANDBACK_TOOL) {
+      return {
+        reason: `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
+      }
+    }
+    if (effective.enforceReadOnlyInPlan && MUTATING_TOOLS.has(toolName)) {
+      return {
+        reason: `Tool "${toolName}" is blocked during Planning phase (read-only mode). Finish your concise plan and call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) can apply edits.`,
+      }
+    }
+    if (effective.blockShellInPlan && SHELL_TOOLS.has(toolName)) {
+      return {
+        reason: `Shell tool "${toolName}" is blocked during Planning phase by orchestrator policy. Finish your plan and call ${HANDOFF_TOOL} to run commands in Execution phase.`,
+      }
+    }
+    if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
+      const cmd = extractShellCommand(toolArgs)
+      const det = detectMutatingShellCommand(cmd)
+      if (det.mutating) {
+        return {
+          reason: `Shell command blocked during Planning phase (read-only mode: ${det.pattern}). Do NOT write files, edit code, or deploy via bash during Planning — finish your plan and call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
+        }
+      }
+    }
+  } else if (sessionState.phase === 'executing') {
+    if (toolName === HANDOFF_TOOL) {
+      return {
+        reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
+      }
+    }
+  }
+
+  return undefined
+}

@@ -1,0 +1,4 @@
+{
+  "title": "DSH Orchestrator",
+  "description": "Two-tier Planner-Executor model orchestration inside a single session across any available DSH providers."
+}
