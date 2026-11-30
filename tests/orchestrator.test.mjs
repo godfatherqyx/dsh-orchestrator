@@ -418,7 +418,7 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     assert.equal(stepAfterAnchor.messages.length, 0)
 
     // Executor pacing nudge fires every executorNudgeAfterSteps without switching models
-    assert.equal(controller.executorNudgeAfterSteps, 45)
+    assert.equal(controller.executorNudgeAfterSteps, 30)
     store.updateGlobal({ reviewEverySteps: 0 })
     const paced = new OrchestratorController({ store, llm: createMockLlm(), executorNudgeAfterSteps: 3 })
     const agent2 = createMockAgent('sess-pace')
@@ -438,6 +438,52 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     assert.equal(p4.messages.length, 0)
     paced.onInboxInserted(agent2, { source: { kind: 'user' } })
     assert.equal(paced._runtimeFor('sess-pace').executorStepsInTurn, 0)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool errors or handbacks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-smart-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 0,
+      finalReview: 'smart',
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-smart')
+    controller.onAgentCreated(agent)
+
+    // 1. Clean 1-handoff turn -> smart finalReview skips Planner re-entry
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Clean', plan: '- Do X' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    await controller.onPreStep({ agent, messages: [], step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 0)
+    assert.equal(store.getSession('sess-smart').phase, 'planning')
+
+    // 2. Turn with an Executor tool error -> smart finalReview triggers Planner review
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Err', plan: '- Do Y' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, message: { toolCallId: 't-err' } } })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+
+    // 3. Command supports smart | always | off and legacy on/off
+    const cmdSmart = await handleOrchestratorCommand({ agent, rawInput: 'final-review always', controller, store, llm })
+    assert.equal(cmdSmart.kind, 'success')
+    assert.equal(store.getEffective('sess-smart').finalReview, 'always')
+    const cmdOff = await handleOrchestratorCommand({ agent, rawInput: 'final off', controller, store, llm })
+    assert.equal(cmdOff.kind, 'success')
+    assert.equal(store.getEffective('sess-smart').finalReview, 'off')
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })

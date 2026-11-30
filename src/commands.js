@@ -21,7 +21,7 @@ function renderStatus(controller, sessionId) {
     `- Planner: ${formatRoute(eff.planner)}`,
     `- Executor: ${formatRoute(eff.executor)}`,
     `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
-    `- Final review: ${eff.finalReview ? 'on' : 'off'}`,
+    `- Final review: ${eff.finalReview}`,
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
   ]
@@ -43,7 +43,7 @@ function renderHelp() {
     '  pair <planner> <executor>          Set both Planner and Executor at once',
     '  models                             List all available models across DSH providers',
     '  review <N|off>                     Review after every N executor steps',
-    '  final-review <on|off>              Toggle final review when Executor finishes',
+    '  final-review <smart|always|off>   Control final review when Executor finishes',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
@@ -199,11 +199,15 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     }
   }
 
-  if (sub === 'final-review') {
+  if (sub === 'final-review' || sub === 'final') {
     const val = (tokens[1] || '').toLowerCase()
-    if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator final-review <on|off>' }
-    store.updateSession(sessionId, { finalReview: val === 'on' })
-    return { kind: 'success', text: `Final review ${val}.` }
+    const mapped = val === 'on' || val === 'always' ? 'always'
+      : val === 'off' ? 'off'
+      : (val === 'smart' || val === 'auto') ? 'smart'
+      : null
+    if (!mapped) return { kind: 'error', text: 'Usage: /orchestrator final-review <smart|always|off>' }
+    store.updateSession(sessionId, { finalReview: mapped })
+    return { kind: 'success', text: `Final review set to ${mapped}.` }
   }
 
   if (sub === 'approve') {

@@ -524,7 +524,8 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
 
 /**
  * Quantify Orchestrator ROI for a session's recorded steps by comparing actual cost
- * against a counterfactual run where every Executor step ran at the Planner's price.
+ * (including all cold-start switch costs) against a cold-start-adjusted counterfactual
+ * Planner-only run (where mid-session model switches wouldn't have caused cold prefills).
  */
 export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}, runtimeCostsByKey = {}) {
   const list = Array.isArray(steps) ? steps : []
@@ -542,31 +543,78 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
       plannerOnlyUsd: null,
       savedUsd: null,
       savedPct: null,
+      switchTaxUsd: null,
+      steadyHitAssumed: null,
       byRole: actual.byRole,
       byModel: actual.byModel,
       unpricedModels: actual.unpricedModels,
     }
   }
 
+  let sameBilled = 0
+  let sameRead = 0
+  for (let i = 1; i < list.length; i += 1) {
+    const cur = list[i]
+    const prev = list[i - 1]
+    const ck = (cur?.provider && cur?.model) ? `${cur.provider}/${cur.model}` : (cur?.model || cur?.provider || '')
+    const pk = (prev?.provider && prev?.model) ? `${prev.provider}/${prev.model}` : (prev?.model || prev?.provider || '')
+    if (ck && pk && ck === pk) {
+      const bi = numOr(cur?.billedInput, numOr(cur?.uncachedInput, 0) + numOr(cur?.cacheRead, 0) + numOr(cur?.cacheWrite, 0))
+      sameBilled += bi
+      sameRead += numOr(cur?.cacheRead, 0)
+    }
+  }
+  const steadyHit = sameBilled > 0 ? Math.min(0.98, Math.max(0, sameRead / sameBilled)) : 0.90
+
   let plannerOnlyUsd = 0
-  for (const s of list) {
-    if (s?.role === 'executor') {
+  let switchTaxUsd = 0
+  for (let i = 0; i < list.length; i += 1) {
+    const s = list[i]
+    const prev = i > 0 ? list[i - 1] : null
+    const prov = String(s?.provider || '').trim()
+    const mod = String(s?.model || '').trim()
+    const curKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
+    const pProvPrev = String(prev?.provider || '').trim()
+    const pModPrev = String(prev?.model || '').trim()
+    const prevKey = pProvPrev && pModPrev ? `${pProvPrev}/${pModPrev}` : (pModPrev || pProvPrev || '')
+    const isSwitch = Boolean(i > 0 && curKey && prevKey && curKey !== prevKey)
+
+    const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
+    const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
+
+    if (isSwitch && bi > 0 && curHit < steadyHit) {
+      const cfCacheRead = Math.round(bi * steadyHit)
+      const cfUncached = Math.max(0, bi - cfCacheRead)
+      const cfStep = {
+        uncachedInput: cfUncached,
+        cacheRead: cfCacheRead,
+        cacheWrite: 0,
+        billedInput: bi,
+        output: numOr(s?.output, 0),
+      }
+      plannerOnlyUsd += calculateStepCost(cfStep, plannerPricing)
+
+      const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curKey] || null)
+      const actualStepUsd = calculateStepCost(s, actualStepPricing)
+      const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
+      switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
+    } else if (s?.role === 'executor') {
       plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     } else {
-      const prov = String(s?.provider || '').trim()
-      const mod = String(s?.model || '').trim()
-      const k = prov && mod ? `${prov}/${mod}` : (mod || prov || 'unknown')
-      const pr = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[k] || null)
+      const pr = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curKey] || null)
       plannerOnlyUsd += calculateStepCost(s, pr)
     }
   }
-  const savedUsd = Math.max(0, plannerOnlyUsd - actual.totalUsd)
+
+  const savedUsd = plannerOnlyUsd - actual.totalUsd
   const savedPct = plannerOnlyUsd > 0 ? savedUsd / plannerOnlyUsd : null
   return {
     actualUsd: actual.totalUsd,
     plannerOnlyUsd,
     savedUsd,
     savedPct,
+    switchTaxUsd,
+    steadyHitAssumed: steadyHit,
     byRole: actual.byRole,
     byModel: actual.byModel,
     unpricedModels: actual.unpricedModels,

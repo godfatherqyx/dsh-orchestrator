@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.2.0-f59e0b?style=flat-square" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/Version-0.2.1-f59e0b?style=flat-square" alt="Version 0.2.1" />
 </p>
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
 - **Per-Role Model & Thinking Effort**: Independently configure **Planner** and **Executor** models across all providers registered in DSH, with live discovery of supported **Thinking Efforts** (`minimal`, `low`, `medium`, `high`, `xhigh`; single-effort models automatically display a `fixed` badge).
 - **Composer Quick Popover**: Toggle orchestration, swap models, or adjust thinking effort for the active conversation directly from the **Orchestrator** chip in the chat input bar.
-- **Granular Policies**: Configure periodic checkpoints (`reviewEverySteps`), automatic final review (`finalReview`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApprovalBeforeHandoff`).
+- **Granular Policies**: Configure periodic checkpoints (`reviewEverySteps`), smart final review (`finalReview: smart / always / off` — defaults to `smart`, triggering only on handbacks, tool errors, or multi-handoff turns), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApprovalBeforeHandoff`).
 
 ---
 
@@ -73,9 +73,9 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 | Metric | Description |
 | :--- | :--- |
-| **Estimated Savings** | Compares counterfactual *"If Planner-Only"* cost against actual orchestrated cost, showing exact USD saved and percentage reduction |
+| **Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual Planner-only baseline adjusts switch steps to steady-state hit rate so **Switch Tax** is honestly deducted |
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
-| **Executor Steady-State Cache Hit** | Excludes cold-start steps to measure true steady-state KV-Cache reuse during execution |
+| **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Model Steady** hit rate and **Switch S1** cold-start metrics |
 | **Token & Cache Breakdown** | Visual stacked bars for `Cache Read`, `Uncached Input`, `Cache Write`, and `Output` by role, plus a per-session ROI table |
 
 ---
@@ -142,7 +142,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator planner <model>` / `executor <model>` | Update Planner or Executor model individually |
 | `/orchestrator models` | List all auto-discovered models across DSH providers |
 | `/orchestrator review <N\|off>` | Set periodic checkpoint interval in steps (or disable) |
-| `/orchestrator final <on\|off>` | Toggle automatic Planner final review |
+| `/orchestrator final <smart\|always\|off>` | Set final review policy (`smart` triggers only on errors/handbacks) |
 | `/orchestrator readonly <on\|off>` | Toggle read-only tool guard during Planning phase |
 | `/orchestrator handback` | Manually hand control back to the Planner |
 | `/orchestrator reset` | Clear session overrides and restore global defaults |

@@ -7,19 +7,32 @@ import { normalizePricingOverride } from './pricing.js'
 
 export const DEFAULT_MAX_SESSIONS = 200
 export const DEFAULT_MAX_HISTORY = 50
-export const CURRENT_STORAGE_VERSION = 3
+export const CURRENT_STORAGE_VERSION = 4
 
 export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
   defaultEnabled: false,
   planner: null,
   executor: null,
   reviewEverySteps: 0,
-  finalReview: false,
+  finalReview: 'smart',
   requireUserApproval: false,
   enforceReadOnlyInPlan: true,
   blockShellInPlan: false,
   maxHandoffsPerTurn: 20,
 })
+
+/** Normalize finalReview policy ('smart' | 'always' | 'off'), tolerating legacy booleans. */
+export function normalizeFinalReview(value, fallback = DEFAULT_GLOBAL_CONFIG.finalReview) {
+  if (value === true) return 'always'
+  if (value === false) return 'off'
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase()
+    if (v === 'smart' || v === 'auto') return 'smart'
+    if (v === 'always' || v === 'on' || v === 'true') return 'always'
+    if (v === 'off' || v === 'never' || v === 'false') return 'off'
+  }
+  return fallback
+}
 
 /** Normalize a route selection object or return null if invalid. */
 export function normalizeRoute(raw) {
@@ -46,7 +59,7 @@ function normalizeGlobal(raw) {
     planner: normalizeRoute(g.planner),
     executor: normalizeRoute(g.executor),
     reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
-    finalReview: typeof g.finalReview === 'boolean' ? g.finalReview : DEFAULT_GLOBAL_CONFIG.finalReview,
+    finalReview: normalizeFinalReview(g.finalReview, DEFAULT_GLOBAL_CONFIG.finalReview),
     requireUserApproval: typeof g.requireUserApproval === 'boolean' ? g.requireUserApproval : DEFAULT_GLOBAL_CONFIG.requireUserApproval,
     enforceReadOnlyInPlan: typeof g.enforceReadOnlyInPlan === 'boolean' ? g.enforceReadOnlyInPlan : DEFAULT_GLOBAL_CONFIG.enforceReadOnlyInPlan,
     blockShellInPlan: typeof g.blockShellInPlan === 'boolean' ? g.blockShellInPlan : DEFAULT_GLOBAL_CONFIG.blockShellInPlan,
@@ -88,7 +101,10 @@ function normalizeSession(raw) {
   if (raw.planner !== undefined) base.planner = raw.planner === null ? null : normalizeRoute(raw.planner)
   if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
   if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
-  if (typeof raw.finalReview === 'boolean') base.finalReview = raw.finalReview
+  if (raw.finalReview !== undefined && raw.finalReview !== null) {
+    const fr = normalizeFinalReview(raw.finalReview, null)
+    if (fr) base.finalReview = fr
+  }
   if (typeof raw.requireUserApproval === 'boolean') base.requireUserApproval = raw.requireUserApproval
   if (typeof raw.enforceReadOnlyInPlan === 'boolean') base.enforceReadOnlyInPlan = raw.enforceReadOnlyInPlan
   if (typeof raw.blockShellInPlan === 'boolean') base.blockShellInPlan = raw.blockShellInPlan
@@ -115,7 +131,7 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     planner: session && session.planner !== undefined ? session.planner : globalCfg.planner,
     executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
     reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
-    finalReview: session && typeof session.finalReview === 'boolean' ? session.finalReview : globalCfg.finalReview,
+    finalReview: session && session.finalReview !== undefined ? normalizeFinalReview(session.finalReview, globalCfg.finalReview) : globalCfg.finalReview,
     requireUserApproval: session && typeof session.requireUserApproval === 'boolean' ? session.requireUserApproval : globalCfg.requireUserApproval,
     enforceReadOnlyInPlan: session && typeof session.enforceReadOnlyInPlan === 'boolean' ? session.enforceReadOnlyInPlan : globalCfg.enforceReadOnlyInPlan,
     blockShellInPlan: session && typeof session.blockShellInPlan === 'boolean' ? session.blockShellInPlan : globalCfg.blockShellInPlan,
@@ -180,14 +196,22 @@ export class OrchestratorStore {
       // Migrate legacy v1/v2 defaults -> v3 event-driven defaults (reviewEverySteps=0, maxHandoffsPerTurn=20)
       if (prevVersion < CURRENT_STORAGE_VERSION) {
         migrated = true
-        if (prevVersion < 2 && globalCfg.reviewEverySteps === 6 && globalCfg.finalReview === true) {
+        if (prevVersion < 2 && globalCfg.reviewEverySteps === 6 && globalCfg.finalReview === 'always') {
           globalCfg.finalReview = DEFAULT_GLOBAL_CONFIG.finalReview
         }
-        if (globalCfg.reviewEverySteps === 12 || globalCfg.reviewEverySteps === 6) {
-          globalCfg.reviewEverySteps = DEFAULT_GLOBAL_CONFIG.reviewEverySteps
+        if (prevVersion < 3) {
+          if (globalCfg.reviewEverySteps === 12 || globalCfg.reviewEverySteps === 6) {
+            globalCfg.reviewEverySteps = DEFAULT_GLOBAL_CONFIG.reviewEverySteps
+          }
+          if (globalCfg.maxHandoffsPerTurn === 8) {
+            globalCfg.maxHandoffsPerTurn = DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn
+          }
         }
-        if (globalCfg.maxHandoffsPerTurn === 8) {
-          globalCfg.maxHandoffsPerTurn = DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn
+        if (prevVersion < 4) {
+          if (globalCfg.finalReview === 'always') globalCfg.finalReview = 'smart'
+          for (const s of Object.values(sessions)) {
+            if (s && s.finalReview === 'always') s.finalReview = 'smart'
+          }
         }
       }
       this.data = {
@@ -240,7 +264,7 @@ export class OrchestratorStore {
     if (typeof config.reviewEverySteps === 'number' && force) {
       g.reviewEverySteps = normalizePositiveInt(config.reviewEverySteps, g.reviewEverySteps, 0, 100)
     }
-    if (typeof config.finalReview === 'boolean' && force) g.finalReview = config.finalReview
+    if (config.finalReview !== undefined && force) g.finalReview = normalizeFinalReview(config.finalReview, g.finalReview)
     if (typeof config.requireUserApproval === 'boolean' && force) g.requireUserApproval = config.requireUserApproval
     if (typeof config.enforceReadOnlyInPlan === 'boolean' && force) g.enforceReadOnlyInPlan = config.enforceReadOnlyInPlan
     if (typeof config.blockShellInPlan === 'boolean' && force) g.blockShellInPlan = config.blockShellInPlan
@@ -307,7 +331,7 @@ export class OrchestratorStore {
     if (patch.planner !== undefined) g.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
     if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
     if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
-    if (typeof patch.finalReview === 'boolean') g.finalReview = patch.finalReview
+    if (patch.finalReview !== undefined) g.finalReview = normalizeFinalReview(patch.finalReview, g.finalReview)
     if (typeof patch.requireUserApproval === 'boolean') g.requireUserApproval = patch.requireUserApproval
     if (typeof patch.enforceReadOnlyInPlan === 'boolean') g.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
     if (typeof patch.blockShellInPlan === 'boolean') g.blockShellInPlan = patch.blockShellInPlan
@@ -337,7 +361,10 @@ export class OrchestratorStore {
     }
     if ('finalReview' in patch) {
       if (patch.finalReview === undefined || patch.finalReview === null) delete s.finalReview
-      else if (typeof patch.finalReview === 'boolean') s.finalReview = patch.finalReview
+      else {
+        const fr = normalizeFinalReview(patch.finalReview, null)
+        if (fr) s.finalReview = fr
+      }
     }
     if ('requireUserApproval' in patch) {
       if (patch.requireUserApproval === undefined || patch.requireUserApproval === null) delete s.requireUserApproval

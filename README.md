@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.2.0-f59e0b?style=flat-square" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/Version-0.2.1-f59e0b?style=flat-square" alt="Version 0.2.1" />
 </p>
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
 - **双模型与思考强度独立配置**：分别为 **Planner** 和 **Executor** 选择任意已注册供应商的模型，并支持实时读取模型支持的 **思考强度（Thinking Effort）**（如 `minimal` / `low` / `medium` / `high` / `xhigh`；仅支持单一强度的模型自动显示 `fixed` 徽章）。
 - **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
-- **策略细粒度控制**：支持配置每 `N` 步自动复核（`reviewEverySteps`）、完成前最终验收（`finalReview`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApprovalBeforeHandoff`）。
+- **策略细粒度控制**：支持配置每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`，默认仅在异常或回退时触发终审以消除无谓冷启动税）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApprovalBeforeHandoff`）。
 
 ---
 
@@ -73,9 +73,9 @@ flowchart LR
 
 | 指标 | 说明 |
 | :--- | :--- |
-| **预计节省（Estimated Savings）** | 对比「全程使用 Planner 模型」的理论花费与「Planner + Executor 混合编排」的实际花费，直接给出节省金额与百分比 |
-| **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（通常可达 70%–85%） |
-| **Executor 稳态缓存命中率** | 自动排除冷启动首步，计算 Executor 连续执行阶段的真实 KV-Cache 命中率 |
+| **净节省成本（Net Savings）** | 实际混合花费已全额计入每次切换的冷启动预填充费用，反事实基准则按稳态命中率还原未切换情境，真实扣除「切换冷启动税（Switch Tax）」 |
+| **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（通常可达 70%–95%） |
+| **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数**（Switch S1） |
 | **分角色 Token 构成** | 可视化展示 Planner 与 Executor 各自的 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 分布与单会话 ROI 明细 |
 
 ---
@@ -142,7 +142,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator planner <model>` / `executor <model>` | 单独修改 Planner 或 Executor 模型 |
 | `/orchestrator models` | 列出当前 DSH 已发现的所有可用模型 |
 | `/orchestrator review <N\|off>` | 设置每 N 步触发一次检查点复核（或关闭） |
-| `/orchestrator final <on\|off>` | 开启或关闭完成前的 Planner 最终验收 |
+| `/orchestrator final <smart\|always\|off>` | 设置结束前 Planner 终审策略（推荐 `smart`：仅异常/回退时触发） |
 | `/orchestrator readonly <on\|off>` | 开启或关闭规划阶段的只读工具守卫 |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
 | `/orchestrator reset` | 重置当前会话覆盖项，恢复全局默认配置 |

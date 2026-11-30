@@ -191,8 +191,10 @@ export function buildProtocolSection({ effective }) {
   } else {
     lines.push('- Execution mode: event-driven (Executor completes milestone without step checkpoints).')
   }
-  if (effective.finalReview) {
-    lines.push('- Final Planner review enabled.')
+  if (effective.finalReview === 'always' || effective.finalReview === true) {
+    lines.push('- Final Planner review: always.')
+  } else if (effective.finalReview === 'smart') {
+    lines.push('- Final Planner review: smart (triggers on handbacks, tool errors, or multi-handoff turns).')
   }
 
   return lines.join('\n')

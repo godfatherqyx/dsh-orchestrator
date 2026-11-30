@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { fetchModelCatalog } from '../src/catalog.js'
 import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, resolveModelPricing } from '../src/pricing.js'
-import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, computeSteadyStateHitRate, summarizeSteps } from '../src/telemetry.js'
+import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from '../src/telemetry.js'
 
 test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, contextWindow, and modalities', async () => {
   const llm = {
@@ -59,7 +59,7 @@ test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, 
 })
 
 test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner-only vs Actual ROI', async () => {
-  assert.equal(DEFAULT_MAX_STEPS_PER_SESSION, 500)
+  assert.equal(DEFAULT_MAX_STEPS_PER_SESSION, 1000)
   const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-tel-'))
   let store
   try {
@@ -104,10 +104,17 @@ test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner
     const steady = computeSteadyStateHitRate(tel.steps, 'executor')
     assert.ok(Math.abs(steady - (42000 / 43000)) < 1e-9)
 
+    const cache = analyzeCacheTelemetry(tel.steps)
+    assert.equal(cache.switchCount, 1)
+    assert.equal(cache.switchHitRate, 0)
+    assert.equal(cache.switchUncachedTokens, 42000)
+    assert.ok(Math.abs(cache.sameModelSteadyHitRate - (42000 / 43000)) < 1e-9)
+
     const savings = calculateOrchestratorSavings(tel.steps, { provider: 'qwen-token-plan-cn', model: 'qwen4-max' })
     assert.ok(savings.plannerOnlyUsd > savings.actualUsd)
-    assert.ok(savings.savedUsd > 0.05)
-    assert.ok(savings.savedPct > 0.4)
+    assert.ok(savings.savedUsd > 0)
+    assert.ok(savings.savedPct > 0)
+    assert.ok(savings.switchTaxUsd > 0)
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })

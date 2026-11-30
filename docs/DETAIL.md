@@ -1,4 +1,4 @@
-# DSH-Orchestrator (v0.2.0)
+# DSH-Orchestrator (v0.2.1)
 
 DSH-Orchestrator brings two-phase **Planner ↔ Executor** orchestration natively into DeepSeek Harness (DSH).
 
@@ -24,7 +24,7 @@ DSH-Orchestrator brings two-phase **Planner ↔ Executor** orchestration nativel
   - `/orchestrator planner <model>` / `executor <model>` — set an individual role model
   - `/orchestrator models` — list all available models across DSH providers
   - `/orchestrator review <N|off>` — set periodic review interval
-  - `/orchestrator final <on|off>` — toggle final review on turn completion
+  - `/orchestrator final <smart|always|off>` — set final review policy (`smart` triggers on errors/handbacks)
   - `/orchestrator readonly <on|off>` — toggle read-only guard during Planning
   - `/orchestrator handback` — manually return control to the Planner
   - `/orchestrator reset` — reset session overrides to global defaults

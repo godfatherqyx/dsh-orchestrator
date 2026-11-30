@@ -8,7 +8,7 @@ import { attachCatalogPricing, calculateOrchestratorSavings } from './src/pricin
 import { HANDBACK_TOOL, HANDOFF_TOOL } from './src/protocol.js'
 import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore, normalizeRoute } from './src/storage.js'
-import { TelemetryStore, computeSteadyStateHitRate, summarizeSteps } from './src/telemetry.js'
+import { TelemetryStore, analyzeCacheTelemetry, summarizeSteps } from './src/telemetry.js'
 
 export default class OrchestratorService extends Service {
   static inject = ['agents', 'llm', 'tools', 'systemPrompt']
@@ -270,22 +270,47 @@ export default class OrchestratorService extends Service {
     let totalActualExecutorUsd = 0
     let totalPlannerOnlyUsd = 0
     let totalSavedUsd = 0
+    let totalSwitchTaxUsd = 0
     let pricedSessionCount = 0
+
+    let aggOverallBilled = 0
+    let aggOverallRead = 0
+    let aggSameModelBilled = 0
+    let aggSameModelRead = 0
+    let aggExecSameBilled = 0
+    let aggExecSameRead = 0
+    let aggSwitchCount = 0
+    let aggSwitchBilled = 0
+    let aggSwitchRead = 0
+    let aggSwitchUncached = 0
 
     const sessions = rawSessions.map((s) => {
       const tel = telMap.get(s.sessionId) || null
       const steps = this.telemetry.data.sessions?.[s.sessionId]?.steps || []
       const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0)))
       const savings = steps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
-      const execSteadyHit = steps.length > 0 ? computeSteadyStateHitRate(steps, 'executor') : null
+      const cacheMetrics = steps.length > 0 ? analyzeCacheTelemetry(steps) : null
 
       if (isOrchestrated && steps.length > 0) {
         orchestratedCount += 1
         orchestratedSteps.push(...steps)
+        if (cacheMetrics?.raw) {
+          aggOverallBilled += cacheMetrics.raw.overallBilled
+          aggOverallRead += cacheMetrics.raw.overallRead
+          aggSameModelBilled += cacheMetrics.raw.sameModelBilled
+          aggSameModelRead += cacheMetrics.raw.sameModelRead
+          aggExecSameBilled += cacheMetrics.raw.executorSameModelBilled
+          aggExecSameRead += cacheMetrics.raw.executorSameModelRead
+          aggSwitchCount += cacheMetrics.raw.switchCount
+          aggSwitchBilled += cacheMetrics.raw.switchBilled
+          aggSwitchRead += cacheMetrics.raw.switchRead
+          aggSwitchUncached += cacheMetrics.raw.switchUncachedTokens
+        }
         if (savings) {
           totalActualUsd += savings.actualUsd
           totalActualPlannerUsd += savings.byRole?.planner || 0
           totalActualExecutorUsd += savings.byRole?.executor || 0
+          totalSwitchTaxUsd += savings.switchTaxUsd || 0
           if (typeof savings.plannerOnlyUsd === 'number') {
             totalPlannerOnlyUsd += savings.plannerOnlyUsd
             totalSavedUsd += savings.savedUsd || 0
@@ -296,7 +321,22 @@ export default class OrchestratorService extends Service {
 
       return {
         ...s,
-        telemetry: tel ? { ...tel, executorSteadyHitRate: execSteadyHit } : null,
+        telemetry: tel
+          ? {
+              ...tel,
+              executorSteadyHitRate: cacheMetrics?.executorSteadyHitRate ?? null,
+              cacheMetrics: cacheMetrics
+                ? {
+                    overallHitRate: cacheMetrics.overallHitRate,
+                    sameModelSteadyHitRate: cacheMetrics.sameModelSteadyHitRate,
+                    executorSteadyHitRate: cacheMetrics.executorSteadyHitRate,
+                    switchCount: cacheMetrics.switchCount,
+                    switchHitRate: cacheMetrics.switchHitRate,
+                    switchUncachedTokens: cacheMetrics.switchUncachedTokens,
+                  }
+                : null,
+            }
+          : null,
         savings,
       }
     })
@@ -306,7 +346,13 @@ export default class OrchestratorService extends Service {
       sessionCount: orchestratedCount,
       pricedSessionCount,
       summary: impactSummary,
-      executorSteadyHitRate: computeSteadyStateHitRate(orchestratedSteps, 'executor'),
+      overallHitRate: aggOverallBilled > 0 ? aggOverallRead / aggOverallBilled : null,
+      sameModelSteadyHitRate: aggSameModelBilled > 0 ? aggSameModelRead / aggSameModelBilled : null,
+      executorSteadyHitRate: aggExecSameBilled > 0 ? aggExecSameRead / aggExecSameBilled : null,
+      switchCount: aggSwitchCount,
+      switchHitRate: aggSwitchBilled > 0 ? aggSwitchRead / aggSwitchBilled : null,
+      switchUncachedTokens: aggSwitchUncached,
+      switchTaxUsd: pricedSessionCount > 0 ? totalSwitchTaxUsd : null,
       stepOffloadRate: impactSummary.stepCount > 0 ? impactSummary.byRole.executor.stepCount / impactSummary.stepCount : null,
       actualUsd: totalActualUsd,
       actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd },

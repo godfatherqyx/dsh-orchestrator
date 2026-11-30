@@ -5,7 +5,7 @@ import { calculateStepsCost } from './pricing.js'
 import { defaultStorageDir } from './storage.js'
 
 export const DEFAULT_MAX_TELEMETRY_SESSIONS = 100
-export const DEFAULT_MAX_STEPS_PER_SESSION = 500
+export const DEFAULT_MAX_STEPS_PER_SESSION = 1000
 
 function num(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
@@ -104,15 +104,114 @@ export function summarizeSteps(steps) {
   }
 }
 
-/** Compute steady-state (S2+, excluding cold step 1) cache hit rate for a step list or role. */
+function stepModelKey(step) {
+  const p = String(step?.provider || '').trim()
+  const m = String(step?.model || '').trim()
+  return p && m ? `${p}/${m}` : (m || p || '')
+}
+
+function stepBilledInput(step) {
+  return num(step?.billedInput) || (num(step?.uncachedInput) + num(step?.cacheRead) + num(step?.cacheWrite))
+}
+
+/**
+ * Analyze single-session cache behavior with zero cross-session concatenation bias:
+ * - overallHitRate: full-volume hit rate across all steps (including cold starts)
+ * - sameModelSteadyHitRate: hit rate across consecutive same-model steps (diagnostics)
+ * - switchHitRate / switchCount / switchUncachedTokens: cold-start cost on model switches
+ */
+export function analyzeCacheTelemetry(steps) {
+  const list = Array.isArray(steps) ? steps : []
+  let overallBilled = 0
+  let overallRead = 0
+  let sameModelBilled = 0
+  let sameModelRead = 0
+  let executorSameModelBilled = 0
+  let executorSameModelRead = 0
+  let plannerSameModelBilled = 0
+  let plannerSameModelRead = 0
+  let switchCount = 0
+  let switchBilled = 0
+  let switchRead = 0
+  let switchUncachedTokens = 0
+
+  for (let i = 0; i < list.length; i += 1) {
+    const cur = list[i]
+    const bi = stepBilledInput(cur)
+    const cr = num(cur?.cacheRead)
+    overallBilled += bi
+    overallRead += cr
+
+    if (i === 0) continue
+    const prev = list[i - 1]
+    const curKey = stepModelKey(cur)
+    const prevKey = stepModelKey(prev)
+    const sameModel = curKey && prevKey ? curKey === prevKey : (cur?.role && cur?.role === prev?.role)
+    const isSwitch = Boolean(curKey && prevKey && curKey !== prevKey)
+
+    if (isSwitch) {
+      switchCount += 1
+      switchBilled += bi
+      switchRead += cr
+      switchUncachedTokens += num(cur?.uncachedInput) + num(cur?.cacheWrite)
+    } else if (sameModel) {
+      sameModelBilled += bi
+      sameModelRead += cr
+      if (cur?.role === 'executor') {
+        executorSameModelBilled += bi
+        executorSameModelRead += cr
+      } else if (cur?.role === 'planner') {
+        plannerSameModelBilled += bi
+        plannerSameModelRead += cr
+      }
+    }
+  }
+
+  return {
+    overallHitRate: overallBilled > 0 ? overallRead / overallBilled : null,
+    sameModelSteadyHitRate: sameModelBilled > 0 ? sameModelRead / sameModelBilled : null,
+    executorSteadyHitRate: executorSameModelBilled > 0 ? executorSameModelRead / executorSameModelBilled : null,
+    plannerSteadyHitRate: plannerSameModelBilled > 0 ? plannerSameModelRead / plannerSameModelBilled : null,
+    switchCount,
+    switchHitRate: switchBilled > 0 ? switchRead / switchBilled : null,
+    switchUncachedTokens,
+    switchBilledInput: switchBilled,
+    raw: {
+      overallBilled,
+      overallRead,
+      sameModelBilled,
+      sameModelRead,
+      executorSameModelBilled,
+      executorSameModelRead,
+      plannerSameModelBilled,
+      plannerSameModelRead,
+      switchCount,
+      switchBilled,
+      switchRead,
+      switchUncachedTokens,
+    },
+  }
+}
+
+/** Compute same-model steady-state cache hit rate (excludes cold-start switch steps). */
 export function computeSteadyStateHitRate(steps, role = null) {
-  const list = (Array.isArray(steps) ? steps : []).filter((s) => !role || s?.role === role)
-  if (list.length <= 1) return null
+  const analysis = analyzeCacheTelemetry(steps)
+  if (role === 'executor') return analysis.executorSteadyHitRate
+  if (role === 'planner') return analysis.plannerSteadyHitRate
+  if (!role) return analysis.sameModelSteadyHitRate
+  const list = Array.isArray(steps) ? steps : []
   let billed = 0
   let read = 0
-  for (const s of list.slice(1)) {
-    billed += num(s.billedInput) || (num(s.uncachedInput) + num(s.cacheRead) + num(s.cacheWrite))
-    read += num(s.cacheRead)
+  for (let i = 1; i < list.length; i += 1) {
+    const cur = list[i]
+    if (cur?.role !== role) continue
+    const prev = list[i - 1]
+    const curKey = stepModelKey(cur)
+    const prevKey = stepModelKey(prev)
+    const same = curKey && prevKey ? curKey === prevKey : cur?.role === prev?.role
+    if (!same) continue
+    billed += stepBilledInput(cur)
+    read += num(cur?.cacheRead)
   }
   return billed > 0 ? read / billed : null
 }

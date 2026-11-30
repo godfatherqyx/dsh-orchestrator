@@ -20,7 +20,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 45 }) {
+  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -43,6 +43,8 @@ export class OrchestratorController {
         compressCallId: null,
         pendingPhaseAnchor: false,
         executorStepsInTurn: 0,
+        hadHandbackInTurn: false,
+        toolErrorsInTurn: 0,
       }
       this.runtime.set(sessionId, rt)
     }
@@ -159,6 +161,8 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.executorStepsInTurn = 0
+    rt.hadHandbackInTurn = false
+    rt.toolErrorsInTurn = 0
 
     if (wasExecuting) {
       rt.pendingReview = { kind: 'user_interrupt' }
@@ -303,15 +307,17 @@ export class OrchestratorController {
     }
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
+      const state = this.store.getSession(sessionId)
+      if (state?.phase === 'executing' && (event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)) {
+        rt.toolErrorsInTurn += 1
+      }
       if (callId && rt.askQuestionCallId && callId === rt.askQuestionCallId) {
         rt.askQuestionCallId = null
-        const state = this.store.getSession(sessionId)
         if (!state || state.phase === 'planning') {
           rt.pendingPlanningNudge = { kind: 'post_answer' }
         }
       } else if (callId && rt.compressCallId && callId === rt.compressCallId) {
         rt.compressCallId = null
-        const state = this.store.getSession(sessionId)
         if (state?.phase === 'executing') {
           rt.pendingPhaseAnchor = true
         }
@@ -351,9 +357,19 @@ export class OrchestratorController {
     this.store.scheduleSave()
   }
 
+  _shouldRunFinalReview(effective, state, rt) {
+    const mode = effective?.finalReview
+    if (mode === 'off' || mode === false) return false
+    if (mode === 'always' || mode === true) return true
+    if (mode === 'smart') {
+      return Boolean(rt.hadHandbackInTurn || rt.toolErrorsInTurn > 0 || state.handoffsInTurn > 1)
+    }
+    return false
+  }
+
   /**
    * Fires when the turn is about to close (no live tool calls, no nextStep input).
-   * If in Execution phase and finalReview is enabled, steer the turn into a Planner review step.
+   * If in Execution phase and finalReview policy triggers, steer the turn into a Planner review step.
    */
   onTurnStopping({ agent }) {
     if (!agent) return
@@ -367,13 +383,16 @@ export class OrchestratorController {
 
     const plannerSel = toModelSelection(effective.planner)
     const plannerAvailable = plannerSel && validateRouteAvailable(this.llm, effective.planner).ok
+    const shouldReview = this._shouldRunFinalReview(effective, state, rt)
 
     // Edge case: if scheduled checkpoint flipped phase to 'planning' at the very end of the turn
     // (Executor's final text step hit reviewEverySteps), consume the stale scheduled pendingReview.
     if (state.phase !== 'executing') {
       if (rt.pendingReview?.kind === 'scheduled_checkpoint') {
         rt.pendingReview = null
-        if (effective.finalReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
+        rt.hadHandbackInTurn = false
+        rt.toolErrorsInTurn = 0
+        if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
           rt.activeReviewKind = 'final_review'
           this.store.pushHistory(sessionId, {
             type: 'final_review',
@@ -403,8 +422,10 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.executorStepsInTurn = 0
+    rt.hadHandbackInTurn = false
+    rt.toolErrorsInTurn = 0
 
-    if (effective.finalReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
+    if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
       rt.activeReviewKind = 'final_review'
       this.store.pushHistory(sessionId, {
         type: 'final_review',
@@ -618,6 +639,7 @@ export class OrchestratorController {
 
     state.phase = 'planning'
     state.executorStepsSinceReview = 0
+    rt.hadHandbackInTurn = true
     // Do NOT increment handoffsInTurn on handback; only Planner -> Executor handoffs count toward the limit.
     state.updatedAt = Date.now()
 
