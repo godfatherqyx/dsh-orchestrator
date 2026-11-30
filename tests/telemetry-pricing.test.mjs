@@ -160,5 +160,15 @@ test('package & RPC contract: index.js REMOTE_METHODS matches client.js and pack
   for (const m of expected) {
     assert.ok(idx.includes(`direct('${m}')`), `Missing direct('${m}') in index.js REMOTE_METHODS`)
     assert.ok(client.includes(`'${m}'`), `Missing '${m}' RPC call in client.js`)
+    const sigMatch = idx.match(new RegExp(`async\\s+${m}\\(([^)]*)\\)`))
+    assert.ok(sigMatch, `Missing method definition async ${m}(...) in index.js`)
+    const rawParams = sigMatch[1].trim()
+    if (rawParams) {
+      const params = rawParams.split(',').map((p) => p.trim())
+      assert.equal(new Set(params).size, params.length, `Duplicate params in ${m}`)
+      for (const p of params) {
+        assert.match(p, /^[A-Za-z_$][\w$]*$/, `Typert forbids default/destructuring/rest param "${p}" in ${m}`)
+      }
+    }
   }
 })

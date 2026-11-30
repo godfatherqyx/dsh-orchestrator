@@ -244,7 +244,7 @@ export default class OrchestratorService extends Service {
 
   // ---- Typert Remote methods for Client UI ----
 
-  async getCatalog(force = false) {
+  async getCatalog(force) {
     if (!force && this._catalogCache && (Date.now() - this._catalogCache.ts) < 15000) {
       const enriched = attachCatalogPricing(this._catalogCache.raw, this.store.getPricingOverrides())
       return { ...enriched, suggestedPair: suggestDefaultPair(enriched) }
