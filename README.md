@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.2.2-f59e0b?style=flat-square" alt="Version 0.2.2" />
+  <img src="https://img.shields.io/badge/Version-0.2.3-f59e0b?style=flat-square" alt="Version 0.2.3" />
 </p>
 
 ---
@@ -73,9 +73,9 @@ flowchart LR
 
 | 指标 | 说明 |
 | :--- | :--- |
-| **净节省成本（Net Savings）** | 实际混合花费已全额计入每次切换的冷启动预填充费用，反事实基准则按稳态命中率还原未切换情境，真实扣除「切换冷启动税（Switch Tax）」 |
+| **净节省成本（Net Savings）** | 实际混合花费全额计入所有冷启动成本；反事实基准与 **Switch Tax** 为**估算值**（按同会话同模型稳态 `cacheRead`/`cacheWrite` 比例还原，上限 `98%`、无同模型样本时默认 `90%`），而 `switchUncachedTokens` 展示切换首步真实观测的未缓存 Token 绝对量 |
 | **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（通常可达 70%–95%） |
-| **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数**（Switch S1） |
+| **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
 | **分角色 Token 构成** | 可视化展示 Planner 与 Executor 各自的 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 分布与单会话 ROI 明细 |
 
 ---

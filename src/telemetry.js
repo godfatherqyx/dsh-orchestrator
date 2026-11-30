@@ -12,7 +12,7 @@ function num(v) {
 }
 
 /** Extract normalized per-step Token & Cache metering from a DSH assistant/message usage block. */
-export function extractStepUsage({ turn = 1, step = 1, provider = '', model = '', role = 'single', usage = {}, durationMs = 0, ts = Date.now() }) {
+export function extractStepUsage({ turn = 1, step = 1, provider = '', model = '', reasoningEffort = '', role = 'single', usage = {}, durationMs = 0, ts = Date.now() }) {
   const uncachedInput = num(usage.inputTokens)
   const cacheRead = num(usage.cacheReadTokens)
   const cacheWrite = num(usage.cacheWriteTokens)
@@ -24,12 +24,14 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
     : billedInput + output
   const cacheHitRate = billedInput > 0 ? cacheRead / billedInput : null
   const normalizedRole = role === 'planner' || role === 'executor' ? role : 'single'
+  const effort = String(reasoningEffort || '').trim()
   return {
     ts,
     turn: num(turn) || 1,
     step: num(step) || 1,
     provider: String(provider || ''),
     model: String(model || ''),
+    ...(effort ? { reasoningEffort: effort } : {}),
     role: normalizedRole,
     uncachedInput,
     cacheRead,
@@ -110,6 +112,13 @@ function stepModelKey(step) {
   return p && m ? `${p}/${m}` : (m || p || '')
 }
 
+function stepRouteKey(step) {
+  const base = stepModelKey(step)
+  if (!base) return ''
+  const effort = String(step?.reasoningEffort || '').trim()
+  return effort ? `${base}@${effort}` : base
+}
+
 function stepBilledInput(step) {
   return num(step?.billedInput) || (num(step?.uncachedInput) + num(step?.cacheRead) + num(step?.cacheWrite))
 }
@@ -117,8 +126,8 @@ function stepBilledInput(step) {
 /**
  * Analyze single-session cache behavior with zero cross-session concatenation bias:
  * - overallHitRate: full-volume hit rate across all steps (including cold starts)
- * - sameModelSteadyHitRate: hit rate across consecutive same-model steps (diagnostics)
- * - switchHitRate / switchCount / switchUncachedTokens: cold-start cost on model switches
+ * - sameModelSteadyHitRate: hit rate across consecutive same-route steps (diagnostics)
+ * - switchHitRate / switchCount / switchUncachedTokens: cold-start cost on model/effort switches
  */
 export function analyzeCacheTelemetry(steps) {
   const list = Array.isArray(steps) ? steps : []
@@ -144,10 +153,13 @@ export function analyzeCacheTelemetry(steps) {
 
     if (i === 0) continue
     const prev = list[i - 1]
-    const curKey = stepModelKey(cur)
-    const prevKey = stepModelKey(prev)
-    const sameModel = curKey && prevKey ? curKey === prevKey : (cur?.role && cur?.role === prev?.role)
-    const isSwitch = Boolean(curKey && prevKey && curKey !== prevKey)
+    const curKey = stepRouteKey(cur)
+    const prevKey = stepRouteKey(prev)
+    const hasBothKeys = Boolean(curKey && prevKey)
+    const isSwitch = hasBothKeys
+      ? curKey !== prevKey
+      : Boolean(cur?.role && prev?.role && cur.role !== prev.role)
+    const sameModel = hasBothKeys && curKey === prevKey
 
     if (isSwitch) {
       switchCount += 1
@@ -206,9 +218,9 @@ export function computeSteadyStateHitRate(steps, role = null) {
     const cur = list[i]
     if (cur?.role !== role) continue
     const prev = list[i - 1]
-    const curKey = stepModelKey(cur)
-    const prevKey = stepModelKey(prev)
-    const same = curKey && prevKey ? curKey === prevKey : cur?.role === prev?.role
+    const curKey = stepRouteKey(cur)
+    const prevKey = stepRouteKey(prev)
+    const same = Boolean(curKey && prevKey && curKey === prevKey)
     if (!same) continue
     billed += stepBilledInput(cur)
     read += num(cur?.cacheRead)
@@ -289,7 +301,7 @@ export class TelemetryStore {
     return this.data
   }
 
-  recordSessionEvent(session, event, roleHint = 'single') {
+  recordSessionEvent(session, event, roleHint = 'single', routeHint = null) {
     if (!session || !event) return null
     const sessionId = session.id
     if (!sessionId) return null
@@ -319,8 +331,9 @@ export class TelemetryStore {
     const entry = extractStepUsage({
       turn,
       step,
-      provider: source.provider || '',
-      model: source.model || '',
+      provider: source.provider || routeHint?.provider || '',
+      model: source.model || routeHint?.model || '',
+      reasoningEffort: source.reasoningEffort || routeHint?.reasoningEffort || '',
       role: roleHint,
       usage,
       durationMs,

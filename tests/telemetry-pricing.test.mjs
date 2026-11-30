@@ -115,6 +115,33 @@ test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner
     assert.ok(savings.savedUsd > 0)
     assert.ok(savings.savedPct > 0)
     assert.ok(savings.switchTaxUsd > 0)
+    assert.equal(savings.steadyHitEstimated, false)
+
+    // No same-model consecutive steps -> falls back to 0.90 steadyHit and marks steadyHitEstimated = true
+    const noSteady = calculateOrchestratorSavings([tel.steps[0], tel.steps[1]], { provider: 'qwen-token-plan-cn', model: 'qwen4-max' })
+    assert.equal(noSteady.steadyHitEstimated, true)
+    assert.equal(noSteady.steadyHitAssumed, 0.90)
+
+    // Reasoning effort change counts as switch; missing source falls back to role and avoids polluting steady
+    const edgeAnalysis = analyzeCacheTelemetry([
+      { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high', role: 'planner', uncachedInput: 10000, cacheRead: 0, cacheWrite: 0, output: 100 },
+      { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'low', role: 'planner', uncachedInput: 5000, cacheRead: 5000, cacheWrite: 0, output: 100 },
+      { provider: '', model: '', role: 'executor', uncachedInput: 8000, cacheRead: 2000, cacheWrite: 0, output: 100 },
+      { provider: '', model: '', role: 'executor', uncachedInput: 1000, cacheRead: 9000, cacheWrite: 0, output: 100 },
+    ])
+    assert.equal(edgeAnalysis.switchCount, 2)
+    assert.equal(edgeAnalysis.sameModelSteadyHitRate, null)
+
+    // recordSessionEvent fills missing source & reasoningEffort from routeHint
+    const rec = store.recordSessionEvent(
+      { id: 'sess-fallback' },
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: {} }, usage: { inputTokens: 1000, outputTokens: 50 } } },
+      'executor',
+      { provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'medium' },
+    )
+    assert.equal(rec.provider, 'openai')
+    assert.equal(rec.model, 'gpt-6.2-sol')
+    assert.equal(rec.reasoningEffort, 'medium')
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })
@@ -153,6 +180,7 @@ test('package & RPC contract: index.js REMOTE_METHODS matches client.js and pack
   assert.equal(pkg.private, undefined)
   assert.match(patch, /name:\s*dsh-orchestrator/)
   assert.match(client, /id:\s*'dsh-orchestrator'/)
+  assert.ok(client.includes('switchUncachedTokens'), 'client.js must display switchUncachedTokens')
 
   const expected = [
     'getCatalog',

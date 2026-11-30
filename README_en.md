@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.2.2-f59e0b?style=flat-square" alt="Version 0.2.2" />
+  <img src="https://img.shields.io/badge/Version-0.2.3-f59e0b?style=flat-square" alt="Version 0.2.3" />
 </p>
 
 ---
@@ -73,9 +73,9 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 | Metric | Description |
 | :--- | :--- |
-| **Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual Planner-only baseline adjusts switch steps to steady-state hit rate so **Switch Tax** is honestly deducted |
+| **Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual baseline & **Switch Tax** are **estimates** using the session's observed same-model `(cacheRead, cacheWrite)` ratio (capped at `98%`, falling back to `90%` with no same-model samples), while `switchUncachedTokens` reports exact observed switch prefill tokens |
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
-| **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Model Steady** hit rate and **Switch S1** cold-start metrics |
+| **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
 | **Token & Cache Breakdown** | Visual stacked bars for `Cache Read`, `Uncached Input`, `Cache Write`, and `Output` by role, plus a per-session ROI table |
 
 ---

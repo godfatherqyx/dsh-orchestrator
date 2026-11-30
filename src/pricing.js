@@ -522,6 +522,15 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
   }
 }
 
+function stepRouteKeyForPricing(step) {
+  const p = String(step?.provider || '').trim()
+  const m = String(step?.model || '').trim()
+  const base = p && m ? `${p}/${m}` : (m || p || '')
+  if (!base) return ''
+  const effort = String(step?.reasoningEffort || '').trim()
+  return effort ? `${base}@${effort}` : base
+}
+
 /**
  * Quantify Orchestrator ROI for a session's recorded steps by comparing actual cost
  * (including all cold-start switch costs) against a cold-start-adjusted counterfactual
@@ -545,6 +554,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
       savedPct: null,
       switchTaxUsd: null,
       steadyHitAssumed: null,
+      steadyHitEstimated: null,
       byRole: actual.byRole,
       byModel: actual.byModel,
       unpricedModels: actual.unpricedModels,
@@ -553,18 +563,22 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
 
   let sameBilled = 0
   let sameRead = 0
+  let sameCacheWrite = 0
   for (let i = 1; i < list.length; i += 1) {
     const cur = list[i]
     const prev = list[i - 1]
-    const ck = (cur?.provider && cur?.model) ? `${cur.provider}/${cur.model}` : (cur?.model || cur?.provider || '')
-    const pk = (prev?.provider && prev?.model) ? `${prev.provider}/${prev.model}` : (prev?.model || prev?.provider || '')
+    const ck = stepRouteKeyForPricing(cur)
+    const pk = stepRouteKeyForPricing(prev)
     if (ck && pk && ck === pk) {
       const bi = numOr(cur?.billedInput, numOr(cur?.uncachedInput, 0) + numOr(cur?.cacheRead, 0) + numOr(cur?.cacheWrite, 0))
       sameBilled += bi
       sameRead += numOr(cur?.cacheRead, 0)
+      sameCacheWrite += numOr(cur?.cacheWrite, 0)
     }
   }
+  const steadyHitEstimated = sameBilled === 0
   const steadyHit = sameBilled > 0 ? Math.min(0.98, Math.max(0, sameRead / sameBilled)) : 0.90
+  const steadyWriteRatio = sameBilled > 0 ? Math.min(Math.max(0, 1 - steadyHit), Math.max(0, sameCacheWrite / sameBilled)) : 0
 
   let plannerOnlyUsd = 0
   let switchTaxUsd = 0
@@ -573,35 +587,36 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     const prev = i > 0 ? list[i - 1] : null
     const prov = String(s?.provider || '').trim()
     const mod = String(s?.model || '').trim()
-    const curKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
-    const pProvPrev = String(prev?.provider || '').trim()
-    const pModPrev = String(prev?.model || '').trim()
-    const prevKey = pProvPrev && pModPrev ? `${pProvPrev}/${pModPrev}` : (pModPrev || pProvPrev || '')
-    const isSwitch = Boolean(i > 0 && curKey && prevKey && curKey !== prevKey)
+    const curModelKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
+    const curRouteKey = stepRouteKeyForPricing(s)
+    const prevRouteKey = stepRouteKeyForPricing(prev)
+    const hasBothKeys = Boolean(curRouteKey && prevRouteKey)
+    const isSwitch = i > 0 && (hasBothKeys ? curRouteKey !== prevRouteKey : Boolean(s?.role && prev?.role && s.role !== prev.role))
 
     const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
     const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
 
     if (isSwitch && bi > 0 && curHit < steadyHit) {
       const cfCacheRead = Math.round(bi * steadyHit)
-      const cfUncached = Math.max(0, bi - cfCacheRead)
+      const cfCacheWrite = Math.round(bi * steadyWriteRatio)
+      const cfUncached = Math.max(0, bi - cfCacheRead - cfCacheWrite)
       const cfStep = {
         uncachedInput: cfUncached,
         cacheRead: cfCacheRead,
-        cacheWrite: 0,
+        cacheWrite: cfCacheWrite,
         billedInput: bi,
         output: numOr(s?.output, 0),
       }
       plannerOnlyUsd += calculateStepCost(cfStep, plannerPricing)
 
-      const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curKey] || null)
+      const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
       const actualStepUsd = calculateStepCost(s, actualStepPricing)
       const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
       switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
     } else if (s?.role === 'executor') {
       plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     } else {
-      const pr = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curKey] || null)
+      const pr = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
       plannerOnlyUsd += calculateStepCost(s, pr)
     }
   }
@@ -615,6 +630,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     savedPct,
     switchTaxUsd,
     steadyHitAssumed: steadyHit,
+    steadyHitEstimated,
     byRole: actual.byRole,
     byModel: actual.byModel,
     unpricedModels: actual.unpricedModels,

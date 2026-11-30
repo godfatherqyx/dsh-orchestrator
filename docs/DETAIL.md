@@ -1,4 +1,4 @@
-# DSH-Orchestrator (v0.2.2)
+# DSH-Orchestrator (v0.2.3)
 
 DSH-Orchestrator brings two-phase **Planner ↔ Executor** orchestration natively into DeepSeek Harness (DSH).
 

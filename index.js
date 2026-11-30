@@ -101,7 +101,8 @@ export default class OrchestratorService extends Service {
         const roleHint = eff.enabled && eff.planner && eff.executor
           ? (s?.phase === 'executing' ? 'executor' : 'planner')
           : 'single'
-        this.telemetry.recordSessionEvent(session, event, roleHint)
+        const routeHint = roleHint === 'executor' ? eff.executor : (roleHint === 'planner' ? eff.planner : null)
+        this.telemetry.recordSessionEvent(session, event, roleHint, routeHint)
       }
       this.controller.onSessionEvent(session, event)
     })
