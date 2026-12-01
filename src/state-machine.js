@@ -64,6 +64,34 @@ export class OrchestratorController {
     this.runtime.delete(sessionId)
   }
 
+  /**
+   * Called once after the store is loaded at plugin init. Runtime-only counters
+   * (checkpoint schedule, consecutive tool errors, pending review) do not survive
+   * a process restart. Keeping a persisted `executing` phase would produce an
+   * Executor turn with no failover/checkpoint guards, so fall back to Planning
+   * and record why. Idempotent: only touches sessions still marked executing.
+   */
+  reconcileColdRestart() {
+    let reconciled = 0
+    for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
+      if (!state || state.phase !== 'executing') continue
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+      state.handoffsInTurn = 0
+      state.updatedAt = Date.now()
+      this.store.pushHistory(sessionId, {
+        type: 'cold_restart',
+        fromModel: '(executor)',
+        toModel: '(planner)',
+        summary: 'Cold restart: resumed in Planning phase (runtime counters were not persisted)',
+      })
+      this.clearRuntime(sessionId)
+      reconciled += 1
+    }
+    if (reconciled > 0) this.store.scheduleSave()
+    return reconciled
+  }
+
   getSnapshot(sessionId) {
     const effective = this.store.getEffective(sessionId)
     const session = sessionId ? this.store.getSession(sessionId) : undefined

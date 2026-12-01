@@ -123,6 +123,8 @@ window.__ModuleLoader__.load({
       'models.free': 'FREE',
       'models.unpriced': 'Unpriced',
       'models.failures': 'Provider Warnings',
+      'impact.unpricedWarn': 'Some models have no price data ({models}). They are counted as $0, so net savings may be overstated. Edit rates in Models & Pricing.',
+      'sessions.telemetryError': 'Telemetry could not be loaded: {error}',
     }
 
     const zh = {
@@ -227,6 +229,8 @@ window.__ModuleLoader__.load({
       'models.free': '限时免费',
       'models.unpriced': '未定价',
       'models.failures': '厂商探测告警',
+      'impact.unpricedWarn': '部分模型缺少价格数据（{models}），按 $0 计入，净节省可能被高估。请在「可用模型与价格」中补录费率。',
+      'sessions.telemetryError': '遥测数据加载失败：{error}',
     }
 
     function routeKey(route) {
@@ -261,6 +265,39 @@ window.__ModuleLoader__.load({
       const breakEvenSteps = savePerStep > 0 ? Math.max(1, Math.ceil(coldUsd / savePerStep)) : null
       const tier = ratio >= 8 ? 'optimal' : (ratio >= 3 ? 'moderate' : 'weak')
       return { mode: 'model-tier', tier, ratio, breakEvenSteps }
+    }
+
+    /**
+     * Number input that keeps a local draft so each keystroke does NOT fire an
+     * RPC + disk flush. Commits on blur or Enter, and after 350ms of inactivity.
+     */
+    function DebouncedNumberInput({ value, min, max, style, onCommit, className }) {
+      const [draft, setDraft] = useState(String(value ?? min ?? 0))
+      const commitRef = useRef(onCommit)
+      commitRef.current = onCommit
+      useEffect(() => { setDraft(String(value ?? min ?? 0)) }, [value, min])
+      useEffect(() => {
+        const id = setTimeout(() => {
+          const n = Number(draft)
+          if (Number.isFinite(n) && n !== Number(value)) commitRef.current(n)
+        }, 350)
+        return () => clearTimeout(id)
+      }, [draft, value])
+      const commitNow = () => {
+        const n = Number(draft)
+        if (Number.isFinite(n)) commitRef.current(n)
+      }
+      return h('input', {
+        className: className || 'dsho-input',
+        type: 'number',
+        min,
+        max,
+        style,
+        value: draft,
+        onChange: (e) => setDraft(e.target.value),
+        onBlur: commitNow,
+        onKeyDown: (e) => { if (e.key === 'Enter') commitNow() },
+      })
     }
 
     function PairEconomicsBadge({ planner, executor, catalog, t }) {
@@ -378,10 +415,21 @@ window.__ModuleLoader__.load({
     async function callRpc(ctx, method, args, signal) {
       const conn = ctx.connection || (ctx.get && ctx.get('connection'))
       if (!conn || !conn.rpc) throw new Error('Harness connection is unavailable.')
-      const res = await conn.rpc.call('/api', `orchestrator/${method}`, { args: args || {} }, signal)
-      if (res && res.ok) return res.value
-      const err = res && res.error
-      throw new Error((err && (err.message || err.code)) || 'RPC call failed')
+      // A per-call timeout prevents a hung RPC from leaving the panel stuck loading.
+      // An explicit caller signal still wins (used for cancellation when available).
+      const timer = typeof AbortController !== 'undefined' ? new AbortController() : null
+      let timeoutId = null
+      if (timer && !signal) {
+        timeoutId = setTimeout(() => timer.abort(), 15000)
+      }
+      try {
+        const res = await conn.rpc.call('/api', `orchestrator/${method}`, { args: args || {} }, signal || timer?.signal)
+        if (res && res.ok) return res.value
+        const err = res && res.error
+        throw new Error((err && (err.message || err.code)) || 'RPC call failed')
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId)
+      }
     }
 
     function createStore(ctx) {
@@ -394,11 +442,14 @@ window.__ModuleLoader__.load({
         impact: null,
         sessionSnapshots: {},
         telemetryDetails: {},
+        telemetryError: null,
         flash: null,
       }
       const listeners = new Set()
       let disposed = false
       let inflight = null
+      let refreshSeq = 0
+      const telemetrySeq = Object.create(null)
 
       const emit = () => {
         for (const fn of listeners) fn(state)
@@ -412,13 +463,14 @@ window.__ModuleLoader__.load({
       const refresh = async (sessionId, forceCatalog = false) => {
         if (disposed) return
         if (inflight && !sessionId && !forceCatalog) return inflight
+        const seq = ++refreshSeq
         const p = (async () => {
           try {
             const [catalog, st] = await Promise.all([
               callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }),
               callRpc(ctx, 'getState', sessionId ? { sessionId } : {}),
             ])
-            if (disposed) return
+            if (disposed || seq !== refreshSeq) return // a newer refresh already landed
             const nextSnaps = { ...state.sessionSnapshots }
             if (sessionId && st) {
               nextSnaps[sessionId] = { effective: st.effective, session: st.session }
@@ -433,13 +485,13 @@ window.__ModuleLoader__.load({
               sessionSnapshots: nextSnaps,
             })
           } catch (err) {
-            if (disposed) return
+            if (disposed || seq !== refreshSeq) return
             patchState({
               loading: false,
               error: err instanceof Error ? err.message : String(err),
             })
           } finally {
-            inflight = null
+            if (seq === refreshSeq) inflight = null
           }
         })()
         inflight = p
@@ -448,14 +500,19 @@ window.__ModuleLoader__.load({
 
       const loadSessionTelemetry = async (sessionId) => {
         if (!sessionId || disposed) return null
+        const seq = (telemetrySeq[sessionId] || 0) + 1
+        telemetrySeq[sessionId] = seq
         try {
           const telRes = await callRpc(ctx, 'getTelemetry', { sessionId })
-          if (disposed) return null
+          if (disposed || telemetrySeq[sessionId] !== seq) return null
           const nextDetails = { ...state.telemetryDetails }
           if (telRes?.session) nextDetails[sessionId] = telRes.session
-          patchState({ telemetryDetails: nextDetails })
+          patchState({ telemetryDetails: nextDetails, telemetryError: null })
           return telRes?.session || null
-        } catch {
+        } catch (err) {
+          if (disposed || telemetrySeq[sessionId] !== seq) return null
+          // Surface the failure instead of silently leaving the waterfall blank.
+          patchState({ telemetryError: `Telemetry: ${err instanceof Error ? err.message : String(err)}` })
           return null
         }
       }
@@ -926,6 +983,11 @@ window.__ModuleLoader__.load({
           t('impact.lowFirstPassWarn'),
         ),
 
+        Array.isArray(impact.unpricedModels) && impact.unpricedModels.length > 0
+          && h('div', { className: 'dsho-err', style: { borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+            t('impact.unpricedWarn', { models: impact.unpricedModels.join(', ') }),
+          ),
+
         impact.plannerOnlyUsd != null && h('section', { className: 'dsho-card' },
           h('h3', null,
             t('impact.costCard'),
@@ -987,6 +1049,7 @@ window.__ModuleLoader__.load({
     function SessionsTab({ store, snap, selectedId, onSelectId, t }) {
       const [query, setQuery] = useState('')
       const [filterMode, setFilterMode] = useState('all')
+      const storeState = useStore(store)
 
       const filtered = useMemo(() => {
         const q = query.trim().toLowerCase()
@@ -1201,13 +1264,20 @@ window.__ModuleLoader__.load({
       }
 
       const saveEdit = async (key) => {
+        if (!key || ['__proto__', 'constructor', 'prototype'].includes(String(key).split('/').pop())) return
+        const parseRate = (v) => {
+          const n = Number(v)
+          return Number.isFinite(n) && n >= 0 ? n : -1
+        }
+        const rates = {
+          input: parseRate(draft.input),
+          cacheRead: parseRate(draft.cacheRead),
+          cacheWrite: parseRate(draft.cacheWrite),
+          output: parseRate(draft.output),
+        }
+        if (Object.values(rates).some((n) => n < 0)) return // negative / non-numeric rates are rejected locally
         setSaving(true)
-        await store.updatePricingOverride(key, {
-          input: Number(draft.input) || 0,
-          cacheRead: Number(draft.cacheRead) || 0,
-          cacheWrite: Number(draft.cacheWrite) || 0,
-          output: Number(draft.output) || 0,
-        })
+        await store.updatePricingOverride(key, rates)
         setSaving(false)
         setEditingKey(null)
       }
@@ -1534,7 +1604,12 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         void store.refresh()
-        const timer = setInterval(() => { void store.refresh() }, 5000)
+        // Full getState recomputes savings for every session; poll more slowly
+        // and skip entirely while the tab is hidden to avoid needless CPU work.
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          void store.refresh()
+        }, 15000)
         return () => clearInterval(timer)
       }, [store])
 
@@ -1579,6 +1654,8 @@ window.__ModuleLoader__.load({
             ),
           ),
           snap.error && h('div', { className: 'dsho-err' }, snap.error),
+          tab === 'sessions' && storeState.telemetryError && h('div', { className: 'dsho-err' },
+            t('sessions.telemetryError', { error: storeState.telemetryError })),
           snap.flash && h('div', { className: 'dsho-flash' }, snap.flash.text),
 
           tab === 'overview' && h(React.Fragment, null,
@@ -1656,24 +1733,20 @@ window.__ModuleLoader__.load({
                 h('h3', null, t('policy.title')),
                 h('div', { className: 'dsho-field' },
                   h('label', null, t('policy.reviewEvery')),
-                  h('input', {
-                    className: 'dsho-input',
-                    type: 'number',
+                  h(DebouncedNumberInput, {
+                    value: g.reviewEverySteps,
                     min: 0,
                     max: 100,
-                    value: g.reviewEverySteps,
-                    onChange: (e) => void store.updateGlobal({ reviewEverySteps: Number(e.target.value) || 0 }, t('saved.global')),
+                    onCommit: (n) => void store.updateGlobal({ reviewEverySteps: Math.max(0, Math.min(100, n)) }, t('saved.global')),
                   }),
                 ),
                 h('div', { className: 'dsho-field' },
                   h('label', null, t('policy.maxHandoffs')),
-                  h('input', {
-                    className: 'dsho-input',
-                    type: 'number',
+                  h(DebouncedNumberInput, {
+                    value: g.maxHandoffsPerTurn,
                     min: 1,
                     max: 50,
-                    value: g.maxHandoffsPerTurn,
-                    onChange: (e) => void store.updateGlobal({ maxHandoffsPerTurn: Math.max(1, Number(e.target.value) || 20) }, t('saved.global')),
+                    onCommit: (n) => void store.updateGlobal({ maxHandoffsPerTurn: Math.max(1, Math.min(50, n)) }, t('saved.global')),
                   }),
                 ),
                 h('label', { className: 'dsho-switch' },
@@ -1715,33 +1788,25 @@ window.__ModuleLoader__.load({
                 ),
                 h('label', { className: 'dsho-switch' },
                   h('span', null, t('policy.compactBeforePlanner')),
-                  h('input', {
-                    className: 'dsho-input',
+                  h(DebouncedNumberInput, {
                     style: { width: 72, textAlign: 'right' },
-                    type: 'number',
+                    value: Math.round((g.compactBeforePlannerTokens ?? 120000) / 1000),
                     min: 0,
                     max: 500,
-                    step: 10,
-                    value: Math.round((g.compactBeforePlannerTokens ?? 120000) / 1000),
-                    onChange: (e) => {
-                      const k = Math.max(0, Math.min(500, Number(e.target.value) || 0))
+                    onCommit: (n) => {
+                      const k = Math.max(0, Math.min(500, n))
                       void store.updateGlobal({ compactBeforePlannerTokens: k === 0 ? 0 : k * 1000 }, t('saved.global'))
                     },
                   }),
                 ),
                 h('label', { className: 'dsho-switch' },
                   h('span', null, t('policy.failover')),
-                  h('input', {
-                    className: 'dsho-input',
+                  h(DebouncedNumberInput, {
                     style: { width: 64, textAlign: 'right' },
-                    type: 'number',
+                    value: g.failoverConsecutiveErrors ?? 3,
                     min: 0,
                     max: 10,
-                    value: g.failoverConsecutiveErrors ?? 3,
-                    onChange: (e) => {
-                      const n = Math.max(0, Math.min(10, Number(e.target.value) || 0))
-                      void store.updateGlobal({ failoverConsecutiveErrors: n }, t('saved.global'))
-                    },
+                    onCommit: (n) => void store.updateGlobal({ failoverConsecutiveErrors: Math.max(0, Math.min(10, n)) }, t('saved.global')),
                   }),
                 ),
               ),

@@ -15,9 +15,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.3.0-f59e0b?style=flat-square" alt="Version 0.3.0" />
+  <img src="https://img.shields.io/badge/Version-0.3.1-f59e0b?style=flat-square" alt="Version 0.3.1" />
 </p>
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
 - **双模型、思考强度与价差回本测算**：分别为 **Planner** 和 **Executor** 选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
 - **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
-- **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApprovalBeforeHandoff`）。
+- **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
 
 ---
 
@@ -74,7 +74,7 @@ flowchart LR
 | 指标 | 说明 |
 | :--- | :--- |
 | **净节省成本（Net Savings）** | 实际混合花费全额计入所有冷启动成本；反事实基准与 **Switch Tax** 为**估算值**（按同会话同模型稳态 `cacheRead`/`cacheWrite` 比例还原，上限 `98%`、无同模型样本时默认 `90%`），而 `switchUncachedTokens` 展示切换首步真实观测的未缓存 Token 绝对量 |
-| **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（通常可达 70%–95%） |
+| **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（典型经验范围 70%–95%，非保证值） |
 | **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
 | **分角色 Token 构成** | 可视化展示 Planner 与 Executor 各自的 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 分布与单会话 ROI 明细 |
 
@@ -156,6 +156,12 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ---
 
+## 配置与边界
+
+- 全部配置键（含 `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
+- 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
+- 兼容性：DSH `>=0.2.2-rc.2 <0.3.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
+
 ## 常见问题（FAQ）
 
 <details>
@@ -173,7 +179,7 @@ DSH-Orchestrator 会通过运行时接口读取每个模型实际支持的 `reas
 <details>
 <summary><strong>3. 跨供应商切换模型会丢失上下文或破坏缓存吗？</strong></summary>
 
-DSH 会在同会话内保留完整对话历史并自动适配消息格式；Executor 连续执行期间通常能保持 85%–95%+ 的稳态 KV-Cache 命中率。配合合理设置 `reviewEverySteps`（如 6–8 步），可以最大化减少冷启动切换次数。
+DSH 会在同会话内保留完整对话历史并自动适配消息格式；Executor 连续执行期间典型经验范围为 85%–95%+ 的稳态 KV-Cache 命中率（非保证值）。配合合理设置 `reviewEverySteps`（如 6–8 步），可以最大化减少冷启动切换次数。
 </details>
 
 ---

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Check and test (Node.js 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check JavaScript syntax
+        shell: bash
+        run: |
+          for file in index.js client.js src/*.js scripts/*.mjs; do
+            node --check "$file" || exit 1
+          done
+      - name: Check docs consistency
+        run: node scripts/check-docs.mjs
+      - name: Run unit tests
+        run: node --test tests/*.mjs

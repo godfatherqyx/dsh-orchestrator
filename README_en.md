@@ -15,9 +15,9 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D18-10b981?style=flat-square" alt="Node.js >= 18" />
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.3.0-f59e0b?style=flat-square" alt="Version 0.3.0" />
+  <img src="https://img.shields.io/badge/Version-0.3.1-f59e0b?style=flat-square" alt="Version 0.3.1" />
 </p>
 
 ---
@@ -59,7 +59,7 @@ flowchart LR
 
 - **Per-Role Models, Thinking Effort & Pair Economics**: Independently configure **Planner** and **Executor** models + **Thinking Efforts**, with live **price-gap ratio and 100K-context break-even step estimates** (warning automatically when `<3×` on metered APIs).
 - **Composer Quick Popover**: Toggle orchestration, swap models, or adjust thinking effort for the active conversation directly from the **Orchestrator** chip in the chat input bar.
-- **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), smart final review (`finalReview: smart / always / off`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApprovalBeforeHandoff`).
+- **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), smart final review (`finalReview: smart / always / off`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApproval`).
 
 ---
 
@@ -156,6 +156,12 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ---
 
+## Configuration and boundaries
+
+- All config keys (including `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
+- The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
+- Compatibility: DSH `>=0.2.2-rc.2 <0.3.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
+
 ## FAQ
 
 <details>
@@ -173,7 +179,7 @@ Savings are computed using reference API token rates (`$/1M` tokens) to quantify
 <details>
 <summary><strong>3. Does switching models mid-session break KV-Cache?</strong></summary>
 
-DSH preserves the full conversation history across switches. During continuous execution phases, the Executor typically achieves 85%–95%+ steady-state KV-Cache hit rates. Tuning `reviewEverySteps` (e.g., 6–8) minimizes unnecessary cold-start switches.
+DSH preserves the full conversation history across switches. During continuous execution phases, the Executor typically sees 85%–95%+ steady-state KV-Cache hit rates (empirical, not guaranteed). Tuning `reviewEverySteps` (e.g., 6–8) minimizes unnecessary cold-start switches.
 </details>
 
 ---

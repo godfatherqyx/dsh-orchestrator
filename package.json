@@ -1,6 +1,6 @@
 {
   "name": "dsh-orchestrator",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "description": "Two-tier Planner ↔ Executor model orchestrator for DeepSeek Harness with thinking effort control, KV-cache preservation, and quantified savings.",
   "license": "MIT",
@@ -40,13 +40,23 @@
     "locale/*.json",
     "README.md",
     "README_en.md",
+    "CHANGELOG.md",
     "LICENSE",
-    "docs"
+    "docs",
+    "scripts"
   ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2-rc.2 <0.3.0-0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.mjs",
+    "check": "node --check index.js client.js src/*.js scripts/*.mjs && node scripts/check-docs.mjs"
+  },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.2 <0.3.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.2.2-rc.2 <0.3.0-0",
     "@deepseek-ai/schemastery": "~3.19.0"
   },
   "dsh": {
@@ -64,14 +74,6 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-theme"
       ]
-    },
-    "compatibility": {
-      "dshReleases": {
-        "0.2.0-rc.2+": "compatible",
-        "0.2.1-rc.2+": "compatible",
-        "0.2.2-rc.1+": "compatible",
-        "0.2.2-rc.3+": "compatible"
-      }
     }
   }
 }

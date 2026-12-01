@@ -1,4 +1,7 @@
 {
-  "title": "DSH Orchestrator",
-  "description": "Two-tier Planner-Executor model orchestration inside a single session across any available DSH providers."
+  "meta": {
+    "title": "DSH Orchestrator",
+    "description": "Single-session dual-model routing and cost quantification: a Planner model plans and reviews, an Executor model executes, with thinking-effort control and cache-aware savings analytics.",
+    "detail": "docs/DETAIL.md"
+  }
 }

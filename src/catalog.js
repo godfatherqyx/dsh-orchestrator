@@ -29,7 +29,8 @@ function normalizeModelEntry(raw) {
                 ? Object.keys(raw.reasoningEfforts).map((k) => ({ id: k, name: k }))
                 : [])))
   const efforts = rawEfforts
-    .map((e) => (typeof e === 'string' ? { id: e, name: e } : { id: String(e.id), name: String(e.name || e.id) }))
+    .filter((e) => e !== null && e !== undefined)
+    .map((e) => (typeof e === 'string' ? { id: e, name: e } : { id: String(e.id ?? ''), name: String(e.name || e.id || '') }))
     .filter((e) => e.id)
   const contextWindow = typeof raw.context?.contextWindow === 'number'
     ? raw.context.contextWindow
@@ -202,8 +203,15 @@ export function parseRouteInput(rawInput, catalog, optionalEffort) {
   }
 }
 
-/** Check whether a route's provider is currently registered in LlmRuntime. */
-export function validateRouteAvailable(llm, route) {
+/**
+ * Validate a route against the live LLM runtime and, when provided, the discovered
+ * model catalog. Provider registration is always checked; model and reasoning
+ * effort are checked when a matching catalog entry exists. Custom model IDs that
+ * are not in the catalog are accepted (vendors can advertise dynamic models),
+ * but a known model's unsupported effort is rejected so the UI and CLI apply the
+ * same rule.
+ */
+export function validateRouteAvailable(llm, route, catalog = null) {
   if (!route || !route.provider || !route.model) {
     return { ok: false, error: 'Route is incomplete (provider and model are required).' }
   }
@@ -211,11 +219,24 @@ export function validateRouteAvailable(llm, route) {
     return { ok: false, error: 'LLM runtime is unavailable.' }
   }
   const providers = llm.listProviders() || []
-  if (!providers.some((p) => p.id === route.provider)) {
+  const providerEntry = providers.find((p) => p.id === route.provider)
+  if (!providerEntry) {
     const names = providers.map((p) => p.id).join(', ') || '(none)'
     return {
       ok: false,
       error: `Provider "${route.provider}" for route "${route.provider}/${route.model}" is not currently registered (available: ${names}).`,
+    }
+  }
+  const catalogProvider = (catalog?.providers || []).find((p) => p.id === route.provider)
+  const modelEntry = catalogProvider?.models?.find((m) => m.id === route.model
+    || m.id.toLowerCase() === String(route.model).toLowerCase())
+  if (modelEntry && route.reasoningEffort && Array.isArray(modelEntry.reasoningEfforts)
+      && modelEntry.reasoningEfforts.length > 0
+      && !modelEntry.reasoningEfforts.some((e) => e.id === route.reasoningEffort)) {
+    const valid = modelEntry.reasoningEfforts.map((e) => e.id).join(', ')
+    return {
+      ok: false,
+      error: `Reasoning effort "${route.reasoningEffort}" is not supported by ${route.provider}/${route.model}. Supported: ${valid}`,
     }
   }
   return { ok: true }
@@ -252,6 +273,13 @@ export function suggestDefaultPair(catalog) {
     /deepseek.*flash/i,
     /flash|mini|lite|fast|haiku|luna/i,
   ]) || { provider: all[all.length - 1].provider, model: all[all.length - 1].model }
+
+  // A one-model catalog would otherwise yield Planner === Executor, and the UI
+  // "apply suggested pair" button would silently enable a no-op orchestration.
+  // Return no suggestion unless the two routes actually differ.
+  const plannerKey = `${planner.provider}/${planner.model}`
+  const executorKey = `${executor.provider}/${executor.model}`
+  if (plannerKey === executorKey) return { planner: null, executor: null }
 
   return { planner, executor }
 }

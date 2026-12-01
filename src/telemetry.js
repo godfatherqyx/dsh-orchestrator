@@ -276,6 +276,7 @@ export class TelemetryStore {
     this.data = { version: 1, sessions: {} }
     this._stepStarts = new Map()
     this._writeQueue = Promise.resolve()
+    this._saveTimer = null
   }
 
   async load() {
@@ -402,13 +403,25 @@ export class TelemetryStore {
     }
   }
 
-  scheduleSave() {
-    const payload = JSON.stringify(this.data, null, 2)
-    this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+  /** Debounce persistence: many steps in one turn share a single atomic write. */
+  scheduleSave(delayMs = 250) {
+    if (this._saveTimer) clearTimeout(this._saveTimer)
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null
+      const payload = JSON.stringify(this.data, null, 2)
+      this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+    }, delayMs)
+    if (typeof this._saveTimer.unref === 'function') this._saveTimer.unref()
     return this._writeQueue
   }
 
   async flush() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+      const payload = JSON.stringify(this.data, null, 2)
+      this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+    }
     await this._writeQueue
   }
 

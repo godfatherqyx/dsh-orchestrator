@@ -8,7 +8,7 @@ import { attachCatalogPricing, calculateOrchestratorSavings } from './src/pricin
 import { HANDBACK_TOOL, HANDOFF_TOOL } from './src/protocol.js'
 import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore, normalizeRoute } from './src/storage.js'
-import { TelemetryStore, analyzeCacheTelemetry, summarizeSteps } from './src/telemetry.js'
+import { TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from './src/telemetry.js'
 
 export default class OrchestratorService extends Service {
   static inject = ['agents', 'llm', 'tools', 'systemPrompt']
@@ -22,11 +22,13 @@ export default class OrchestratorService extends Service {
     executorModel: z.string(),
     executorReasoningEffort: z.string(),
     reviewEverySteps: z.natural().min(0).max(100).default(0),
-    finalReview: z.boolean().default(false),
+    finalReview: z.union([z.union([z.const('smart'), z.const('always'), z.const('off')]), z.boolean()]).default('smart'),
     requireUserApproval: z.boolean().default(false),
     enforceReadOnlyInPlan: z.boolean().default(true),
     blockShellInPlan: z.boolean().default(false),
     maxHandoffsPerTurn: z.natural().min(1).max(50).default(20),
+    compactBeforePlannerTokens: z.natural().min(0).max(500000).default(120000),
+    failoverConsecutiveErrors: z.natural().min(0).max(10).default(3),
     overridePersisted: z.boolean().default(false),
     storageDir: z.string(),
   })
@@ -50,6 +52,11 @@ export default class OrchestratorService extends Service {
     await this.store.load()
     await this.telemetry.load()
     this.store.applyHostConfig(this.config)
+    // Cold restart: runtime counters (checkpoint schedule, error streak, pending
+    // review) are process-local and lost on restart. A persisted `executing`
+    // phase would leave an unguarded session, so fall back conservatively to
+    // Planning with an audit entry (mirrors `onInboxInserted`).
+    this.controller.reconcileColdRestart()
 
     const ctx = this.ctx
     const agentHooks = new Map()
@@ -317,6 +324,7 @@ export default class OrchestratorService extends Service {
     let totalCompletedTurns = 0
     let totalFirstPassTurns = 0
     let totalAutoFailovers = 0
+    const unpricedModelSet = new Set()
 
     const sessions = rawSessions.map((s) => {
       const tel = telMap.get(s.sessionId) || null
@@ -351,6 +359,7 @@ export default class OrchestratorService extends Service {
           totalActualPlannerUsd += savings.byRole?.planner || 0
           totalActualExecutorUsd += savings.byRole?.executor || 0
           totalSwitchTaxUsd += savings.switchTaxUsd || 0
+          for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
           if (typeof savings.plannerOnlyUsd === 'number') {
             totalPlannerOnlyUsd += savings.plannerOnlyUsd
             totalSavedUsd += savings.savedUsd || 0
@@ -405,6 +414,7 @@ export default class OrchestratorService extends Service {
       plannerOnlyUsd: pricedSessionCount > 0 ? totalPlannerOnlyUsd : null,
       savedUsd: pricedSessionCount > 0 ? totalSavedUsd : null,
       savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
+      unpricedModels: [...unpricedModelSet].sort(),
     }
 
     return { sessions, impact }
@@ -426,7 +436,7 @@ export default class OrchestratorService extends Service {
         if (patch[role]) {
           const r = normalizeRoute(patch[role])
           if (!r) return { ok: false, error: `Invalid ${role} route.` }
-          const avail = validateRouteAvailable(this.ctx.llm, r)
+          const avail = validateRouteAvailable(this.ctx.llm, r, this._catalogCache?.raw || null)
           if (!avail.ok) return { ok: false, error: avail.error }
         }
       }
@@ -450,7 +460,7 @@ export default class OrchestratorService extends Service {
         if (patch[role]) {
           const r = normalizeRoute(patch[role])
           if (!r) return { ok: false, error: `Invalid ${role} route.` }
-          const avail = validateRouteAvailable(this.ctx.llm, r)
+          const avail = validateRouteAvailable(this.ctx.llm, r, this._catalogCache?.raw || null)
           if (!avail.ok) return { ok: false, error: avail.error }
         }
       }

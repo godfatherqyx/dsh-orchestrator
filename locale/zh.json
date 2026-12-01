@@ -1,4 +1,7 @@
 {
-  "title": "DSH 编排器",
-  "description": "在单会话内由高阶规划模型编排低阶执行模型，自由选择任意已接入的同厂商或跨厂商 DSH 模型。"
+  "meta": {
+    "title": "DSH 编排器",
+    "description": "单会话双模型路由与成本量化：高阶 Planner 规划与验收、低阶 Executor 执行，支持思考强度控制与缓存感知的节省分析。",
+    "detail": "docs/DETAIL.md"
+  }
 }

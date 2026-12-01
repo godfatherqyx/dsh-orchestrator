@@ -135,7 +135,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const catalog = await fetchModelCatalog(llm)
     const parsed = parseRouteInput(rawModel, catalog, rawEffort)
     if (!parsed.ok) return { kind: 'error', text: parsed.error }
-    const avail = validateRouteAvailable(llm, parsed.route)
+    const avail = validateRouteAvailable(llm, parsed.route, catalog)
     if (!avail.ok) return { kind: 'error', text: avail.error }
 
     store.updateSession(sessionId, { [role]: parsed.route })
@@ -161,9 +161,9 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const eRes = parseRouteInput(rawExecutor, catalog)
     if (!eRes.ok) return { kind: 'error', text: `Executor: ${eRes.error}` }
 
-    const pAvail = validateRouteAvailable(llm, pRes.route)
+    const pAvail = validateRouteAvailable(llm, pRes.route, catalog)
     if (!pAvail.ok) return { kind: 'error', text: pAvail.error }
-    const eAvail = validateRouteAvailable(llm, eRes.route)
+    const eAvail = validateRouteAvailable(llm, eRes.route, catalog)
     if (!eAvail.ok) return { kind: 'error', text: eAvail.error }
 
     const state = store.ensureSession(sessionId)

@@ -4,36 +4,25 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { normalizePricingOverride } from './pricing.js'
+import { defaultGlobalConfig, normalizeFinalReview as normalizeFinalReviewValue, SESSION_OVERRIDABLE_KEYS } from './config-fields.js'
 
 export const DEFAULT_MAX_SESSIONS = 200
 export const DEFAULT_MAX_HISTORY = 50
 export const CURRENT_STORAGE_VERSION = 4
 
-export const DEFAULT_GLOBAL_CONFIG = Object.freeze({
-  defaultEnabled: false,
-  planner: null,
-  executor: null,
-  reviewEverySteps: 0,
-  finalReview: 'smart',
-  requireUserApproval: false,
-  enforceReadOnlyInPlan: true,
-  blockShellInPlan: false,
-  maxHandoffsPerTurn: 20,
-  compactBeforePlannerTokens: 120000,
-  failoverConsecutiveErrors: 3,
-})
+/** Derived from src/config-fields.js — the single source of truth for policy defaults. */
+export const DEFAULT_GLOBAL_CONFIG = defaultGlobalConfig()
 
 /** Normalize finalReview policy ('smart' | 'always' | 'off'), tolerating legacy booleans. */
 export function normalizeFinalReview(value, fallback = DEFAULT_GLOBAL_CONFIG.finalReview) {
-  if (value === true) return 'always'
-  if (value === false) return 'off'
-  if (typeof value === 'string') {
-    const v = value.trim().toLowerCase()
-    if (v === 'smart' || v === 'auto') return 'smart'
-    if (v === 'always' || v === 'on' || v === 'true') return 'always'
-    if (v === 'off' || v === 'never' || v === 'false') return 'off'
-  }
-  return fallback
+  return normalizeFinalReviewValue(value, fallback)
+}
+
+/** Keys that must never be used as plain-object map keys (prototype pollution surface). */
+const UNSAFE_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+function safeMapKey(key) {
+  const k = String(key || '').trim()
+  return k && !UNSAFE_MAP_KEYS.has(k) ? k : ''
 }
 
 /** Normalize a route selection object or return null if invalid. */
@@ -169,10 +158,10 @@ export function defaultStorageDir() {
 }
 
 function normalizePricingOverridesMap(raw) {
-  const out = {}
+  const out = Object.create(null)
   if (!raw || typeof raw !== 'object') return out
   for (const [k, v] of Object.entries(raw)) {
-    const key = String(k || '').trim()
+    const key = safeMapKey(k)
     if (!key) continue
     const norm = normalizePricingOverride(v)
     if (norm) out[key] = norm
@@ -191,7 +180,7 @@ export class OrchestratorStore {
       version: CURRENT_STORAGE_VERSION,
       global: normalizeGlobal({}),
       sessions: {},
-      pricingOverrides: {},
+      pricingOverrides: Object.create(null),
     }
     this._writeQueue = Promise.resolve()
     this._loaded = false
@@ -252,7 +241,7 @@ export class OrchestratorStore {
         version: CURRENT_STORAGE_VERSION,
         global: normalizeGlobal({}),
         sessions: {},
-        pricingOverrides: {},
+        pricingOverrides: Object.create(null),
       }
     }
     this._loaded = true
@@ -311,13 +300,17 @@ export class OrchestratorStore {
   }
 
   getPricingOverrides() {
-    return { ...(this.data.pricingOverrides || {}) }
+    const out = Object.create(null)
+    for (const [k, v] of Object.entries(this.data.pricingOverrides || {})) {
+      if (safeMapKey(k)) out[k] = v
+    }
+    return out
   }
 
   setPricingOverride(modelKey, pricing) {
-    const key = String(modelKey || '').trim()
+    const key = safeMapKey(modelKey)
     if (!key) return this.getPricingOverrides()
-    if (!this.data.pricingOverrides) this.data.pricingOverrides = {}
+    if (!this.data.pricingOverrides) this.data.pricingOverrides = Object.create(null)
     if (pricing === null || pricing === undefined) {
       delete this.data.pricingOverrides[key]
     } else {
@@ -330,9 +323,9 @@ export class OrchestratorStore {
   }
 
   resetPricingOverrides() {
-    this.data.pricingOverrides = {}
+    this.data.pricingOverrides = Object.create(null)
     this.scheduleSave()
-    return {}
+    return Object.create(null)
   }
 
   getSession(sessionId) {
@@ -431,12 +424,9 @@ export class OrchestratorStore {
     delete s.enabled
     delete s.planner
     delete s.executor
-    delete s.reviewEverySteps
-    delete s.finalReview
-    delete s.requireUserApproval
-    delete s.enforceReadOnlyInPlan
-    delete s.blockShellInPlan
-    delete s.maxHandoffsPerTurn
+    // Derived from SESSION_OVERRIDABLE_KEYS so newly added policy fields cannot
+    // be forgotten here (compactBeforePlannerTokens/failover used to leak).
+    for (const key of SESSION_OVERRIDABLE_KEYS) delete s[key]
     s.updatedAt = Date.now()
     this.scheduleSave()
     return s

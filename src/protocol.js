@@ -98,9 +98,9 @@ const MUTATING_SHELL_RULES = [
   { label: 'file redirection (> / >>)', re: /(?:^|[^<])(?:>>?|&>|\|>)(?!\s*&\d)/ },
   {
     label: 'file-mutating command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?(?:tee|touch|mkdir|rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|install|patch|apply_patch)\b/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?(?:tee|touch|mkdir|rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|install|patch|apply_patch|ed|ex)\b/,
   },
-  { label: 'in-place sed/perl (-i)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl)\b[^\n;|&]*\s-[a-zA-Z]*i/ },
+  { label: 'in-place sed/perl/ruby/awk (-i)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl|ruby)\b[^\n;|&]*\s-[a-zA-Z]*i|(?:^|[;\n|&]{1,2})\s*awk\b[^\n;|&]*\bi\s+inplace\b/i },
   {
     label: 'archive/remote/deploy command',
     re: /(?:^|[;\n|&]{1,2})\s*(?:(?:tar\b[^\n;|&]*(?:\s-[a-zA-Z]*[cxr]|\s--(?:create|extract)))|zip\b|unzip\b|scp\b|rsync\b|ssh\b|sftp\b|docker\s+(?:exec|cp|run|build|compose)\b)/,
@@ -111,7 +111,7 @@ const MUTATING_SHELL_RULES = [
   },
   {
     label: 'mutating git/package command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|stash\s+(?:push|pop|drop|apply))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|stash\s+(?:push|pop|drop|apply)|config\s+--(?:global|local|system))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
   },
 ]
 

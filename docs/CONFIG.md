@@ -1,0 +1,38 @@
+# Configuration reference
+
+All values below are defined once in [`src/config-fields.js`](../src/config-fields.js) and derived into the plugin's schemastery `Config`, the persisted global defaults, and per-session overrides. `scripts/check-docs.mjs` asserts every policy key appears in this file.
+
+## Policy fields
+
+Every key can be overridden per session from the composer pill; the "Global default" column is the value used when no session override exists.
+
+| Key | Global default | Range / values | Session override | Meaning |
+|---|---|---|---|---|
+| `defaultEnabled` | `false` | boolean | no | Enable orchestration in new sessions by default. |
+| `reviewEverySteps` | `0` | 0–100 | yes | Periodic Planner checkpoint every N Executor steps; `0` = event-driven (recommended). |
+| `finalReview` | `'smart'` | `smart` / `always` / `off` (legacy booleans accepted) | yes | Final Planner review policy. `smart` triggers on handbacks, tool errors, or multi-handoff turns. |
+| `requireUserApproval` | `false` | boolean | yes | Ask for user approval before a handoff to the Executor. |
+| `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning. |
+| `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning, including read-only ones. |
+| `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner→Executor handoffs per turn. |
+| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Ask the Executor to compact once before returning to the Planner at this context size. |
+| `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
+
+## Host-only config fields
+
+These come from `cordis.patch.yml` / schemastery config and are not persisted policies. They supply fallback Planner/Executor routes when no persisted route exists.
+
+| Key | Meaning |
+|---|---|
+| `plannerProvider`, `plannerModel`, `plannerReasoningEffort` | Fallback Planner route. |
+| `executorProvider`, `executorModel`, `executorReasoningEffort` | Fallback Executor route. |
+| `overridePersisted` | When true, host config overrides persisted global settings at startup. |
+| `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |
+
+## Saving and effect
+
+- Global settings are saved by `updateGlobal` (UI: Control Center) and flushed atomically to `state.json`.
+- Session overrides are saved by `updateSession` (UI: composer pill) into the same file.
+- `reset` (slash command / UI) removes **all** session-overridable keys, including `compactBeforePlannerTokens` and `failoverConsecutiveErrors`.
+- Changing routes or enabling a session immediately re-syncs any idle agent's model.
+- Pricing overrides are kept separately in `telemetry`/`state.json` under `pricingOverrides`; keys `__proto__`, `constructor`, and `prototype` are rejected.
