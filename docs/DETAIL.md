@@ -1,27 +1,27 @@
-# DSH-Orchestrator (v0.3.1)
+# DSH-Orchestrator (v0.3.3)
 
-DSH-Orchestrator brings **single-session Planner ↔ Executor model routing** and **quantified cost savings** to DeepSeek Harness (DSH). It does not create sub-sessions, worktrees, or a task ledger — it switches the model of the current session at phase boundaries while preserving the prompt prefix / KV-cache.
+DSH-Orchestrator brings **single-session Planner ↔ Executor** (and optional dedicated **Reviewer**) model routing and **quantified cost savings** to DeepSeek Harness (DSH). It does not create sub-sessions, worktrees, or a task ledger — it switches the model of the current session at phase boundaries while preserving the prompt prefix / KV-cache.
 
 ## How it works
 
-1. **Planning (Planner model)**: the session starts on your high-tier Planner with its configured thinking effort. A read-only guard can block mutating file tools and shell writes (`enforceReadOnlyInPlan`).
-2. **Handoff (`orchestrator_handoff_to_executor`)**: the Planner submits a concise plan with target files, a verify command, and `Re-plan if:` triggers; the session switches to the economical Executor.
-3. **Execution (Executor model)**: the Executor carries out the plan. On a blocker or a `Re-plan if:` trigger it calls `orchestrator_handback_to_planner`.
-4. **Checkpoints / Final Review**: periodic checkpoints (`reviewEverySteps`) and smart final review (`finalReview`) return to the Planner for verification.
-5. **Cold restart**: runtime counters are process-local. A persisted `executing` phase is conservatively reset to `planning` at startup with an audit entry.
+1. **Planning (`planning`, Planner model)**: the session starts on your high-tier Planner with its configured thinking effort. A read-only guard can block mutating file tools and shell writes (`enforceReadOnlyInPlan`).
+2. **Handoff (`orchestrator_handoff_to_executor`)**: the Planner submits a concise plan with optional `targetFiles`, `verifyCommand`, and `replanIf` triggers; the session switches to the economical Executor.
+3. **Execution (`executing`, Executor model)**: the Executor carries out the plan. On a blocker or `Re-plan if:` trigger it calls `orchestrator_handback_to_planner`; after `failoverConsecutiveErrors` consecutive tool errors it auto-fails over to the Planner; at `compactBeforePlannerTokens` it compacts once before returning.
+4. **Checkpoints / Final Review (`planning` or `reviewing`)**: periodic checkpoints (`reviewEverySteps`) return to the Planner. When `finalReview` triggers (`smart` or `always`), if a dedicated `reviewer` route is configured and available, the session enters read-only `reviewing` on the Reviewer model to inspect `git diff`/files and verification evidence (and can hand concrete fixes directly back to Executor via `orchestrator_handoff_to_executor`, capped at 2 rounds per turn); otherwise it falls back to Planner.
+5. **Cold restart**: runtime counters are process-local. A persisted `executing` or `reviewing` phase is conservatively reset to `planning` at startup with an audit entry.
 
 ## Using in DSH
 
-- **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor per session.
-- **Sidebar Control Center**: **Control Center**, **Impact**, **Sessions & Timeline**, **Models & Pricing**.
-- **Slash commands**: `/orchestrator status | on | off | pair <planner> <executor> | planner <model> | executor <model> | models | review <N|off> | final <smart|always|off> | compact <120k|off> | failover <N|off> | approve <on|off> | handback | reset`.
+- **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor ↔ optional Reviewer per session.
+- **Sidebar Control Center**: **Control Center**, **Impact**, **Sessions & Timeline**, **Models & Pricing** (including per-role × per-model token & cost breakdown tables).
+- **Slash commands**: `/orchestrator status | usage | on | off | pair <planner> <executor> [--custom] | planner <model> | executor <model> | reviewer <model|planner|off> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | failover <N|off> | approve <on|off> | handback | reset`.
 - Full configuration reference: [CONFIG.md](CONFIG.md). Boundaries and honest limitations: [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Cost model and assumptions (read before trusting the numbers)
 
 The **Impact** panel compares actual mixed-model spend against a counterfactual "Planner-only" run. It is intentionally explicit about what is measured vs estimated:
 
-- **Actually measured** from DSH step usage: per-step input / cache-read / cache-write / output tokens, role, model, switch count and uncached tokens on switch steps (`switchUncachedTokens`).
+- **Actually measured** from DSH step usage: per-step input / cache-read / cache-write / output tokens, role (`planner`/`executor`/`reviewer`/`single`), model, `byRoleModel` breakdown (merging multiple thinking efforts of the same `provider/model` into one row with effort tags), switch count, and uncached tokens on switch steps (`switchUncachedTokens`).
 - **Estimated counterfactual**: Planner-only cost assumes the **same token/output volume** as the orchestrated run. Switch steps are re-priced as if the steady-state cache-hit ratio had applied.
 - **Steady hit ratio**: derived from consecutive same-route steps, capped at **98%**; when no same-model sample exists it defaults to **90%** (`steadyHitEstimated: true` flags this).
 - **Switch tax** is the difference between actual switch-step cost and the estimated steady state — it is an estimate, not a billed line item.
@@ -34,6 +34,6 @@ The 70–95% offload and 85–95%+ cache-hit figures mentioned in the README are
 
 ## Safety boundaries
 
-- The Planning-phase "read-only guard" is a **prompt constraint plus tool-name / shell-lexical interception** via `tools.guard`. It is **not** a sandbox-level permission lock, and `blockShellInPlan` is off by default. Do not treat it as a security boundary for untrusted content.
+- The Planning and Final Review (`reviewing`) "read-only guard" is a **prompt constraint plus tool-name / shell-lexical interception** via `tools.guard`. It is **not** a sandbox-level permission lock, and `blockShellInPlan` is off by default. Do not treat it as a security boundary for untrusted content.
 - Cold-restart reconciliation protects against unguarded execution, but it does **not** resume interrupted tasks.
 - See [LIMITATIONS.md](LIMITATIONS.md) for the full boundary list.

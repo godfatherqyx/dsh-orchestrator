@@ -2,15 +2,15 @@
 
 This plugin deliberately does **less** than other "orchestrator" plugins. It routes models inside one session; it does not manage sub-sessions, tasks, worktrees, or a ledger. Understand the following boundaries before relying on it.
 
-## Planning-phase read-only is a soft guard
+## Planning & Final Review read-only is a soft guard
 
-- It is a **prompt constraint plus `tools.guard` interception** of mutating tool names and a lexical scan of shell commands (redirection, `tee`/`rm`/`sed -i`/`curl -X POST`/`git commit`, inline Python/Node file writes, etc.).
+- It is a **prompt constraint plus `tools.guard` interception** of mutating tool names and a lexical scan of shell commands (redirection, `tee`/`rm`/`sed -i`/`curl -X POST`/`git commit`, inline Python/Node file writes, etc.) during both `planning` and `reviewing`.
 - It is **not** a sandbox permission lock. `blockShellInPlan` is off by default; with it off, read-only shell commands are allowed. Lexical scanning can miss unusual write commands, shell variable indirection, or command substitution.
-- Do not treat this as a security boundary for untrusted content. The Planner phase is about *focus and cost*, not isolation.
+- Do not treat this as a security boundary for untrusted content. The guard is about *focus and cost*, not isolation.
 
 ## Cost quantification is partly estimated
 
-- Actual token usage is measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same token/output volume, steady-state cache ratio applied to switch steps, 98% cap / 90% fallback).
+- Actual token usage and `byRoleModel` breakdown are measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same token/output volume, steady-state cache ratio applied to switch steps, 98% cap / 90% fallback, evaluated against the session's current `planner` route).
 - Unpriced models count as **$0**; a warning is shown but savings can still be misleading. Set custom rates for any non-standard model.
 - The break-even badge uses fixed illustrative parameters (95% hit, 5% uncached, 600 output at 100K context, 0.6/0.4 ratio weights). It is not a forecast of your workload.
 - Pricing table entries are a convenience snapshot without a guaranteed refresh date.
@@ -19,12 +19,13 @@ This plugin deliberately does **less** than other "orchestrator" plugins. It rou
 ## Cold restart and persistence
 
 - Global/session settings and history are JSON files with atomic writes and caps (200 sessions / 50 history entries). Corrupt files fall back to clean defaults.
-- Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review) are **not** persisted. On startup a persisted `executing` phase is reset to `planning` with an audit entry — interrupted work is **not** resumed automatically.
+- Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review, final-review round count) are **not** persisted. On startup a persisted `executing` or `reviewing` phase is reset to `planning` with an audit entry — interrupted work is **not** resumed automatically.
 - Telemetry saving is debounced (~250ms) and flushed on shutdown. A hard crash can lose the last few steps of telemetry.
 
 ## Model routing
 
-- `validateRouteAvailable` checks provider registration and, when a catalog is available, the model's supported thinking efforts. A model absent from the catalog is **custom** or **unverified**, not equal to "valid": the UI only offers catalog entries, while `/orchestrator planner|executor|pair ... --custom` explicitly acknowledges unknown IDs. An unsupported effort on a known model is rejected.
+- `validateRouteAvailable` checks provider registration and, when a catalog is available, the model's supported thinking efforts. A model absent from the catalog is **custom** or **unverified**, not equal to "valid": the UI only offers catalog entries, while `/orchestrator planner|executor|reviewer|pair ... --custom` explicitly acknowledges unknown IDs. An unsupported effort on a known model is rejected.
+- If a dedicated `reviewer` route becomes unavailable at review time, the controller warns and falls back to Planner; dedicated Final Review loops back to Executor are capped at 2 rounds per turn (`maxFinalReviewRounds`).
 - Switching provider/model mid-session preserves conversation history but cold-start cache misses on the first switch step are expected and measured as `switchUncachedTokens`.
 - If the runtime advertises only one model, no "suggested pair" is offered (a Planner equal to the Executor would be a no-op). Pair suggestions are name-based and never auto-enable. The composer suggestion renders only when **both** routes are unset, so an explicit choice is never overwritten; saving routes as global defaults is a separate explicit action that does not enable orchestration.
 - A registered provider whose model listing failed is `unverified`; a model absent from a successfully listed catalog is `custom`. **Both require an explicit `--custom`** before the CLI writes a route — saying "we could not verify it" is not consent to use it. Classification keeps the distinct status so the confirmation message is honest about which case applies.

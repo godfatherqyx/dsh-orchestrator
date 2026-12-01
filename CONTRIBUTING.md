@@ -13,7 +13,7 @@ Thanks for helping improve DSH-Orchestrator. This plugin stays deliberately smal
 Run the full local gate:
 
 ```sh
-node --check index.js client.js src/*.js scripts/*.mjs
+node --check index.js client.js src/*.js tests/*.mjs scripts/*.mjs
 node scripts/check-docs.mjs
 node --test tests/*.mjs
 ```
@@ -29,8 +29,8 @@ All three must pass. CI runs the same commands.
 
 ## Reporting bugs
 
-Use the issue template and include: DSH version, Node version, the exact phase (planning/executing), and a minimal reproduction. For UI bugs, include the browser console output if available.
+Use the issue template and include: DSH version, Node version, the exact phase (planning/executing/reviewing), and a minimal reproduction. For UI bugs, include the browser console output if available.
 
 ## Scope reminders
 
-Please don't add sub-session/task-ledger/worktree orchestration here — that is a different plugin's job (see the comparison doc in the repo root history). Keep the change focused on model routing, cost quantification, and engineering correctness.
+Please don't add sub-session/task-ledger/worktree orchestration here — that is a different plugin's job. Keep this repository focused on single-session model routing, cost quantification, and engineering correctness.

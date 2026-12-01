@@ -9,15 +9,15 @@
 <h1 align="center">DSH-Orchestrator</h1>
 
 <p align="center">
-  Native two-phase <strong>Planner ↔ Executor</strong> model orchestration for DeepSeek Harness (DSH):<br/>
-  Plan and verify with frontier reasoning models, execute and test with fast economical models — in one session with quantified ROI.
+  Native <strong>Planner ↔ Executor</strong> (plus optional dedicated <strong>Reviewer</strong>) model orchestration for DeepSeek Harness (DSH):<br/>
+  Plan with frontier reasoning models, execute and test with fast economical models, optionally verify with a dedicated Reviewer — in one session with quantified ROI.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.3.2-f59e0b?style=flat-square" alt="Version 0.3.2" />
+  <img src="https://img.shields.io/badge/Version-0.3.3-f59e0b?style=flat-square" alt="Version 0.3.3" />
 </p>
 
 ---
@@ -30,9 +30,10 @@ Running an entire coding session on a frontier reasoning model is slow and expen
 
 | Phase | Role | Capabilities & Guardrails | Example Models |
 | :--- | :--- | :--- | :--- |
-| **Planning / Review** | Frontier Architect & Verifier | Read-only tool guardrails keep focus on codebase exploration, decision-complete planning, and final verification | Claude Opus / GPT-5.3 / Gemini Pro / Qwen Max |
-| **Execution** | Fast Economical Implementer | Unlocks full file editing, shell, and test execution tools to carry out the plan step-by-step | Qwen3 Coder Plus / Gemini Flash / GPT Mini |
-| **Handback & Checkpoint** | Adaptive Recovery | Automatically switches back to the Planner on `Re-plan if:` triggers or every N steps | Built-in state machine + tool hooks |
+| **Planning** | Frontier Architect | Read-only tool guardrails keep focus on codebase exploration and structured handoff contracts | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
+| **Execution** | Fast Economical Implementer | Unlocks full file editing, shell, and test execution tools to carry out the plan step-by-step | DeepSeek Flash / Qwen Coder / Gemini Flash |
+| **Final Review (Optional Reviewer)** | Rigorous Code Reviewer | Defaults to Planner, or uses a dedicated Reviewer (e.g. GPT series) in read-only `reviewing` phase to inspect `git diff` & verification evidence and send concrete fixes back to Executor (capped at 2 rounds/turn) | Planner or GPT Codex / Claude Opus |
+| **Handback & Checkpoint** | Adaptive Recovery | Automatically switches back to the Planner on `Re-plan if:`, consecutive-error failover, or every N steps | Built-in state machine + tool hooks |
 
 ### Workflow Architecture
 
@@ -40,11 +41,12 @@ Running an entire coding session on a frontier reasoning model is slow and expen
 flowchart LR
     U["User Turn"] --> P["Planner Phase (Read-Only Guard)"]
     P -->|"orchestrator_handoff_to_executor"| E["Executor Phase (All Tools Unlocked)"]
-    E -->|"Blocker: orchestrator_handback_to_planner"| P
+    E -->|"Blocker / Failover: handback / auto-failover"| P
+    E -->|"High-ctx compact"| E
     E -->|"Periodic N-step Checkpoint"| P
-    E -->|"Turn Complete + Final Review"| R["Planner Final Review"]
+    E -->|"Turn Complete + Final Review"| R["Final Review (Planner or Dedicated Reviewer, Read-Only)"]
     R -->|"Verified"| D["Done"]
-    R -->|"Gaps Found"| E
+    R -->|"Actionable Defects (handoff, max 2 rounds)"| E
 ```
 
 ---
@@ -77,7 +79,8 @@ See the real impact of orchestration with counterfactual cost analytics:
 | **Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual baseline & **Switch Tax** are **estimates** using the session's observed same-model `(cacheRead, cacheWrite)` ratio (capped at `98%`, falling back to `90%` with no same-model samples), while `switchUncachedTokens` reports exact observed switch prefill tokens |
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
 | **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
-| **Token & Cache Breakdown** | Visual stacked bars for `Cache Read`, `Uncached Input`, `Cache Write`, and `Output` by role, plus a per-session ROI table |
+| **Role × Model Token & Cost Breakdown** | Visual stacked bars by role plus a full `Planner / Executor / Reviewer` × `provider/model` table detailing steps, input composition, output, hit rate, and spend (merging multiple reasoning efforts per model with effort tags) |
+| **First-Pass & Quality Warnings** | Tracks Executor first-pass completion rate and auto-failovers; warns when first-pass rate drops below 70% or unpriced models are present |
 
 ---
 
@@ -89,9 +92,9 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 A clean **Master-Detail** inspector for debugging and reviewing orchestrated runs:
 
-- **Searchable Session Rail**: Filter by session ID or phase (`plan`, `execute`, `review`, `done`) with step counts and savings badges.
-- **Per-Step Waterfall**: Color-coded Planner vs. Executor step bars with hover details for model, tokens, cache hit rate, and step cost.
-- **Connected Event Timeline**: Vertical rail recording every transition (`idle → plan → execute → review → done`), checkpoint, and handback reason, paired with a collapsible `Active Plan` viewer.
+- **Searchable Session Rail**: Filter by session ID, plan summary, or route (`planning`, `executing`, `reviewing`, `off`) with step counts and savings badges.
+- **Role × Model Table & Per-Step Waterfall**: Inspect per-model token/cost usage inside each role alongside color-coded Planner (blue), Executor (green), and Reviewer (purple) step bars with hover details.
+- **Connected Event Timeline & Verification Evidence**: Vertical rail recording handoffs, pre-return compactions, auto-failovers, and final reviews, paired with observed `Verification evidence` status and a collapsible `Active Plan` viewer.
 
 ---
 
@@ -137,29 +140,32 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Command | Description |
 | :--- | :--- |
-| `/orchestrator status` | Show current session phase, models, and step counts |
+| `/orchestrator status` | Show current session phase, Planner/Executor/Reviewer routes, and policies |
+| `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session |
 | `/orchestrator on` / `off` | Enable or disable orchestration for the current session |
-| `/orchestrator pair <planner> <executor>` | Set both Planner and Executor models for the session |
-| `/orchestrator planner <model>` / `executor <model>` | Update Planner or Executor model individually |
+| `/orchestrator pair <planner> <executor> [--custom]` | Set both Planner and Executor models for the session |
+| `/orchestrator planner <model> [effort] [--custom]` | Update Planner model and optional reasoning effort |
+| `/orchestrator executor <model> [effort] [--custom]` | Update Executor model and optional reasoning effort |
+| `/orchestrator reviewer <model\|planner\|off> [effort] [--custom]` | Set or clear dedicated Final Review model (`planner`/`off` reverts to Planner) |
 | `/orchestrator models` | List all auto-discovered models across DSH providers |
-| `/orchestrator review <N\|off>` | Set periodic checkpoint interval in steps (or disable) |
-| `/orchestrator final <smart\|always\|off>` | Set final review policy (`smart` triggers only on errors/handbacks) |
-| `/orchestrator compact <120k\|off>` | Set Executor pre-return compaction threshold before Planner |
+| `/orchestrator review <N\|off>` | Set periodic checkpoint interval in steps (`0`/`off` = event-driven, recommended) |
+| `/orchestrator final-review <smart\|always\|off>` | Set final review policy (alias `final`; uses dedicated Reviewer if set) |
+| `/orchestrator compact <120k\|off>` | Set Executor pre-return compaction threshold before Planner / Reviewer |
 | `/orchestrator failover <N\|off>` | Auto-failover to Planner after N consecutive Executor tool errors |
-| `/orchestrator readonly <on\|off>` | Toggle read-only tool guard during Planning phase |
+| `/orchestrator approve <on\|off>` | Toggle user approval prompt before handing off to Executor |
 | `/orchestrator handback` | Manually hand control back to the Planner |
 | `/orchestrator reset` | Clear session overrides and restore global defaults |
 
 ### Agent Tools
 
-- `orchestrator_handoff_to_executor`: Called by the Planner to submit a structured plan with `Re-plan if:` triggers and switch to the Executor.
+- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `targetFiles`, `verifyCommand`, `replanIf`) and switch to the Executor.
 - `orchestrator_handback_to_planner`: Called by the Executor when blocked or when a `Re-plan if:` condition is met.
 
 ---
 
 ## Configuration and boundaries
 
-- All config keys (including `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
+- All config keys (including `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
 - The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
 - Compatibility: DSH `>=0.2.2-rc.2 <0.3.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
 
@@ -167,8 +173,9 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.3.1` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Verified on 0.2.2-rc.5; unified config, conservative cold restart, hardened cost model |
-| `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18` (historical declaration, now corrected) | Pinned an exact typert peer; upgrade to 0.3.1 is recommended |
+| `v0.3.3` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Optional dedicated Reviewer loop + per-role-model token/cost breakdown & v0.3.2 follow-up hardening |
+| `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Unified config SSOT, conservative cold restart, approval/route consent, honest cost model |
+| `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18` (historical declaration, now corrected) | Pinned an exact typert peer; upgrade to latest is recommended |
 
 > **npm package name note**: prefer `dsh plugin add github:godfatherqyx/dsh-orchestrator`. The unscoped npm name `dsh-orchestrator` has an older registry history (2026-08/09); if you install from npm, verify the publisher and version to avoid an unrelated same-named package. The GitHub repository is authoritative.
 
@@ -189,7 +196,7 @@ Savings are computed using reference API token rates (`$/1M` tokens) to quantify
 <details>
 <summary><strong>3. Does switching models mid-session break KV-Cache?</strong></summary>
 
-DSH preserves the full conversation history across switches. During continuous execution phases, the Executor typically sees 85%–95%+ steady-state KV-Cache hit rates (empirical, not guaranteed). Tuning `reviewEverySteps` (e.g., 6–8) minimizes unnecessary cold-start switches.
+DSH preserves the full conversation history across switches. During continuous execution phases, the Executor typically sees 85%–95%+ steady-state KV-Cache hit rates (empirical, not guaranteed). Keeping the default event-driven mode (`reviewEverySteps = 0`) together with `compactBeforePlannerTokens` (default `120K`) minimizes unnecessary switches and cuts cold-start prefill cost when returning to Planner or Reviewer.
 </details>
 
 ---

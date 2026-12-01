@@ -12,15 +12,15 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `reviewEverySteps` | `0` | 0–100 | yes | Periodic Planner checkpoint every N Executor steps; `0` = event-driven (recommended). |
 | `finalReview` | `'smart'` | `smart` / `always` / `off` (legacy booleans accepted) | yes | Final review policy. `smart` triggers on handbacks, tool errors, or multi-handoff turns; uses the dedicated `reviewer` route if set, otherwise Planner. |
 | `requireUserApproval` | `false` | boolean | yes | Ask for user approval before a handoff to the Executor. |
-| `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning. |
-| `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning, including read-only ones. |
-| `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner→Executor handoffs per turn. |
-| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Ask the Executor to compact once before returning to the Planner at this context size. |
+| `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning and Final Review (`reviewing`). |
+| `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning and Final Review (`reviewing`), including read-only ones. |
+| `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner/Reviewer → Executor handoffs per turn (dedicated Reviewer is also capped at 2 review rounds per turn). |
+| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Ask the Executor to compact once before returning to Planner (or dedicated Reviewer) at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
 
 ## Host-only config fields
 
-These come from `cordis.patch.yml` / schemastery config and are not persisted policies. They supply fallback Planner/Executor routes when no persisted route exists.
+These come from `cordis.patch.yml` / schemastery config and are not persisted policies. They supply fallback Planner/Executor/Reviewer routes when no persisted route exists.
 
 | Key | Meaning |
 |---|---|
@@ -34,6 +34,6 @@ These come from `cordis.patch.yml` / schemastery config and are not persisted po
 
 - Global settings are saved by `updateGlobal` (UI: Control Center) and flushed atomically to `state.json`.
 - Session overrides are saved by `updateSession` (UI: composer pill) into the same file.
-- `reset` (slash command / UI) removes **all** session-overridable keys, including `compactBeforePlannerTokens` and `failoverConsecutiveErrors`.
+- `reset` (slash command / UI) removes **all** session-overridable policy keys as well as session route overrides (`planner`, `executor`, `reviewer`).
 - Changing routes or enabling a session immediately re-syncs any idle agent's model.
-- Pricing overrides are kept separately in `telemetry`/`state.json` under `pricingOverrides`; keys `__proto__`, `constructor`, and `prototype` are rejected.
+- Pricing overrides are kept separately in `state.json` under `pricingOverrides`; keys `__proto__`, `constructor`, and `prototype` are rejected.
