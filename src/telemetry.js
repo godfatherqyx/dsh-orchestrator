@@ -49,6 +49,7 @@ function emptyBucket() {
   return {
     stepCount: 0,
     durationMs: 0,
+    avgDurationMs: 0,
     uncachedInput: 0,
     cacheRead: 0,
     cacheWrite: 0,
@@ -63,6 +64,7 @@ function emptyBucket() {
 function addToBucket(bucket, step) {
   bucket.stepCount += 1
   bucket.durationMs += num(step.durationMs)
+  bucket.avgDurationMs = bucket.stepCount > 0 ? Math.round(bucket.durationMs / bucket.stepCount) : 0
   bucket.uncachedInput += num(step.uncachedInput)
   bucket.cacheRead += num(step.cacheRead)
   bucket.cacheWrite += num(step.cacheWrite)
@@ -134,8 +136,9 @@ export function summarizeSteps(steps) {
     }
   }
 
-  const plannerShare = overall.total > 0 ? byRole.planner.total / overall.total : null
-  const executorOffloadRate = overall.total > 0 ? byRole.executor.total / overall.total : null
+  const orchTotal = byRole.planner.total + byRole.executor.total + byRole.reviewer.total
+  const plannerShare = orchTotal > 0 ? byRole.planner.total / orchTotal : (overall.total > 0 ? byRole.planner.total / overall.total : null)
+  const executorOffloadRate = orchTotal > 0 ? byRole.executor.total / orchTotal : (overall.total > 0 ? byRole.executor.total / overall.total : null)
 
   return {
     ...overall,

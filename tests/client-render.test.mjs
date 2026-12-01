@@ -182,12 +182,14 @@ test('client.js renders all four tabs with populated state without throwing', ()
     if (tab === 'overview') assert.match(joined, /reviewer\.offHint/)
     if (tab === 'impact') {
       assert.match(joined, /impact\.unpricedWarn/)
+      assert.match(joined, /impact\.disclaimer/)
       assert.match(joined, /openai\/gpt-x/)
       assert.match(joined, /openai\/gpt-rev/)
     }
     if (tab === 'sessions') {
       assert.match(joined, /sessions\.telemetryError/)
       assert.match(joined, /sessions\.verifyEvidence/)
+      assert.match(joined, /mode\.direct/)
       assert.match(joined, /sess-render-smoke/)
       assert.match(joined, /workbuddy\/hy4flash/)
     }

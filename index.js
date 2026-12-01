@@ -123,11 +123,15 @@ export default class OrchestratorService extends Service {
         const eff = this.store.getEffective(sid)
         const s = this.store.getSession(sid)
         const roleHint = eff.enabled && eff.planner && eff.executor
-          ? (s?.phase === 'executing' ? 'executor' : (s?.phase === 'reviewing' ? 'reviewer' : 'planner'))
+          ? (s?.phase === 'direct'
+            ? 'single'
+            : (s?.phase === 'executing' ? 'executor' : (s?.phase === 'reviewing' ? 'reviewer' : 'planner')))
           : 'single'
-        const routeHint = roleHint === 'executor'
+        const routeHint = s?.phase === 'direct'
           ? eff.executor
-          : (roleHint === 'reviewer' ? (eff.reviewer || eff.planner) : (roleHint === 'planner' ? eff.planner : null))
+          : (roleHint === 'executor'
+            ? eff.executor
+            : (roleHint === 'reviewer' ? (eff.reviewer || eff.planner) : (roleHint === 'planner' ? eff.planner : null)))
         this.telemetry.recordSessionEvent(session, event, roleHint, routeHint)
       }
       this.controller.onSessionEvent(session, event)
@@ -184,6 +188,10 @@ export default class OrchestratorService extends Service {
           items: { type: 'string' },
           description: 'Optional explicit triggers requiring Executor to hand control back to Planner.',
         },
+        review: {
+          type: 'string',
+          description: 'Optional final-review hint when finalReview is smart: "required", "skip", or "auto" (default).',
+        },
       },
       output: {
         schema: {
@@ -196,6 +204,7 @@ export default class OrchestratorService extends Service {
             targetFiles: { type: 'array', items: { type: 'string' } },
             verifyCommand: { type: 'string' },
             replanIf: { type: 'array', items: { type: 'string' } },
+            review: { type: 'string' },
           },
         },
         render: (_args, res) => {
@@ -203,6 +212,7 @@ export default class OrchestratorService extends Service {
           if (Array.isArray(res.targetFiles) && res.targetFiles.length > 0) extras.push(`Target files: ${res.targetFiles.join(', ')}`)
           if (res.verifyCommand) extras.push(`Verify: ${res.verifyCommand}`)
           if (Array.isArray(res.replanIf) && res.replanIf.length > 0) extras.push(`Re-plan if: ${res.replanIf.join('; ')}`)
+          if (res.review && res.review !== 'auto') extras.push(`Review: ${res.review}`)
           const extraText = extras.length > 0 ? `\n${extras.join('\n')}` : ''
           return [{
             type: 'text',
@@ -218,6 +228,7 @@ export default class OrchestratorService extends Service {
         if (Array.isArray(args.targetFiles) && args.targetFiles.length > 0) parts.push(`\nTarget files:\n${args.targetFiles.map((f) => `- ${f}`).join('\n')}`)
         if (args.verifyCommand) parts.push(`\nVerify: \`${args.verifyCommand}\``)
         if (Array.isArray(args.replanIf) && args.replanIf.length > 0) parts.push(`\nRe-plan if:\n${args.replanIf.map((r) => `- ${r}`).join('\n')}`)
+        if (args.review && args.review !== 'auto') parts.push(`\nReview: \`${args.review}\``)
         return {
           card: 'generic',
           title: args.summary || 'Orchestrator Plan Handoff',
@@ -237,7 +248,7 @@ export default class OrchestratorService extends Service {
     ctx.effect(() => ctx.tools.register(defineTool({
       name: HANDBACK_TOOL,
       description:
-        'Execution phase only. Hand control back to the Planner model when blocked, when a verification fails twice, when a design decision is needed, or when a Re-plan trigger fires.',
+        'Execution or Direct Executor phase only. Hand control back (or escalate out of Direct mode) to the Planner model when verification fails twice, blocked by persistent errors, root cause is unclear, scope expands into cross-module design, or a Re-plan trigger fires.',
       parameters: {
         reason: {
           type: 'string',
@@ -259,11 +270,14 @@ export default class OrchestratorService extends Service {
             planner: { type: 'string', required: true },
             reason: { type: 'string', required: true },
             report: { type: 'string', required: true },
+            fromDirect: { type: 'boolean' },
           },
         },
         render: (_args, res) => [{
           type: 'text',
-          text: `[orchestrator: phase -> planning] [plan review] Executor handed control back to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`,
+          text: res.fromDirect
+            ? `[orchestrator: phase -> planning] [plan review] Direct Executor escalated to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`
+            : `[orchestrator: phase -> planning] [plan review] Executor handed control back to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`,
         }],
       },
       execute: (args, exec) => this.controller.executeHandback(args, exec),
@@ -287,7 +301,7 @@ export default class OrchestratorService extends Service {
         definitionId: 'dsh-orchestrator',
         name: 'orchestrator',
         description: 'Configure and control two-tier Planner ↔ Executor model orchestration',
-        input: { hint: '[status|on|off|pair <planner> <executor>|planner <model>|executor <model>|models]' },
+        input: { hint: '[status|on|off|exec [once]|plan|pair <planner> <executor>|planner <model>|executor <model>|models]' },
         handler: ({ agent, rawInput }) => handleOrchestratorCommand({
           agent,
           rawInput,

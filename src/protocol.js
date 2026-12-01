@@ -175,40 +175,40 @@ export function buildProtocolSection({ effective }) {
     `Turns start in **Planning** (${plannerLabel}); switches use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
     '',
     '### Planning (Planner — Tech Lead, NOT Typist)',
-    '- **Hand off early (2–5 steps)**: batch parallel reads (no 3+ serial reads on one file); within 1–2 steps after `ask_user_question`. Reply directly on pure Q&A.',
+    '- **Clear scope**: hand off in 2–5 steps (1–2 after `ask_user_question`). **Root-cause-unknown bugs**: diagnose read-only until root cause & fix boundary are clear — no blind trial-and-error handoffs. Reply directly on pure Q&A / 1-line edits.',
     effective.enforceReadOnlyInPlan
-      ? '- **Read-Only Guard**: edits, mutating `bash` (`>`, `sed -i`, `python/node` writes, `scp/ssh`), and `compress` are blocked — leave coding/deploys/compress to Executor.'
-      : '- Leave coding, deploys, and `compress` to the Executor.',
+      ? '- **Read-Only Guard**: edits, mutating `bash`, and `compress` are blocked — leave coding/compress to Executor.'
+      : '- Leave coding, deploys, and `compress` to Executor.',
     effective.blockShellInPlan
       ? '- All shell tools blocked in Planning.'
       : '',
-    `- Subagents: set \`provider: "${execProv}"\`, \`model: "${execModel}"\` for scans/reviews.`,
-    `- Plan: small task → 5–10 bullets; milestone → structured spec (pass \`targetFiles\`, \`verifyCommand\`, \`replanIf\` alongside \`plan\`), **no full code**. Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf })\`.`,
+    `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`.`,
+    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review })\` (5–10 bullets or milestone spec, no full code; optional \`review: "required"|"skip"\`).`,
     '',
     `### Execution (Executor: ${executorLabel})`,
-    '- Batch independent `read`/`read_image`/`grep`/`edit` in parallel & chain shell checks with `&&` (no 1-call loops); prefer `edit`/`write` over heredocs; cap screenshot polish to 1–2 batched passes.',
-    '- Avoid premature `compress` (keep active plan intact).',
-    `- **On verification pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
+    '- Batch parallel `read`/`grep`/`edit`; chain shell checks with `&&`; avoid premature `compress`.',
+    `- **Verify pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
     effective.failoverConsecutiveErrors > 0
-      ? `- Call \`${HANDBACK_TOOL}({ reason, report })\` if blocked or \`Re-plan if:\` hits (auto-failover triggers after ${effective.failoverConsecutiveErrors} consecutive tool errors).`
-      : `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verification fails 2×, or \`Re-plan if:\` hits.`,
+      ? `- Call \`${HANDBACK_TOOL}({ reason, report })\` if blocked or \`Re-plan if:\` hits (auto-failover at ${effective.failoverConsecutiveErrors} errors).`
+      : `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verify fails 2×, or \`Re-plan if:\` hits.`,
+    `- **Direct (\`phase = direct\`)**: escalate via \`${HANDBACK_TOOL}\` if verify fails 2×, persistent errors, unclear root cause, or cross-module scope (>3–4 files).`,
     '',
     '### Review (`[plan review]` back on Planner)',
-    '- Read existing outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
+    '- Check outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
     reviewerLabel
-      ? `- Final review runs on dedicated **Reviewer** (${reviewerLabel}): inspect diff/modified files & verification; approve concisely if clean or call \`${HANDOFF_TOOL}\` on concrete defects.`
+      ? `- Dedicated **Reviewer** (${reviewerLabel}): inspect diff/verify; approve concisely or call \`${HANDBACK_TOOL.replace('handback_to_planner', 'handoff_to_executor')}\` for concrete bugs.`
       : '',
   ].filter((l) => l !== '')
 
   if (effective.reviewEverySteps > 0) {
     lines.push(`- Checkpoint interval: every ${effective.reviewEverySteps} Executor steps.`)
   } else {
-    lines.push('- Execution mode: event-driven (Executor completes milestone without step checkpoints).')
+    lines.push('- Execution mode: event-driven.')
   }
   if (effective.finalReview === 'always' || effective.finalReview === true) {
     lines.push(`- Final review: always${reviewerLabel ? ` (${reviewerLabel})` : ''}.`)
   } else if (effective.finalReview === 'smart') {
-    lines.push(`- Final review: smart (triggers on handbacks, tool errors, or multi-handoff turns${reviewerLabel ? `; on ${reviewerLabel}` : ''}).`)
+    lines.push(`- Final review: smart (errors, handbacks, multi-handoff, unverified edits >=3, missed/failed verify, or \`review: "required"\`${reviewerLabel ? `; on ${reviewerLabel}` : ''}).`)
   }
 
   return lines.join('\n')
@@ -227,7 +227,7 @@ export function buildPlanningNudge(kind, info = {}) {
   } else {
     const steps = info.steps ?? 0
     summary = `Planning nudge after ${steps} steps`
-    text = `[orchestrator: planning nudge] ${steps} Planning steps reached on ${planner}. Stop reading/compressing here — hand off target files, contracts, and verify commands via ${HANDOFF_TOOL} now so ${executor} executes.`
+    text = `[orchestrator: planning nudge] ${steps} Planning steps reached on ${planner}. If root cause and target files are confirmed, hand off via ${HANDOFF_TOOL} now so ${executor} executes; otherwise finish diagnosing read-only without guessing.`
   }
 
   return freezeDeep({
@@ -326,6 +326,15 @@ export function buildReviewNotice(kind, info = {}) {
     const errCount = info.errors ?? 3
     summary = `Auto-failover after ${errCount} consecutive Executor tool errors`
     text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause and either revise the plan and call ${HANDOFF_TOOL}, or explain the blocker directly.`
+  } else if (kind === 'direct_failover') {
+    const errCount = info.errors ?? 3
+    if (info.trigger === 'repeated_failure_loop') {
+      summary = `Auto-escalated from Direct Executor after repeated failures on ${info.signature || 'tool'} (${errCount} failures)`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after repeated failures on \`${info.signature || 'tool'}\` (${errCount} failures).${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+    } else {
+      summary = `Auto-escalated from Direct Executor after ${errCount} consecutive tool errors`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after ${errCount} consecutive tool errors.${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+    }
   } else if (kind === 'user_interrupt') {
     summary = 'User input interrupted execution; returned to Planner'
     text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or call ${HANDOFF_TOOL} with a concise updated plan.`
@@ -349,6 +358,7 @@ export function buildReviewNotice(kind, info = {}) {
 /** Check tool guard policy for the current Orchestrator phase. */
 export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null) {
   if (!effective?.enabled) return undefined
+  if (sessionState.phase === 'direct') return undefined
 
   if (sessionState.phase === 'planning') {
     if (toolName === 'compress') {

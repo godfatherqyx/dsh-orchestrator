@@ -34,6 +34,13 @@ window.__ModuleLoader__.load({
       planning: 'Planning',
       executing: 'Executing',
       reviewing: 'Reviewing',
+      direct: 'Direct',
+      directOnce: 'Direct (1 turn)',
+      'mode.label': 'Session Mode',
+      'mode.orchestrated': 'Orchestrated',
+      'mode.direct': 'Direct Executor',
+      'mode.directOnce': 'Direct 1 Turn',
+      'mode.directHint': 'Simple tasks stay on Executor with zero prompt/cache overhead (tracked as Single; auto-escalates if stuck).',
       planner: 'Planner Model',
       executor: 'Executor Model',
       reviewer: 'Reviewer Model (Optional Final Review)',
@@ -60,7 +67,7 @@ window.__ModuleLoader__.load({
       'policy.title': 'Orchestration Policies',
       'policy.reviewEvery': 'Periodic Planner checkpoint (every N executor steps, 0 = event-driven, recommended)',
       'policy.finalReview': 'Final review before closing turn',
-      'policy.finalSmart': 'Smart (on errors / handbacks)',
+      'policy.finalSmart': 'Smart (errors / unverified edits)',
       'policy.finalAlways': 'Always',
       'policy.finalOff': 'Off',
       'policy.compactBeforePlanner': 'Pre-return compact on Executor before Planner (K tokens, 0 = off; cuts Planner cold-start cacheWrite)',
@@ -78,7 +85,7 @@ window.__ModuleLoader__.load({
       'chip.tooltip': 'Configure Planner ↔ Executor orchestration',
       'impact.emptyTitle': 'No orchestrated sessions recorded yet',
       'impact.emptyBody': 'Enable Orchestrator in any chat session and send a multi-step task. Quantified savings, offload rate, and KV-cache metrics will appear here automatically.',
-      'impact.totalSaved': 'Net Savings',
+      'impact.totalSaved': 'Est. Net Savings',
       'impact.offload': 'Executor Offload',
       'impact.cacheHit': 'Overall Cache Hit',
       'impact.sessionsCount': 'Orchestrated Sessions',
@@ -89,9 +96,10 @@ window.__ModuleLoader__.load({
       'pair.moderate': 'Price gap {ratio}× · ~{steps} step(s) break-even (watch rework)',
       'pair.weak': 'Price gap {ratio}× (<3×) — API savings may be thin after switch tax',
       'impact.costCard': 'Cost Quantification (Counterfactual Planner-Only vs Actual)',
+      'impact.disclaimer': 'Same-trajectory counterfactual estimate (re-prices observed tokens at Planner rates). Does not reflect step inflation on weaker Executors or fewer steps on a stronger Planner.',
       'impact.plannerOnly': 'If Planner-Only',
       'impact.actualCost': 'Actual Orchestrated',
-      'impact.savedBadge': 'Saved',
+      'impact.savedBadge': 'Est. Saved',
       'impact.tokenCard': 'Token & Cache Composition by Role',
       'impact.allRole': 'All Orchestrated',
       'impact.tableTitle': 'Session ROI Breakdown',
@@ -159,6 +167,13 @@ window.__ModuleLoader__.load({
       planning: '规划中',
       executing: '执行中',
       reviewing: '终审中',
+      direct: '直连执行',
+      directOnce: '直连 1 轮',
+      'mode.label': '会话模式',
+      'mode.orchestrated': '编排模式',
+      'mode.direct': '直连 Executor',
+      'mode.directOnce': '仅下轮直连',
+      'mode.directHint': '简单任务直连 Executor，零提示词/缓存开销（记入 Single，不计入编排节省；卡住自动升回 Planner）。',
       planner: '高阶规划模型 (Planner)',
       executor: '低阶执行模型 (Executor)',
       reviewer: '独立终审模型 (Reviewer，可选)',
@@ -185,7 +200,7 @@ window.__ModuleLoader__.load({
       'policy.title': '编排策略',
       'policy.reviewEvery': '定期检查点间隔（每 N 个执行步回归复核；0 = 事件驱动，不中途打断，推荐）',
       'policy.finalReview': '结束前终审策略',
-      'policy.finalSmart': '智能按需（仅异常/回退时）',
+      'policy.finalSmart': '智能按需（异常/未验收改动）',
       'policy.finalAlways': '每轮必审',
       'policy.finalOff': '关闭',
       'policy.compactBeforePlanner': '收尾切回 Planner 前由 Executor 预压缩阈值（K tokens，0 = 关闭；大幅降低贵模型开局 cacheWrite）',
@@ -203,7 +218,7 @@ window.__ModuleLoader__.load({
       'chip.tooltip': '配置 Planner ↔ Executor 双模型编排',
       'impact.emptyTitle': '暂无已记录的编排会话',
       'impact.emptyBody': '在任意对话输入框开启编排器并执行多步任务后，这里会自动统计实际节省成本、工作量卸载比例与 KV 缓存命中率。',
-      'impact.totalSaved': '净节省成本',
+      'impact.totalSaved': '估算净节省',
       'impact.offload': '执行卸载率',
       'impact.cacheHit': '全量缓存命中率',
       'impact.sessionsCount': '已编排会话',
@@ -213,10 +228,11 @@ window.__ModuleLoader__.load({
       'pair.optimal': '价差 {ratio}× · 100K 上下文约 {steps} 步回本',
       'pair.moderate': '价差 {ratio}× · 100K 上下文约 {steps} 步回本（注意控制返工）',
       'pair.weak': '价差仅 {ratio}×（<3×）— 按量 API 扣税后收益偏薄，建议换更快/更低价执行模型',
-      'impact.costCard': '成本量化对比（假设全程高阶模型 vs 实际双模型编排）',
+      'impact.costCard': '成本量化对比（同轨迹假设全程 Planner vs 实际编排）',
+      'impact.disclaimer': '注：按当前轨迹消耗 Token 换算全程 Planner 单价的同轨迹反事实估算，未计入不同模型能力带来的步数增减，仅供参考。',
       'impact.plannerOnly': '若全程使用 Planner',
       'impact.actualCost': '实际双模型编排',
-      'impact.savedBadge': '已节省',
+      'impact.savedBadge': '估算节省',
       'impact.tokenCard': '分角色 Token 构成与缓存命中',
       'impact.allRole': '编排总计',
       'impact.tableTitle': '各会话 ROI 明细',
@@ -678,13 +694,16 @@ window.__ModuleLoader__.load({
 .dsho-chip.active-plan{border-color:color-mix(in srgb,var(--color-blue-500,#3b82f6) 55%,transparent);background:color-mix(in srgb,var(--color-blue-500,#3b82f6) 11%,transparent);color:var(--dsw-alias-label-primary)}
 .dsho-chip.active-exec{border-color:color-mix(in srgb,var(--color-emerald-500,#10b981) 55%,transparent);background:color-mix(in srgb,var(--color-emerald-500,#10b981) 11%,transparent);color:var(--dsw-alias-label-primary)}
 .dsho-chip.active-rev{border-color:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 55%,transparent);background:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 11%,transparent);color:var(--dsw-alias-label-primary)}
+.dsho-chip.active-direct{border-color:color-mix(in srgb,var(--color-cyan-500,#06b6d4) 55%,transparent);background:color-mix(in srgb,var(--color-cyan-500,#06b6d4) 11%,transparent);color:var(--dsw-alias-label-primary)}
 .dsho-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dsw-alias-label-tertiary)}
 .dsho-dot.plan{background:var(--color-blue-500,#3b82f6)}
 .dsho-dot.exec{background:var(--color-emerald-500,#10b981);box-shadow:0 0 0 3px color-mix(in srgb,var(--color-emerald-500,#10b981) 20%,transparent)}
 .dsho-dot.rev{background:var(--color-violet-500,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--color-violet-500,#8b5cf6) 20%,transparent)}
+.dsho-dot.direct{background:var(--color-cyan-500,#06b6d4);box-shadow:0 0 0 3px color-mix(in srgb,var(--color-cyan-500,#06b6d4) 20%,transparent)}
 .dsho-chip.active-plan .dsho-dot{background:var(--color-blue-500,#3b82f6)}
 .dsho-chip.active-exec .dsho-dot{background:var(--color-emerald-500,#10b981)}
 .dsho-chip.active-rev .dsho-dot{background:var(--color-violet-500,#8b5cf6)}
+.dsho-chip.active-direct .dsho-dot{background:var(--color-cyan-500,#06b6d4)}
 .dsho-popover{position:fixed;z-index:2200;width:380px;max-width:calc(100vw - 24px);background:var(--dsw-alias-bg-overlay,#1e1e22);border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));border-radius:12px;box-shadow:var(--dsw-shadow-lv3,0 16px 40px rgba(0,0,0,.35));padding:14px;color:var(--dsw-alias-label-primary);font-size:12.5px}
 .dsho-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .dsho-pop-title{font-weight:650;font-size:13px;display:flex;align-items:center;gap:6px}
@@ -692,6 +711,7 @@ window.__ModuleLoader__.load({
 .dsho-badge.plan{background:color-mix(in srgb,var(--color-blue-500,#3b82f6) 15%,transparent);color:var(--color-blue-500,#3b82f6)}
 .dsho-badge.exec{background:color-mix(in srgb,var(--color-emerald-500,#10b981) 15%,transparent);color:var(--color-emerald-500,#10b981)}
 .dsho-badge.rev{background:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 15%,transparent);color:var(--color-violet-500,#8b5cf6)}
+.dsho-badge.direct{background:color-mix(in srgb,var(--color-cyan-500,#06b6d4) 15%,transparent);color:var(--color-cyan-500,#06b6d4)}
 .dsho-badge.warn{background:color-mix(in srgb,var(--color-amber-500,#f59e0b) 15%,transparent);color:var(--color-amber-500,#f59e0b)}
 .dsho-badge.bad{background:color-mix(in srgb,var(--color-red-500,#ef4444) 15%,transparent);color:var(--color-red-500,#ef4444)}
 .dsho-role-row td{background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));font-weight:600}
@@ -1081,7 +1101,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsho-strip-label' }, t('impact.totalSaved')),
             h('span', { className: 'dsho-strip-val', style: { color: (impact.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)' } },
               impact.savedUsd != null ? `${fmtUsd(impact.savedUsd)} (${fmtPct(impact.savedPct)})` : '—'),
-            h('span', { className: 'dsho-strip-sub' }, `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : ''}`),
+            h('span', { className: 'dsho-strip-sub' }, `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : ''}${impact.singleSteps > 0 ? ` · Direct/Single ${impact.singleSteps}s (${fmtUsd(impact.singleUsd)}) excl.` : ''}`),
           ),
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, t('impact.offload')),
@@ -1097,8 +1117,8 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsho-strip-label' }, t('impact.sessionsCount')),
             h('span', { className: 'dsho-strip-val' }, String(impact.sessionCount)),
             h('span', { className: 'dsho-strip-sub' }, impact.completedTurns > 0
-              ? `First-pass ${fmtPct(impact.firstPassRate)} (${impact.firstPassTurns}/${impact.completedTurns}) · ${impact.autoFailoverCount || 0} failovers`
-              : `${fmtNum(s.total || 0)} total tokens`),
+              ? `First-pass ${fmtPct(impact.firstPassRate)} (${impact.firstPassTurns}/${impact.completedTurns}) · ${impact.reworkTurns || 0} rework · ${impact.autoFailoverCount || 0} failovers${(impact.avgPlannerStepMs || impact.avgExecutorStepMs) ? ` · Avg P ${fmtMs(impact.avgPlannerStepMs || 0)} / E ${fmtMs(impact.avgExecutorStepMs || 0)}` : ''}`
+              : `${fmtNum(s.total || 0)} total tokens${(impact.avgPlannerStepMs || impact.avgExecutorStepMs) ? ` · Avg P ${fmtMs(impact.avgPlannerStepMs || 0)} / E ${fmtMs(impact.avgExecutorStepMs || 0)}` : ''}`),
           ),
         ),
 
@@ -1124,6 +1144,7 @@ window.__ModuleLoader__.load({
             reviewerUsd: impact.actualByRole?.reviewer ?? 0,
             t,
           }),
+          h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 8, marginBottom: 0 } }, t('impact.disclaimer')),
         ),
 
         h('section', { className: 'dsho-card' },
@@ -1246,7 +1267,7 @@ window.__ModuleLoader__.load({
           ),
           filtered.map((s) => {
             const isSel = activeSession?.sessionId === s.sessionId
-            const dotClass = !s.enabled ? '' : (s.phase === 'executing' ? 'exec' : (s.phase === 'reviewing' ? 'rev' : 'plan'))
+            const dotClass = !s.enabled ? '' : (s.phase === 'direct' ? 'direct' : (s.phase === 'executing' ? 'exec' : (s.phase === 'reviewing' ? 'rev' : 'plan')))
             return h('button', {
               key: s.sessionId,
               type: 'button',
@@ -1274,13 +1295,22 @@ window.__ModuleLoader__.load({
               h('div', null,
                 h('div', { className: 'dsho-row', style: { gap: 8, flexWrap: 'wrap' } },
                   h('span', { className: 'dsho-mono', style: { fontWeight: 700, fontSize: 13 } }, activeSession.sessionId),
-                  h('span', { className: `dsho-badge ${activeSession.enabled ? (activeSession.phase === 'executing' ? 'exec' : (activeSession.phase === 'reviewing' ? 'rev' : 'plan')) : ''}` },
-                    activeSession.enabled ? (activeSession.phase === 'executing' ? t('executing') : (activeSession.phase === 'reviewing' ? t('reviewing') : t('planning'))) : t('off')),
+                  h('span', { className: `dsho-badge ${activeSession.enabled ? (activeSession.phase === 'direct' ? 'direct' : (activeSession.phase === 'executing' ? 'exec' : (activeSession.phase === 'reviewing' ? 'rev' : 'plan'))) : ''}` },
+                    activeSession.enabled
+                      ? (activeSession.phase === 'direct'
+                        ? (activeSession.directOnce ? t('directOnce') : t('direct'))
+                        : (activeSession.phase === 'executing' ? t('executing') : (activeSession.phase === 'reviewing' ? t('reviewing') : t('planning'))))
+                      : t('off')),
                 ),
                 h('div', { className: 'dsho-sub dsho-mono' },
                   `${routeKey(activeSession.planner) || t('unconfigured')}${activeSession.planner?.reasoningEffort ? `@${activeSession.planner.reasoningEffort}` : ''} → ${routeKey(activeSession.executor) || t('unconfigured')}${activeSession.executor?.reasoningEffort ? `@${activeSession.executor.reasoningEffort}` : ''}${activeSession.reviewer ? ` → R: ${routeKey(activeSession.reviewer)}${activeSession.reviewer.reasoningEffort ? `@${activeSession.reviewer.reasoningEffort}` : ''}` : ''}`),
               ),
               h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
+                activeSession.enabled && activeSession.planner && activeSession.executor && h('button', {
+                  type: 'button',
+                  className: 'dsho-btn sm',
+                  onClick: () => void store.updateSession(activeSession.sessionId, { directExecutor: activeSession.phase !== 'direct' }),
+                }, activeSession.phase === 'direct' ? t('mode.orchestrated') : t('mode.direct')),
                 (activeSession.phase === 'executing' || activeSession.phase === 'reviewing') && h('button', {
                   type: 'button',
                   className: 'dsho-btn sm',
@@ -1361,7 +1391,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: `dsho-tl-node ${nodeKind}` }, h(TimelineGlyph, { type: ev.type })),
                     h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
                       h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' || ev.type === 'error_failover' ? 'warn' : 'plan')}` }, ev.type),
+                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' || ev.type === 'error_failover' || ev.type === 'direct_escalate' ? 'warn' : (ev.type === 'direct_enter' || ev.type === 'direct_exit' ? 'direct' : 'plan'))}` }, ev.type),
                         h('span', { className: 'dsho-mono' }, `${ev.fromModel || '?'} → ${ev.toModel || '?'}`),
                       ),
                       h('span', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } }, `${fmtTime(ev.ts)}${delta}`),
@@ -1620,10 +1650,12 @@ window.__ModuleLoader__.load({
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
 
       const chipClass = ready
-        ? `dsho-chip ${phase === 'executing' ? 'active-exec' : (phase === 'reviewing' ? 'active-rev' : 'active-plan')}`
+        ? `dsho-chip ${phase === 'direct' ? 'active-direct' : (phase === 'executing' ? 'active-exec' : (phase === 'reviewing' ? 'active-rev' : 'active-plan'))}`
         : 'dsho-chip'
       const chipLabel = ready
-        ? `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}${eff.reviewer ? ` → ${shortModelName(eff.reviewer)}` : ''}`
+        ? (phase === 'direct'
+          ? `⚡ ${shortModelName(eff.executor)}${sess?.directOnce ? ' (1×)' : ''}`
+          : `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}${eff.reviewer ? ` → ${shortModelName(eff.reviewer)}` : ''}`)
         : t('panel')
 
       const popover = open && createPortal
@@ -1638,12 +1670,14 @@ window.__ModuleLoader__.load({
               h(OrchestratorIcon, { size: 15 }),
               h('span', null, t('panel')),
             ),
-            ready && h('span', { className: `dsho-badge ${phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')}` },
-              phase === 'executing'
-                ? `${t('executing')} · ${shortModelName(eff.executor)}${eff.reviewEverySteps > 0 ? ` (${sess?.executorStepsSinceReview || 0}/${eff.reviewEverySteps})` : ''}`
-                : (phase === 'reviewing'
-                  ? `${t('reviewing')} · ${shortModelName(eff.reviewer || eff.planner)}`
-                  : `${t('planning')} · ${shortModelName(eff.planner)}`)),
+            ready && h('span', { className: `dsho-badge ${phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan'))}` },
+              phase === 'direct'
+                ? `${sess?.directOnce ? t('directOnce') : t('direct')} · ${shortModelName(eff.executor)}`
+                : (phase === 'executing'
+                  ? `${t('executing')} · ${shortModelName(eff.executor)}${eff.reviewEverySteps > 0 ? ` (${sess?.executorStepsSinceReview || 0}/${eff.reviewEverySteps})` : ''}`
+                  : (phase === 'reviewing'
+                    ? `${t('reviewing')} · ${shortModelName(eff.reviewer || eff.planner)}`
+                    : `${t('planning')} · ${shortModelName(eff.planner)}`))),
           ),
           h('label', { className: 'dsho-switch', style: { marginBottom: 8 } },
             h('span', null, t('enableSession')),
@@ -1652,6 +1686,21 @@ window.__ModuleLoader__.load({
               checked: Boolean(eff.enabled),
               onChange: (e) => void store.updateSession(sessionId, { enabled: e.target.checked }),
             }),
+          ),
+          ready && h('div', { style: { marginBottom: 8 } },
+            h('div', { className: 'dsho-pill-group' },
+              [
+                { id: 'orch', label: t('mode.orchestrated'), active: phase !== 'direct', patch: { directExecutor: false } },
+                { id: 'direct', label: t('mode.direct'), active: phase === 'direct' && !sess?.directOnce, patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: phase === 'direct' && Boolean(sess?.directOnce), patch: { directExecutor: 'once' } },
+              ].map((m) => h('button', {
+                key: m.id,
+                type: 'button',
+                className: 'dsho-pill' + (m.active ? ' active' : ''),
+                onClick: () => void store.updateSession(sessionId, m.patch),
+              }, m.label)),
+            ),
+            phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
           ),
           h(RouteSelector, {
             label: t('planner'),

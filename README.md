@@ -61,8 +61,9 @@ flowchart LR
 
 - **双模型 / 可选独立终审模型、思考强度与价差回本测算**：分别为 **Planner**、**Executor** 以及可选的 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
 - **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
-- **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
-- **分角色 × 分模型 Token 与成本明细**：Impact 与 Sessions 详情页（以及 `/orchestrator usage`）均按 `Planner / Executor / Reviewer` 展开每个实际使用模型的步数、输入构成（未命中/读缓存/写缓存）、输出、命中率与费用。
+- **同会话直连模式（Direct Executor）**：日常在同一会话里穿插简单修改或问答时，可通过 `/orchestrator exec`（常驻）或 `/orchestrator exec once`（仅下一轮）直接由 Executor 承接；**零提示词前缀改动、零上下文注入、不打断 KV Cache**，记入 `Single`（不计入编排节省），卡住时支持手动/自动升级回 Planner。
+- **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、升级版智能按需终审（`finalReview: smart / always / off`，覆盖报错、回交、多次交接、未跑/失败的 `verifyCommand`、未配验收命令时的 `>= 3` 次写入改动及 `review: "required"`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
+- **分角色 × 分模型 Token 与成本明细**：Impact 与 Sessions 详情页（以及 `/orchestrator usage`）均按 `Planner / Executor / Reviewer / Single` 展开每个实际使用模型的步数、输入构成（未命中/读缓存/写缓存）、输出、命中率与费用。
 
 ---
 
@@ -76,7 +77,7 @@ flowchart LR
 
 | 指标 | 说明 |
 | :--- | :--- |
-| **净节省成本（Net Savings）** | 实际混合花费全额计入所有冷启动成本；反事实基准与 **Switch Tax** 为**估算值**（按同会话同模型稳态 `cacheRead`/`cacheWrite` 比例还原，上限 `98%`、无同模型样本时默认 `90%`），而 `switchUncachedTokens` 展示切换首步真实观测的未缓存 Token 绝对量 |
+| **估算净节省（Est. Net Savings）** | 实际混合花费全额计入所有冷启动成本；反事实基准与 **Switch Tax** 为**估算值**（按同轨迹消费换算全程 Planner 单价，含同模型稳态缓存比例还原，上限 `98%`、无同模型样本时默认 `90%`；未计入不同模型能力差异导致的步数增减），Direct 模式 `Single` 步骤不计入编排节省 |
 | **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（典型经验范围 70%–95%，非保证值） |
 | **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
 | **分角色 × 分模型 Token 与成本明细** | 可视化展示各角色 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 构成，并按 `Planner / Executor / Reviewer` × `provider/model` 展开步数、输入组成、命中率与费用（同模型不同思考强度合并一行并附 effort 标签） |
@@ -143,6 +144,8 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator status` | 查看当前会话的编排阶段、Planner/Executor/Reviewer 路由与策略状态 |
 | `/orchestrator usage` | 在聊天中直接输出当前会话分角色 × 分模型的 Token、缓存命中率与费用明细 |
 | `/orchestrator on` / `off` | 开启或关闭当前会话的编排器 |
+| `/orchestrator exec [once]` | 切换为同会话直连 Executor（`once` 仅下一轮有效，跑完自动恢复编排；卡住自动升回 Planner） |
+| `/orchestrator plan` | 从 Direct Executor 切回正常 Planner ↔ Executor 编排模式 |
 | `/orchestrator pair <planner> <executor> [--custom]` | 一键设置当前会话的 Planner 与 Executor 模型 |
 | `/orchestrator planner <model> [effort] [--custom]` | 单独修改 Planner 模型与思考强度 |
 | `/orchestrator executor <model> [effort] [--custom]` | 单独修改 Executor 模型与思考强度 |

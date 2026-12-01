@@ -86,6 +86,7 @@ function normalizeHistoryEntry(raw) {
 export function createDefaultSessionState(now = Date.now()) {
   return {
     phase: 'planning',
+    directOnce: false,
     activePlan: null,
     activePlanSummary: null,
     executorStepsSinceReview: 0,
@@ -118,7 +119,8 @@ function normalizeSession(raw) {
   if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
   if (raw.compactBeforePlannerTokens !== undefined) base.compactBeforePlannerTokens = normalizeCompactThreshold(raw.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
   if (raw.failoverConsecutiveErrors !== undefined) base.failoverConsecutiveErrors = normalizePositiveInt(raw.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
-  base.phase = raw.phase === 'executing' || raw.phase === 'reviewing' ? raw.phase : 'planning'
+  base.phase = raw.phase === 'executing' || raw.phase === 'reviewing' || raw.phase === 'direct' ? raw.phase : 'planning'
+  base.directOnce = base.phase === 'direct' ? Boolean(raw.directOnce) : false
   base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
   base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
   base.executorStepsSinceReview = normalizePositiveInt(raw.executorStepsSinceReview, 0, 0, 10000)

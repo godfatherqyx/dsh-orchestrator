@@ -75,24 +75,33 @@ export function createOrchestratorRemote({
     let totalCompletedTurns = 0
     let totalFirstPassTurns = 0
     let totalAutoFailovers = 0
+    let totalSingleUsd = 0
+    let totalSingleSteps = 0
     const unpricedModelSet = new Set()
 
     const sessions = rawSessions.map((s) => {
       const tel = telMap.get(s.sessionId) || null
       const steps = telemetry.data.sessions?.[s.sessionId]?.steps || []
-      const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0 || (tel.byRole.reviewer?.stepCount || 0) > 0)))
-      const savings = steps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
-      const cacheMetrics = steps.length > 0 ? analyzeCacheTelemetry(steps) : null
+      const orchSteps = steps.filter((st) => st?.role !== 'single')
+      const singleSteps = steps.filter((st) => st?.role === 'single')
+      const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || orchSteps.length > 0)
+      const savings = orchSteps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
+      const cacheMetrics = orchSteps.length > 0 ? analyzeCacheTelemetry(orchSteps) : null
 
-      if (isOrchestrated && (steps.length > 0 || (s.completedTurns || 0) > 0)) {
+      if (singleSteps.length > 0) {
+        totalSingleSteps += singleSteps.length
+        totalSingleUsd += calculateStepsCost(singleSteps, overrides).totalUsd
+      }
+
+      if (isOrchestrated && (orchSteps.length > 0 || (s.completedTurns || 0) > 0)) {
         totalCompletedTurns += s.completedTurns || 0
         totalFirstPassTurns += s.firstPassTurns || 0
         totalAutoFailovers += s.autoFailoverCount || 0
       }
 
-      if (isOrchestrated && steps.length > 0) {
+      if (isOrchestrated && orchSteps.length > 0) {
         orchestratedCount += 1
-        orchestratedSteps.push(...steps)
+        orchestratedSteps.push(...orchSteps)
         if (cacheMetrics?.raw) {
           aggOverallBilled += cacheMetrics.raw.overallBilled
           aggOverallRead += cacheMetrics.raw.overallRead
@@ -145,6 +154,10 @@ export function createOrchestratorRemote({
     const impactSummary = summarizeSteps(orchestratedSteps)
     const impactCost = calculateStepsCost(orchestratedSteps, overrides)
     const firstPassRate = totalCompletedTurns > 0 ? totalFirstPassTurns / totalCompletedTurns : null
+    const reworkTurns = Math.max(0, totalCompletedTurns - totalFirstPassTurns)
+    const orchStepCount = (impactSummary.byRole?.planner?.stepCount || 0)
+      + (impactSummary.byRole?.executor?.stepCount || 0)
+      + (impactSummary.byRole?.reviewer?.stepCount || 0)
     const impact = {
       sessionCount: orchestratedCount,
       pricedSessionCount,
@@ -158,10 +171,15 @@ export function createOrchestratorRemote({
       switchTaxUsd: pricedSessionCount > 0 ? totalSwitchTaxUsd : null,
       completedTurns: totalCompletedTurns,
       firstPassTurns: totalFirstPassTurns,
+      reworkTurns,
       firstPassRate,
       autoFailoverCount: totalAutoFailovers,
       lowFirstPassWarning: totalCompletedTurns >= 3 && firstPassRate !== null && firstPassRate < 0.70,
-      stepOffloadRate: impactSummary.stepCount > 0 ? impactSummary.byRole.executor.stepCount / impactSummary.stepCount : null,
+      stepOffloadRate: orchStepCount > 0 ? impactSummary.byRole.executor.stepCount / orchStepCount : null,
+      avgPlannerStepMs: impactSummary.byRole?.planner?.avgDurationMs || 0,
+      avgExecutorStepMs: impactSummary.byRole?.executor?.avgDurationMs || 0,
+      singleSteps: totalSingleSteps,
+      singleUsd: totalSingleUsd,
       actualUsd: totalActualUsd,
       actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd, reviewer: totalActualReviewerUsd },
       actualByRoleModel: impactCost.byRoleModel,
@@ -273,22 +291,35 @@ export function createOrchestratorRemote({
       const state = store.ensureSession(sessionId)
       state.entered = true
       state.phase = 'planning'
+      state.directOnce = false
       state.executorStepsSinceReview = 0
     } else if (effectivePatch?.enabled === false) {
       const state = store.getSession(sessionId)
       if (state) {
         state.phase = 'planning'
+        state.directOnce = false
         state.executorStepsSinceReview = 0
       }
     }
     store.updateSession(sessionId, effectivePatch)
+    if (effectivePatch && 'directExecutor' in effectivePatch) {
+      if (typeof controller.setDirectMode !== 'function') {
+        restoreStoreSnapshot(snapshot)
+        return { ok: false, error: 'Direct mode is not supported by controller.' }
+      }
+      const dm = controller.setDirectMode(sessionId, effectivePatch.directExecutor, getAgent(sessionId))
+      if (!dm?.ok) {
+        restoreStoreSnapshot(snapshot)
+        return { ok: false, error: dm?.error || 'Failed to update Direct Executor mode.' }
+      }
+    }
     const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist session settings')
     if (rollbackErr) return rollbackErr
     if (effectivePatch?.enabled === false && typeof controller.clearRuntime === 'function') {
       controller.clearRuntime(sessionId)
     }
     const agent = getAgent(sessionId)
-    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'reviewer' in (effectivePatch || {}))) {
+    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
       syncAgentModelForPhase(agent)
     }
     return { ok: true, ...controller.getSnapshot(sessionId) }

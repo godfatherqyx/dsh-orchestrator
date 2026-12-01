@@ -277,3 +277,28 @@ test('review #4: expensive dedicated Reviewer does not invert counterfactual pla
   assert.equal(Number(sv.plannerOnlyUsd.toFixed(2)), 4.00)
   assert.equal(Number(sv.savedUsd.toFixed(2)), -8.00)
 })
+
+test('Option A: Direct/single steps are excluded from counterfactual savings & offload rate, reported as singleUsd', () => {
+  const overrides = {
+    'cheap/planner': { input: 10, cacheRead: 1, cacheWrite: 10, output: 20 },
+    'fast/executor': { input: 1, cacheRead: 0.1, cacheWrite: 1, output: 2 },
+  }
+  const steps = [
+    extractStepUsage({ turn: 1, step: 1, role: 'planner', provider: 'cheap', model: 'planner', durationMs: 2000, usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ turn: 1, step: 2, role: 'executor', provider: 'fast', model: 'executor', durationMs: 500, usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    // Direct mode follow-up recorded as 'single' using executor model: must not inflate savedUsd or executorOffloadRate
+    extractStepUsage({ turn: 2, step: 1, role: 'single', provider: 'fast', model: 'executor', durationMs: 400, usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+  ]
+  const sum = summarizeSteps(steps)
+  assert.equal(sum.byRole.single.stepCount, 1)
+  assert.equal(sum.byRole.planner.avgDurationMs, 2000)
+  assert.equal(sum.executorOffloadRate, 0.5)
+
+  const sv = calculateOrchestratorSavings(steps, { provider: 'cheap', model: 'planner' }, overrides)
+  assert.equal(Number(sv.actualUsd.toFixed(2)), 11.00)
+  assert.equal(Number(sv.singleUsd.toFixed(2)), 1.00)
+  // Step 2 (switch) is re-priced using 90% fallback steady cache hit: 0.9*1 + 0.1*10 = $1.90 -> total $11.90
+  assert.equal(Number(sv.plannerOnlyUsd.toFixed(2)), 11.90)
+  assert.equal(Number(sv.savedUsd.toFixed(2)), 0.90)
+  assert.ok(sv.byRoleModel.single['fast/executor'])
+})

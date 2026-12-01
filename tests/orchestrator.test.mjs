@@ -1085,3 +1085,189 @@ test('review #6: disabling orchestrator mid-execution stops error_failover and m
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('direct executor mode: sticky & once, zero prompt/cache mutation, and clean exit', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-direct-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      finalReview: 'always',
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-direct')
+    controller.onAgentCreated(agent)
+
+    const baseAssembly = { variables: { provider: 'openai', model: 'gpt-6.2-sol' }, sections: [] }
+    const asmBefore = controller.stabilizePromptAssembly(baseAssembly, agent)
+    const secBefore = controller.getPromptSection({ agent })
+    assert.ok(secBefore.length < 1800, `Expected <1800 chars, got ${secBefore.length}`)
+    assert.match(secBefore, /Root-cause-unknown bugs/i)
+
+    // Enter sticky direct mode via slash command
+    const execRes = await handleOrchestratorCommand({ agent, rawInput: 'exec', controller, store, llm })
+    assert.equal(execRes.kind, 'success')
+    assert.equal(store.getSession('sess-direct').phase, 'direct')
+    assert.equal(store.getSession('sess-direct').directOnce, false)
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+
+    // Prompt prefix & tools remain byte-identical (KV cache preserved)
+    assert.deepEqual(controller.stabilizePromptAssembly(baseAssembly, agent), asmBefore)
+    assert.equal(controller.getPromptSection({ agent }), secBefore)
+    assert.equal(controller.isToolAdmitted(HANDOFF_TOOL, agent), true)
+    assert.equal(controller.isToolAdmitted(HANDBACK_TOOL, agent), true)
+    assert.equal(controller.checkGuard({ agent, name: 'edit', arguments: {} }), undefined)
+
+    // User turn in direct mode: no Planner switch, no notices injected, no finalReview on stop
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+    const pre = await controller.onPreStep({ agent, messages: [{ role: 'user', content: 'hi' }], step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(pre.messages.length, 0)
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 0)
+    assert.equal(store.getSession('sess-direct').phase, 'direct')
+    assert.equal(store.getSession('sess-direct').completedTurns, 0)
+
+    // Exit back to Orchestrated mode cleanly via `/orchestrator plan` (no [plan review] notice)
+    const planRes = await handleOrchestratorCommand({ agent, rawInput: 'plan', controller, store, llm })
+    assert.equal(planRes.kind, 'success')
+    assert.equal(store.getSession('sess-direct').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+
+    // One-shot `/orchestrator exec once`: runs 1 turn on Executor then auto-restores Planning
+    const onceRes = await handleOrchestratorCommand({ agent, rawInput: 'exec once', controller, store, llm })
+    assert.equal(onceRes.kind, 'success')
+    assert.equal(store.getSession('sess-direct').phase, 'direct')
+    assert.equal(store.getSession('sess-direct').directOnce, true)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession('sess-direct').phase, 'planning')
+    assert.equal(store.getSession('sess-direct').directOnce, false)
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('direct executor escalation: manual handback & repeated failure loop auto-escalation', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-direct-esc-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      failoverConsecutiveErrors: 3,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-direct-esc')
+    controller.onAgentCreated(agent)
+
+    // 1. Layer A: Executor calls handback in direct mode -> exits direct, returns to Planner, doesn't taint completedTurns
+    controller.setDirectMode('sess-direct-esc', true, agent)
+    const hb = await controller.executeHandback({
+      reason: 'Cross-module refactor needed',
+      report: 'Affects 5 files with API contract tradeoffs.',
+    }, { agent })
+    assert.equal(hb.handedBack, true)
+    assert.equal(hb.fromDirect, true)
+    assert.equal(store.getSession('sess-direct-esc').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(store.getSession('sess-direct-esc').completedTurns, 0)
+
+    // 2. Layer B: Repeated failure loop (edit OK -> npm test FAIL × 3) catches loops even when consecutiveToolErrors resets
+    controller.setDirectMode('sess-direct-esc', true, agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    for (let i = 1; i <= 3; i += 1) {
+      controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'edit', callId: `e-${i}`, arguments: JSON.stringify({ file_path: 'src/a.js' }) } })
+      controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: `e-${i}`, isError: false } })
+      controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: `t-${i}`, arguments: JSON.stringify({ command: 'npm test' }) } })
+      controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: `t-${i}`, isError: true, error: `Assertion failed #${i}` } })
+    }
+    assert.equal(store.getSession('sess-direct-esc').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(store.getSession('sess-direct-esc').autoFailoverCount, 1)
+    const pre = await controller.onPreStep({ agent, messages: [], step: 7, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(pre.messages.length, 1)
+    assert.match(pre.messages[0].content[0].text, /repeated failures/i)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('upgraded smart finalReview: triggers on unobserved verifyCommand, >=3 unverified edits, and review hint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-smart-v2-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 0,
+      finalReview: 'smart',
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm })
+    const agent = createMockAgent('sess-smart-v2')
+    controller.onAgentCreated(agent)
+
+    // 1. Unobserved verifyCommand -> triggers final review
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+    await controller.executeHandoff({ summary: 'Verify', plan: '- Do', verifyCommand: 'npm test' }, { agent, callId: 'h1', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+
+    // 2. Observed passing verifyCommand -> skips final review
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    await controller.executeHandoff({ summary: 'Verify ok', plan: '- Do', verifyCommand: 'npm test' }, { agent, callId: 'h2', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: 'v1', arguments: JSON.stringify({ command: 'npm test' }) } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: 'v1', isError: false } })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1) // no new steer
+
+    // 3. No verifyCommand + 2 edits -> skips; 3 edits -> triggers
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 3)
+    await controller.executeHandoff({ summary: 'Two edits', plan: '- Small' }, { agent, callId: 'h3', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'edit', callId: 'ed1', arguments: '{}' } })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'write', callId: 'ed2', arguments: '{}' } })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 4)
+    await controller.executeHandoff({ summary: 'Three edits', plan: '- Multi' }, { agent, callId: 'h4', signal: new AbortController().signal })
+    for (let i = 1; i <= 3; i += 1) {
+      controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'edit', callId: `m-${i}`, arguments: '{}' } })
+    }
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 2)
+
+    // 4. review: 'required' triggers even with 0 edits; review: 'skip' skips >=3 unverified writes
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 5)
+    await controller.executeHandoff({ summary: 'Req', plan: '- Risky', review: 'required' }, { agent, callId: 'h5', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 3)
+
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 6)
+    await controller.executeHandoff({ summary: 'Skip', plan: '- Mechanical', review: 'skip' }, { agent, callId: 'h6', signal: new AbortController().signal })
+    for (let i = 1; i <= 4; i += 1) {
+      controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'edit', callId: `s-${i}`, arguments: '{}' } })
+    }
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 3)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

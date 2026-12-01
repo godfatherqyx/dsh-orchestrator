@@ -18,7 +18,7 @@ function renderStatus(controller, sessionId) {
   const s = snap.session
   const lines = [
     `DSH Orchestrator: ${eff.enabled ? 'ON' : 'OFF'}`,
-    `- Phase: ${s?.phase || 'planning'}`,
+    `- Phase: ${s?.phase === 'direct' ? (s.directOnce ? 'direct (once)' : 'direct') : (s?.phase || 'planning')}`,
     `- Planner: ${formatRoute(eff.planner)}`,
     `- Executor: ${formatRoute(eff.executor)}`,
     `- Reviewer: ${eff.reviewer ? formatRoute(eff.reviewer) : 'same as Planner'}${eff.reviewer && eff.finalReview === 'off' ? ' (inactive while final-review is off)' : ''}`,
@@ -42,6 +42,8 @@ function renderHelp() {
     'Usage: /orchestrator <subcommand>',
     '  status                             Show current configuration & phase',
     '  on | off                           Enable or disable for this session',
+    '  exec [once]                        Run simple follow-ups directly on Executor (zero prompt/cache overhead)',
+    '  plan                               Return from Direct Executor to Orchestrated Planner mode',
     '  planner <provider/model|model> [effort] [--custom]  Set high-tier Planner model',
     '  executor <provider/model|model> [effort] [--custom] Set low-tier Executor model',
     '  reviewer <provider/model|planner|off> [effort] [--custom] Optional dedicated Final Review model',
@@ -133,11 +135,35 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const s = store.getSession(sessionId)
     if (s) {
       s.phase = 'planning'
+      s.directOnce = false
       s.executorStepsSinceReview = 0
     }
     store.updateSession(sessionId, { enabled: false })
     controller.clearRuntime(sessionId)
     return { kind: 'success', text: 'Orchestrator OFF for this session.' }
+  }
+
+  if (sub === 'exec' || sub === 'direct') {
+    const once = (tokens[1] || '').toLowerCase() === 'once'
+    const res = controller.setDirectMode(sessionId, once ? 'once' : true, agent)
+    if (!res.ok) return { kind: 'error', text: res.error }
+    const eff = store.getEffective(sessionId)
+    return {
+      kind: 'success',
+      text: once
+        ? `Direct Executor (1 turn): ${formatRoute(eff.executor)}. Zero context injection; auto-restores Orchestrated mode after this turn (or escalates to Planner if stuck).`
+        : `Direct Executor mode ON: ${formatRoute(eff.executor)}. Simple turns stay on Executor with zero prompt/cache overhead (tracked as Single). Use /orchestrator plan to return; auto-escalates to Planner if stuck.`,
+    }
+  }
+
+  if (sub === 'plan' || sub === 'auto') {
+    const res = controller.setDirectMode(sessionId, false, agent)
+    if (!res.ok) return { kind: 'error', text: res.error }
+    const eff = store.getEffective(sessionId)
+    return {
+      kind: 'success',
+      text: `Returned to Orchestrated mode (Planning on ${formatRoute(eff.planner)}).`,
+    }
   }
 
   if (sub === 'models') {

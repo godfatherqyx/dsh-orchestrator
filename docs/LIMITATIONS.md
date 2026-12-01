@@ -10,7 +10,8 @@ This plugin deliberately does **less** than other "orchestrator" plugins. It rou
 
 ## Cost quantification is partly estimated
 
-- Actual token usage and `byRoleModel` breakdown are measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same token/output volume, steady-state cache ratio applied to switch steps, 98% cap / 90% fallback, evaluated against the session's current `planner` route).
+- Actual token usage and `byRoleModel` breakdown are measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same-trajectory token/output volume, steady-state cache ratio applied to switch steps, 98% cap / 90% fallback, evaluated against the session's current `planner` route) and does not account for step-count inflation or reduction across models. Direct-mode `single` steps are excluded from orchestrated savings.
+- **No tool-exit silent logic catch without tests**: `smart` final review catches missed/failed `verifyCommand` and `>= 3` unverified file writes, but 1–2 small edits without a `verifyCommand` still rely on Executor accuracy unless `review: "required"` or `finalReview: "always"` is set.
 - Unpriced models count as **$0**; a warning is shown but savings can still be misleading. Set custom rates for any non-standard model.
 - The break-even badge uses fixed illustrative parameters (95% hit, 5% uncached, 600 output at 100K context, 0.6/0.4 ratio weights). It is not a forecast of your workload.
 - Pricing table entries are a convenience snapshot without a guaranteed refresh date.

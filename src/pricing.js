@@ -556,6 +556,10 @@ function stepRouteKeyForPricing(step) {
 export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}, runtimeCostsByKey = {}) {
   const list = Array.isArray(steps) ? steps : []
   const actual = calculateStepsCost(list, overrides, runtimeCostsByKey)
+  const orchSteps = list.filter((s) => s?.role !== 'single')
+  const orchActual = calculateStepsCost(orchSteps, overrides, runtimeCostsByKey)
+  const singleUsd = actual.byRole?.single || 0
+
   const pProv = String(plannerRoute?.provider || '').trim()
   const pModel = String(plannerRoute?.model || '').trim()
   const pKey = pProv && pModel ? `${pProv}/${pModel}` : pModel
@@ -563,9 +567,10 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     ? resolveModelPricing(pProv, pModel, overrides, runtimeCostsByKey[pKey] || null)
     : null
 
-  if (!plannerPricing || !plannerPricing.matched) {
+  if (orchSteps.length === 0 || !plannerPricing || !plannerPricing.matched) {
     return {
-      actualUsd: actual.totalUsd,
+      actualUsd: orchActual.totalUsd,
+      singleUsd,
       plannerOnlyUsd: null,
       savedUsd: null,
       savedPct: null,
@@ -582,9 +587,9 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
   let sameBilled = 0
   let sameRead = 0
   let sameCacheWrite = 0
-  for (let i = 1; i < list.length; i += 1) {
-    const cur = list[i]
-    const prev = list[i - 1]
+  for (let i = 1; i < orchSteps.length; i += 1) {
+    const cur = orchSteps[i]
+    const prev = orchSteps[i - 1]
     const ck = stepRouteKeyForPricing(cur)
     const pk = stepRouteKeyForPricing(prev)
     if (ck && pk && ck === pk) {
@@ -600,9 +605,9 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
 
   let plannerOnlyUsd = 0
   let switchTaxUsd = 0
-  for (let i = 0; i < list.length; i += 1) {
-    const s = list[i]
-    const prev = i > 0 ? list[i - 1] : null
+  for (let i = 0; i < orchSteps.length; i += 1) {
+    const s = orchSteps[i]
+    const prev = i > 0 ? orchSteps[i - 1] : null
     const prov = String(s?.provider || '').trim()
     const mod = String(s?.model || '').trim()
     const curModelKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
@@ -631,17 +636,16 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
       const actualStepUsd = calculateStepCost(s, actualStepPricing)
       const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
       switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
-    } else if (s?.role === 'executor') {
-      plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     } else {
       plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     }
   }
 
-  const savedUsd = plannerOnlyUsd - actual.totalUsd
+  const savedUsd = plannerOnlyUsd - orchActual.totalUsd
   const savedPct = plannerOnlyUsd > 0 ? savedUsd / plannerOnlyUsd : null
   return {
-    actualUsd: actual.totalUsd,
+    actualUsd: orchActual.totalUsd,
+    singleUsd,
     plannerOnlyUsd,
     savedUsd,
     savedPct,
@@ -650,6 +654,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     steadyHitEstimated,
     byRole: actual.byRole,
     byModel: actual.byModel,
+    byRoleModel: actual.byRoleModel,
     unpricedModels: actual.unpricedModels,
   }
 }

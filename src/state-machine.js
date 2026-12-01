@@ -2,6 +2,7 @@ import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog
 import {
   HANDBACK_TOOL,
   HANDOFF_TOOL,
+  MUTATING_TOOLS,
   buildExecutionAnchor,
   buildExecutionNudge,
   buildPlanningNudge,
@@ -9,6 +10,7 @@ import {
   buildProtocolSection,
   buildReviewNotice,
   checkToolGuard,
+  detectMutatingShellCommand,
   extractShellCommand,
   firstHeading,
   SHELL_TOOLS,
@@ -23,7 +25,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2 }) {
+  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -31,6 +33,8 @@ export class OrchestratorController {
     this.planNudgeAfterSteps = planNudgeAfterSteps
     this.executorNudgeAfterSteps = executorNudgeAfterSteps
     this.maxFinalReviewRounds = maxFinalReviewRounds
+    this.smartUnverifiedWriteThreshold = smartUnverifiedWriteThreshold
+    this.directRepeatFailThreshold = directRepeatFailThreshold
     this.runtime = new Map()
     this._agents = new Map()
   }
@@ -48,6 +52,8 @@ export class OrchestratorController {
         compressCallId: null,
         pendingPhaseAnchor: false,
         executorStepsInTurn: 0,
+        executorWriteCallsInTurn: 0,
+        handoffReviewHint: 'auto',
         hadHandbackInTurn: false,
         toolErrorsInTurn: 0,
         consecutiveToolErrors: 0,
@@ -60,6 +66,10 @@ export class OrchestratorController {
         compactedBeforeReturn: false,
         compactedBeforeFinalReview: false,
         reviewRoundsInTurn: 0,
+        directStepsInTurn: 0,
+        directToolErrorsInTurn: 0,
+        directCallSignatures: new Map(),
+        directFailedSignatureCounts: new Map(),
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
         // Monotonic per-session user-turn counter. An approval obtained before a
@@ -85,7 +95,17 @@ export class OrchestratorController {
   reconcileColdRestart() {
     let reconciled = 0
     for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
-      if (!state || (state.phase !== 'executing' && state.phase !== 'reviewing')) continue
+      if (!state) continue
+      if (state.phase === 'direct') {
+        if (state.directOnce) {
+          state.phase = 'planning'
+          state.directOnce = false
+          state.updatedAt = Date.now()
+          reconciled += 1
+        }
+        continue
+      }
+      if (state.phase !== 'executing' && state.phase !== 'reviewing') continue
       const prevPhase = state.phase
       state.phase = 'planning'
       state.executorStepsSinceReview = 0
@@ -132,6 +152,7 @@ export class OrchestratorController {
         sessionId: id,
         enabled: effective.enabled,
         phase: s.phase,
+        directOnce: Boolean(s.directOnce),
         planner: effective.planner,
         executor: effective.executor,
         reviewer: effective.reviewer || null,
@@ -168,7 +189,7 @@ export class OrchestratorController {
     const effective = this.store.getEffective(agent.id)
     if (!this.isReady(effective)) return false
     const state = this.store.ensureSession(agent.id)
-    const target = state.phase === 'executing'
+    const target = state.phase === 'executing' || state.phase === 'direct'
       ? effective.executor
       : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)
     const sel = toModelSelection(target)
@@ -180,6 +201,118 @@ export class OrchestratorController {
     }
     agent.model.select(sel)
     return true
+  }
+
+  _toolSignature(toolName, rawArgs) {
+    const name = String(toolName || 'tool').trim() || 'tool'
+    if (SHELL_TOOLS.has(name)) {
+      const cmd = extractShellCommand(rawArgs)
+      if (typeof cmd === 'string' && cmd.trim()) {
+        return `${name}:${cmd.trim().replace(/\s+/g, ' ').slice(0, 120)}`
+      }
+      return name
+    }
+    let parsed = rawArgs
+    if (typeof rawArgs === 'string') {
+      try { parsed = JSON.parse(rawArgs) } catch { parsed = null }
+    }
+    if (parsed && typeof parsed === 'object') {
+      const p = parsed.file_path ?? parsed.path ?? parsed.filePath ?? parsed.target_file ?? parsed.targetFile
+      if (typeof p === 'string' && p.trim()) {
+        return `${name}:${p.trim().slice(0, 120)}`
+      }
+    }
+    return name
+  }
+
+  _resetDirectRuntime(rt) {
+    rt.directStepsInTurn = 0
+    rt.directToolErrorsInTurn = 0
+    rt.consecutiveToolErrors = 0
+    rt.lastToolErrorSnippet = ''
+    rt.directCallSignatures.clear()
+    rt.directFailedSignatureCounts.clear()
+  }
+
+  /**
+   * Toggle Direct Executor mode (`mode`: `true` sticky, `'once'` next turn only, `false` back to Orchestrated).
+   * Keeps systemPrompt and tool admission untouched so KV cache is preserved across mode switches.
+   */
+  setDirectMode(sessionId, mode, agent) {
+    if (!sessionId) return { ok: false, error: 'sessionId is required.' }
+    const effective = this.store.getEffective(sessionId)
+    if (!this.isReady(effective)) {
+      return { ok: false, error: 'Orchestrator must be enabled with both Planner and Executor routes configured.' }
+    }
+    const state = this.store.ensureSession(sessionId)
+    const rt = this._runtimeFor(sessionId)
+    const liveAgent = agent || this._agents.get(sessionId)
+
+    if (mode === true || mode === 'once') {
+      const avail = validateRouteAvailable(this.llm, effective.executor)
+      if (!avail.ok) return { ok: false, error: `Executor route unavailable: ${avail.error}` }
+      const prevPhase = state.phase
+      const prevRoute = prevPhase === 'executing' || prevPhase === 'direct'
+        ? effective.executor
+        : (prevPhase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)
+      const nextOnce = mode === 'once'
+      rt.pendingReview = null
+      rt.activeReviewKind = null
+      rt.scheduledReviewAfterStep = null
+      rt.planningStepsInPhase = 0
+      rt.pendingPlanningNudge = null
+      rt.pendingPhaseAnchor = false
+      rt.executorStepsInTurn = 0
+      rt.executorWriteCallsInTurn = 0
+      rt.handoffReviewHint = 'auto'
+      rt.toolErrorsInTurn = 0
+      this._resetDirectRuntime(rt)
+
+      state.phase = 'direct'
+      state.directOnce = nextOnce
+      state.executorStepsSinceReview = 0
+      state.entered = true
+      state.updatedAt = Date.now()
+      this.store.pushHistory(sessionId, {
+        type: 'direct_enter',
+        fromModel: formatRoute(prevRoute),
+        toModel: formatRoute(effective.executor),
+        summary: nextOnce ? 'Direct Executor (next turn only)' : 'Direct Executor mode',
+      })
+      const execSel = toModelSelection(effective.executor)
+      if (liveAgent?.model && execSel) liveAgent.model.select(execSel)
+      this.store.scheduleSave()
+      return { ok: true, mode, phase: state.phase, directOnce: state.directOnce }
+    }
+
+    // Exit Direct mode cleanly back to Orchestrated Planning (no [plan review] injection).
+    const wasDirect = state.phase === 'direct'
+    state.phase = 'planning'
+    state.directOnce = false
+    state.executorStepsSinceReview = 0
+    state.updatedAt = Date.now()
+    rt.pendingReview = null
+    rt.activeReviewKind = null
+    rt.scheduledReviewAfterStep = null
+    rt.planningStepsInPhase = 0
+    rt.pendingPlanningNudge = null
+    rt.pendingPhaseAnchor = false
+    this._resetDirectRuntime(rt)
+
+    if (wasDirect) {
+      this.store.pushHistory(sessionId, {
+        type: 'direct_exit',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(effective.planner),
+        summary: 'Returned to Orchestrated mode (Planning)',
+      })
+    }
+    const plannerSel = toModelSelection(effective.planner)
+    if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
+      liveAgent.model.select(plannerSel)
+    }
+    this.store.scheduleSave()
+    return { ok: true, mode: false, phase: state.phase, directOnce: false }
   }
 
   onAgentCreated(agent) {
@@ -220,6 +353,42 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
     const prevPhase = state.phase
+
+    if (prevPhase === 'direct') {
+      rt.pendingReview = null
+      rt.activeReviewKind = null
+      rt.scheduledReviewAfterStep = null
+      rt.planningStepsInPhase = 0
+      rt.pendingPlanningNudge = null
+      rt.askQuestionCallId = null
+      rt.compressCallId = null
+      rt.pendingPhaseAnchor = false
+      rt.executorStepsInTurn = 0
+      rt.executorWriteCallsInTurn = 0
+      rt.handoffReviewHint = 'auto'
+      rt.hadHandbackInTurn = false
+      rt.toolErrorsInTurn = 0
+      rt.hadAutoFailoverInTurn = false
+      rt.hadReviewReworkInTurn = false
+      rt.hadExecutedInTurn = false
+      rt.turnOutcomeRecorded = false
+      rt.compactedBeforeReturn = false
+      rt.compactedBeforeFinalReview = false
+      rt.reviewRoundsInTurn = 0
+      rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
+      this._resetDirectRuntime(rt)
+      state.executorStepsSinceReview = 0
+      state.handoffsInTurn = 0
+      state.entered = true
+      state.updatedAt = Date.now()
+      const execSel = toModelSelection(effective.executor)
+      if (execSel && validateRouteAvailable(this.llm, effective.executor).ok) {
+        agent.model.select(execSel)
+      }
+      this.store.scheduleSave()
+      return
+    }
+
     const wasExecuting = prevPhase === 'executing'
     const wasReviewing = prevPhase === 'reviewing'
     rt.pendingReview = null
@@ -230,10 +399,10 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.executorStepsInTurn = 0
+    rt.executorWriteCallsInTurn = 0
+    rt.handoffReviewHint = 'auto'
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
-    rt.consecutiveToolErrors = 0
-    rt.lastToolErrorSnippet = ''
     rt.hadAutoFailoverInTurn = false
     rt.hadReviewReworkInTurn = false
     rt.hadExecutedInTurn = false
@@ -241,6 +410,7 @@ export class OrchestratorController {
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
     rt.reviewRoundsInTurn = 0
+    this._resetDirectRuntime(rt)
     // Evidence belongs to one execution attempt; a new user turn starts over.
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
 
@@ -293,6 +463,9 @@ export class OrchestratorController {
         rt.activeReviewKind = review.kind || null
         const notice = buildReviewNotice(review.kind, {
           steps: review.steps,
+          errors: review.errors,
+          trigger: review.trigger,
+          signature: review.signature,
           executor: formatRoute(effective.executor),
           planSummary: state.activePlanSummary,
           detail: review.detail,
@@ -324,6 +497,11 @@ export class OrchestratorController {
     }
 
     if (state.phase === 'reviewing') {
+      return decision
+    }
+
+    if (state.phase === 'direct') {
+      rt.directStepsInTurn = (rt.directStepsInTurn || 0) + 1
       return decision
     }
 
@@ -385,21 +563,33 @@ export class OrchestratorController {
 
     if (event.type === 'tool/call') {
       const state = this.store.getSession(sessionId)
-      if (event.data?.name === 'ask_user_question' && (!state || state.phase === 'planning')) {
-        rt.askQuestionCallId = event.data.callId || null
-      } else if (event.data?.name === 'compress' && state?.phase === 'executing') {
-        rt.compressCallId = event.data.callId || null
-      } else if (state?.phase === 'executing' && rt.verifyEvidence?.command && rt.verifyEvidence.status !== 'observed-pending') {
-        // Conservative: only an explicit shell command equal to the planned
-        // verify command may be associated with this attempt.
-        const callId = event.data?.callId
-        const name = String(event.data?.name || '')
-        const command = extractShellCommand(event.data?.arguments ?? event.data?.args)
-        if (callId && SHELL_TOOLS.has(name) && typeof command === 'string'
-            && command.trim() === rt.verifyEvidence.command.trim()) {
-          rt.verifyEvidence.callId = callId
-          rt.verifyEvidence.status = 'observed-pending'
+      const callId = event.data?.callId ?? event.data?.toolCallId
+      const name = String(event.data?.name || '')
+      const rawArgs = event.data?.arguments ?? event.data?.args
+      if (name === 'ask_user_question' && (!state || state.phase === 'planning')) {
+        rt.askQuestionCallId = callId || null
+      } else if (name === 'compress' && state?.phase === 'executing') {
+        rt.compressCallId = callId || null
+      } else if (state?.phase === 'executing') {
+        const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
+        if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd).mutating)) {
+          rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
+        if (rt.verifyEvidence?.command && rt.verifyEvidence.status !== 'observed-pending') {
+          // Conservative: only an explicit shell command equal to the planned
+          // verify command may be associated with this attempt.
+          if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string'
+              && cmd.trim() === rt.verifyEvidence.command.trim()) {
+            rt.verifyEvidence.callId = callId
+            rt.verifyEvidence.status = 'observed-pending'
+          }
+        }
+      } else if (state?.phase === 'direct' && callId) {
+        if (rt.directCallSignatures.size >= 200) {
+          const firstKey = rt.directCallSignatures.keys().next().value
+          if (firstKey) rt.directCallSignatures.delete(firstKey)
+        }
+        rt.directCallSignatures.set(callId, this._toolSignature(name, rawArgs))
       }
       return
     }
@@ -426,6 +616,67 @@ export class OrchestratorController {
         // "unknown", not "the command failed".
         ev.status = unknown ? 'unconfirmed' : (isErr ? 'failed' : 'unconfirmed')
         ev.callId = null
+      }
+      if (state?.phase === 'direct' && !unknown) {
+        const sig = (callId && rt.directCallSignatures.get(callId)) || 'tool'
+        if (callId) rt.directCallSignatures.delete(callId)
+        if (isErr) {
+          rt.consecutiveToolErrors += 1
+          rt.directToolErrorsInTurn = (rt.directToolErrorsInTurn || 0) + 1
+          const rawErr = event.data?.error
+            || event.data?.message?.content?.[0]?.text
+            || event.data?.result?.error
+            || ''
+          rt.lastToolErrorSnippet = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 180)
+          const sigCount = (rt.directFailedSignatureCounts.get(sig) || 0) + 1
+          rt.directFailedSignatureCounts.set(sig, sigCount)
+          const maxErr = effective.failoverConsecutiveErrors || 0
+          if (maxErr > 0) {
+            const hitConsecutive = rt.consecutiveToolErrors >= maxErr
+            const hitRepeatLoop = sigCount >= this.directRepeatFailThreshold
+            const hitTotalErrors = rt.directToolErrorsInTurn >= Math.max(5, maxErr * 2)
+            if (hitConsecutive || hitRepeatLoop || hitTotalErrors) {
+              const trigger = hitConsecutive ? 'consecutive_errors' : 'repeated_failure_loop'
+              const errCount = hitConsecutive ? maxErr : (hitRepeatLoop ? sigCount : rt.directToolErrorsInTurn)
+              const detailSnippet = rt.lastToolErrorSnippet
+              state.phase = 'planning'
+              state.directOnce = false
+              state.executorStepsSinceReview = 0
+              state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
+              state.updatedAt = Date.now()
+              this._resetDirectRuntime(rt)
+              rt.scheduledReviewAfterStep = null
+              rt.planningStepsInPhase = 0
+              rt.pendingPhaseAnchor = false
+              rt.pendingReview = {
+                kind: 'direct_failover',
+                trigger,
+                errors: errCount,
+                signature: sig,
+                detail: detailSnippet,
+              }
+              this.store.pushHistory(sessionId, {
+                type: 'direct_escalate',
+                fromModel: formatRoute(effective.executor),
+                toModel: formatRoute(effective.planner),
+                summary: hitConsecutive
+                  ? `Auto-escalated from Direct after ${maxErr} consecutive errors`
+                  : `Auto-escalated from Direct after repeated failures (${sig})`,
+                ...(detailSnippet ? { reason: detailSnippet } : {}),
+              })
+              const liveAgent = this._agents.get(sessionId)
+              const plannerSel = toModelSelection(effective.planner)
+              if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
+                liveAgent.model.select(plannerSel)
+              }
+              this.store.scheduleSave()
+              return
+            }
+          }
+        } else {
+          rt.consecutiveToolErrors = 0
+        }
+        return
       }
       if (state?.phase === 'executing' && !unknown) {
         if (isErr) {
@@ -522,7 +773,23 @@ export class OrchestratorController {
     if (mode === 'off' || mode === false) return false
     if (mode === 'always' || mode === true) return true
     if (mode === 'smart') {
-      return Boolean(rt.hadHandbackInTurn || rt.toolErrorsInTurn > 0 || state.handoffsInTurn > 1)
+      const verifyMissedOrFailed = Boolean(
+        rt.verifyEvidence?.command
+        && (rt.verifyEvidence.status === 'not-observed' || rt.verifyEvidence.status === 'failed'),
+      )
+      const hardRisk = Boolean(
+        rt.hadHandbackInTurn
+        || rt.toolErrorsInTurn > 0
+        || state.handoffsInTurn > 1
+        || verifyMissedOrFailed,
+      )
+      if (hardRisk) return true
+      if (rt.handoffReviewHint === 'required') return true
+      if (rt.handoffReviewHint === 'skip') return false
+      if (!rt.verifyEvidence?.command && (rt.executorWriteCallsInTurn || 0) >= this.smartUnverifiedWriteThreshold) {
+        return true
+      }
+      return false
     }
     return false
   }
@@ -554,6 +821,8 @@ export class OrchestratorController {
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
     rt.executorStepsInTurn = 0
+    rt.executorWriteCallsInTurn = 0
+    rt.handoffReviewHint = 'auto'
   }
 
   /**
@@ -605,6 +874,27 @@ export class OrchestratorController {
         planSummary: state.activePlanSummary,
         verification: rt.verifyEvidence,
       }))
+    }
+
+    // Direct Executor mode: zero finalReview, zero pre-return compact, zero orchestrated outcome recording.
+    if (state.phase === 'direct') {
+      this._resetDirectRuntime(rt)
+      if (state.directOnce) {
+        state.directOnce = false
+        state.phase = 'planning'
+        state.updatedAt = Date.now()
+        this.store.pushHistory(sessionId, {
+          type: 'direct_exit',
+          fromModel: formatRoute(effective.executor),
+          toModel: formatRoute(effective.planner),
+          summary: 'Direct Executor (once) finished; restored Orchestrated mode',
+        })
+        if (plannerAvailable) {
+          agent.model.select(plannerSel)
+        }
+        this.store.scheduleSave()
+      }
+      return
     }
 
     // Dedicated Reviewer finished reviewing without calling handoff -> settle turn once & return cleanly to Planning.
@@ -861,6 +1151,9 @@ export class OrchestratorController {
     if (normReplan.length > 0) sections.push(`Re-plan if:\n${normReplan.map((r) => `- ${r}`).join('\n')}`)
     const enrichedPlan = sections.join('\n\n')
 
+    const rawReview = typeof args?.review === 'string' ? args.review.trim().toLowerCase() : 'auto'
+    const normReview = rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto'
+
     const rt = this._runtimeFor(sessionId)
     const isReviewRework = sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review'
     if (isReviewRework) {
@@ -877,6 +1170,8 @@ export class OrchestratorController {
     rt.compactedBeforeReturn = false
     rt.consecutiveToolErrors = 0
     rt.lastToolErrorSnippet = ''
+    rt.executorWriteCallsInTurn = 0
+    rt.handoffReviewHint = normReview
     rt.verifyEvidence = normVerify
       ? { status: 'not-observed', command: normVerify, callId: null, detail: null }
       : { status: 'not-requested', command: null, callId: null, detail: null }
@@ -913,6 +1208,7 @@ export class OrchestratorController {
       ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
       ...(normVerify ? { verifyCommand: normVerify } : {}),
       ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
+      ...(normReview !== 'auto' ? { review: normReview } : {}),
     }
   }
 
@@ -925,9 +1221,10 @@ export class OrchestratorController {
       throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')
     }
     const state = this.store.ensureSession(sessionId)
-    if (state.phase !== 'executing') {
-      throw new Error(`${HANDBACK_TOOL} is only available during Execution phase (current phase: ${state.phase}).`)
+    if (state.phase !== 'executing' && state.phase !== 'direct') {
+      throw new Error(`${HANDBACK_TOOL} is only available during Execution or Direct Executor phase (current phase: ${state.phase}).`)
     }
+    const fromDirect = state.phase === 'direct'
     const reason = typeof args?.reason === 'string' ? args.reason.trim() : ''
     const report = typeof args?.report === 'string' ? args.report.trim() : ''
     if (!reason || !report) {
@@ -947,18 +1244,30 @@ export class OrchestratorController {
     rt.pendingPhaseAnchor = false
 
     state.phase = 'planning'
+    state.directOnce = false
     state.executorStepsSinceReview = 0
-    rt.hadHandbackInTurn = true
-    // Do NOT increment handoffsInTurn on handback; only Planner -> Executor handoffs count toward the limit.
     state.updatedAt = Date.now()
 
-    this.store.pushHistory(sessionId, {
-      type: 'handback',
-      fromModel: formatRoute(effective.executor),
-      toModel: formatRoute(effective.planner),
-      summary: state.activePlanSummary || 'Handback to Planner',
-      reason,
-    })
+    if (fromDirect) {
+      this._resetDirectRuntime(rt)
+      this.store.pushHistory(sessionId, {
+        type: 'direct_escalate',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(effective.planner),
+        summary: 'Escalated from Direct Executor to Planner',
+        reason,
+      })
+    } else {
+      rt.hadHandbackInTurn = true
+      // Do NOT increment handoffsInTurn on handback; only Planner -> Executor handoffs count toward the limit.
+      this.store.pushHistory(sessionId, {
+        type: 'handback',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(effective.planner),
+        summary: state.activePlanSummary || 'Handback to Planner',
+        reason,
+      })
+    }
 
     const plannerSel = toModelSelection(effective.planner)
     agent.model.select(plannerSel)
@@ -969,6 +1278,7 @@ export class OrchestratorController {
       planner: formatRoute(effective.planner),
       reason,
       report,
+      ...(fromDirect ? { fromDirect: true } : {}),
     }
   }
 
@@ -978,8 +1288,10 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
     const prevPhase = state.phase
+    const wasDirect = prevPhase === 'direct'
     const wasActive = prevPhase === 'executing' || prevPhase === 'reviewing'
     state.phase = 'planning'
+    state.directOnce = false
     state.executorStepsSinceReview = 0
     rt.scheduledReviewAfterStep = null
     rt.activeReviewKind = null
@@ -989,7 +1301,16 @@ export class OrchestratorController {
     rt.pendingPhaseAnchor = false
     rt.reviewRoundsInTurn = 0
     rt.compactedBeforeFinalReview = false
-    if (wasActive) {
+    this._resetDirectRuntime(rt)
+    if (wasDirect) {
+      rt.pendingReview = null
+      this.store.pushHistory(sessionId, {
+        type: 'direct_exit',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(effective.planner),
+        summary: 'Returned to Orchestrated mode (Planning)',
+      })
+    } else if (wasActive) {
       rt.pendingReview = { kind: 'manual_handback', detail: 'Manually switched back to Planner.' }
       this.store.pushHistory(sessionId, {
         type: 'handback',

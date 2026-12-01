@@ -61,8 +61,9 @@ flowchart LR
 
 - **Per-Role Models (incl. Optional Reviewer), Thinking Effort & Pair Economics**: Independently configure **Planner**, **Executor**, and an optional dedicated **Reviewer** (used only for Final Review; defaults to Planner when unset) with **Thinking Efforts**, plus live **price-gap ratio and 100K-context break-even step estimates** (warning automatically when `<3×` on metered APIs).
 - **Composer Quick Popover**: Toggle orchestration, swap models, or adjust thinking effort for the active conversation directly from the **Orchestrator** chip in the chat input bar.
-- **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), smart final review (`finalReview: smart / always / off`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApproval`).
-- **Per-Role × Per-Model Token & Cost Breakdown**: Both Impact and Sessions & Timeline (plus `/orchestrator usage`) break down steps, input composition (uncached / cache read / cache write), output, hit rate, and spend per model within each role (`Planner / Executor / Reviewer`).
+- **Same-Session Direct Executor Mode**: For simple follow-ups or Q&A inside an already-orchestrated session, use `/orchestrator exec` (sticky) or `/orchestrator exec once` (next turn only) to stay on Executor with **zero prompt-prefix mutation and zero context injection** (tracked as `Single`, excluded from counterfactual orchestration savings; escalates back to Planner if stuck).
+- **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), upgraded smart final review (`finalReview: smart / always / off` — triggers on errors, handbacks, multi-handoffs, missed/failed `verifyCommand`, `>= 3` unverified write calls, or `review: "required"`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApproval`).
+- **Per-Role × Per-Model Token & Cost Breakdown**: Both Impact and Sessions & Timeline (plus `/orchestrator usage`) break down steps, input composition (uncached / cache read / cache write), output, hit rate, and spend per model within each role (`Planner / Executor / Reviewer / Single`).
 
 ---
 
@@ -76,7 +77,7 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 | Metric | Description |
 | :--- | :--- |
-| **Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual baseline & **Switch Tax** are **estimates** using the session's observed same-model `(cacheRead, cacheWrite)` ratio (capped at `98%`, falling back to `90%` with no same-model samples), while `switchUncachedTokens` reports exact observed switch prefill tokens |
+| **Est. Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual baseline & **Switch Tax** are **estimates** (same-trajectory re-pricing at Planner rates with steady-state cache ratios capped at `98%` / `90%` fallback; does not reflect step inflation or reduction across models). Direct `Single` steps are excluded from orchestrated savings. |
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
 | **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
 | **Role × Model Token & Cost Breakdown** | Visual stacked bars by role plus a full `Planner / Executor / Reviewer` × `provider/model` table detailing steps, input composition, output, hit rate, and spend (merging multiple reasoning efforts per model with effort tags) |
@@ -143,6 +144,8 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator status` | Show current session phase, Planner/Executor/Reviewer routes, and policies |
 | `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session |
 | `/orchestrator on` / `off` | Enable or disable orchestration for the current session |
+| `/orchestrator exec [once]` | Switch to Direct Executor in the same session (`once` restores Orchestrated mode after one turn; escalates if stuck) |
+| `/orchestrator plan` | Return from Direct Executor to Orchestrated Planner mode |
 | `/orchestrator pair <planner> <executor> [--custom]` | Set both Planner and Executor models for the session |
 | `/orchestrator planner <model> [effort] [--custom]` | Update Planner model and optional reasoning effort |
 | `/orchestrator executor <model> [effort] [--custom]` | Update Executor model and optional reasoning effort |
