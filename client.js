@@ -123,6 +123,8 @@ window.__ModuleLoader__.load({
       'models.free': 'FREE',
       'models.unpriced': 'Unpriced',
       'models.failures': 'Provider Warnings',
+      'models.invalidRate': 'Rates must be non-negative numbers.',
+      'models.invalidKey': 'Invalid model key.',
       'impact.unpricedWarn': 'Some models have no price data ({models}). They are counted as $0, so net savings may be overstated. Edit rates in Models & Pricing.',
       'sessions.telemetryError': 'Telemetry could not be loaded: {error}',
     }
@@ -229,6 +231,8 @@ window.__ModuleLoader__.load({
       'models.free': '限时免费',
       'models.unpriced': '未定价',
       'models.failures': '厂商探测告警',
+      'models.invalidRate': '费率必须是非负数字。',
+      'models.invalidKey': '模型键名无效。',
       'impact.unpricedWarn': '部分模型缺少价格数据（{models}），按 $0 计入，净节省可能被高估。请在「可用模型与价格」中补录费率。',
       'sessions.telemetryError': '遥测数据加载失败：{error}',
     }
@@ -369,46 +373,20 @@ window.__ModuleLoader__.load({
       return `$${usd.toFixed(3)}`
     }
 
+    /**
+     * Resolve pricing strictly from the server-computed catalog. `attachCatalogPricing`
+     * on the host already applies override precedence, promos, runtime cost metadata
+     * and the official table via src/pricing.js, so the client must never duplicate
+     * that logic (it previously drifted: `Number(x)||0` accepted negatives and
+     * `!custom.input` misclassified $0 rates).
+     * Returns a read-only shape or a canonical unpriced record.
+     */
     function resolveClientPricing(provider, model, catalog) {
       const p = String(provider || '').trim()
       const m = String(model || '').trim()
-      const fullKey = p && m ? `${p}/${m}` : m
-      const overrides = catalog?.pricingOverrides || {}
-      const custom = (fullKey && overrides[fullKey]) || (m && overrides[m])
-      if (custom && typeof custom === 'object') {
-        return {
-          input: Number(custom.input) || 0,
-          cacheRead: Number(custom.cacheRead) || 0,
-          cacheWrite: custom.cacheWrite !== undefined ? Number(custom.cacheWrite) || 0 : Number(custom.input) || 0,
-          output: Number(custom.output) || 0,
-          matched: true,
-          isCustom: true,
-          isFree: !custom.input && !custom.cacheRead && !custom.cacheWrite && !custom.output,
-          source: 'Custom Override',
-        }
-      }
       const pObj = (catalog?.providers || []).find((x) => x.id === p)
       const mObj = pObj?.models?.find((x) => x.id === m)
-      if (mObj?.pricing && mObj.pricing.matched) return mObj.pricing
-
-      const provSpecific = catalog?.providerModelPricing || {}
-      if (fullKey && provSpecific[fullKey.toLowerCase()]) {
-        return { ...provSpecific[fullKey.toLowerCase()], matched: true, isCustom: false }
-      }
-      const lower = m.toLowerCase()
-      if (lower.endsWith('-free')) {
-        return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, matched: true, isFree: true, isCustom: false, source: 'Free Promo Tier' }
-      }
-      const official = catalog?.officialPricing || {}
-      const stripped = lower.replace(/-\d{8}$/, '').replace(/-\d{4}$/, '').replace(/-preview$/, '')
-      if (official[lower]) return { ...official[lower], matched: true, isCustom: false }
-      if (official[stripped]) return { ...official[stripped], matched: true, isCustom: false }
-      const keys = Object.keys(official).sort((a, b) => b.length - a.length)
-      for (const k of keys) {
-        if (lower === k || lower.startsWith(`${k}-`) || lower.startsWith(`${k}:`)) {
-          return { ...official[k], matched: true, isCustom: false }
-        }
-      }
+      if (mObj?.pricing && typeof mObj.pricing === 'object') return mObj.pricing
       return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, matched: false, isCustom: false, isFree: false, source: 'Unpriced' }
     }
 
@@ -1180,6 +1158,10 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsho-strip-sub' }, sv ? `Actual ${fmtUsd(sv.actualUsd)}${sv.switchTaxUsd != null ? ` · Tax ~${fmtUsd(sv.switchTaxUsd)}` : ''}` : '—'),
               ),
             ),
+            Array.isArray(sv?.unpricedModels) && sv.unpricedModels.length > 0
+              && h('div', { className: 'dsho-err', style: { marginTop: 10, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+                t('impact.unpricedWarn', { models: sv.unpricedModels.join(', ') }),
+              ),
           ),
 
           h('section', { className: 'dsho-card' },
@@ -1232,6 +1214,7 @@ window.__ModuleLoader__.load({
       const [editingKey, setEditingKey] = useState(null)
       const [draft, setDraft] = useState({ input: '', cacheRead: '', cacheWrite: '', output: '' })
       const [saving, setSaving] = useState(false)
+      const [rateError, setRateError] = useState('')
 
       const providers = snap.catalog?.providers || []
       const q = query.trim().toLowerCase()
@@ -1263,7 +1246,10 @@ window.__ModuleLoader__.load({
       }
 
       const saveEdit = async (key) => {
-        if (!key || ['__proto__', 'constructor', 'prototype'].includes(String(key).split('/').pop())) return
+        if (!key || ['__proto__', 'constructor', 'prototype'].includes(String(key).split('/').pop())) {
+          setRateError('models.invalidKey')
+          return
+        }
         const parseRate = (v) => {
           const n = Number(v)
           return Number.isFinite(n) && n >= 0 ? n : -1
@@ -1274,7 +1260,11 @@ window.__ModuleLoader__.load({
           cacheWrite: parseRate(draft.cacheWrite),
           output: parseRate(draft.output),
         }
-        if (Object.values(rates).some((n) => n < 0)) return // negative / non-numeric rates are rejected locally
+        if (Object.values(rates).some((n) => n < 0)) {
+          setRateError('models.invalidRate') // surfaced inline instead of silently returning
+          return
+        }
+        setRateError('')
         setSaving(true)
         await store.updatePricingOverride(key, rates)
         setSaving(false)
@@ -1393,6 +1383,7 @@ window.__ModuleLoader__.load({
                             h('label', { className: 'dsho-field', style: { margin: 0 } }, h('span', null, 'Output $/1M'),
                               h('input', { className: 'dsho-input dsho-mono', type: 'number', step: '0.001', value: draft.output, onChange: (e) => setDraft({ ...draft, output: e.target.value }) })),
                           ),
+                          rateError && h('div', { className: 'dsho-err', style: { marginTop: 8 } }, t(rateError)),
                           h('div', { className: 'dsho-row', style: { marginTop: 8, justifyContent: 'flex-end' } },
                             pr.isCustom && h('button', { type: 'button', className: 'dsho-btn sm', disabled: saving, onClick: () => void resetEdit(key) }, t('models.reset')),
                             h('button', { type: 'button', className: 'dsho-btn sm primary', disabled: saving, onClick: () => void saveEdit(key) }, t('models.save')),
@@ -1835,6 +1826,11 @@ window.__ModuleLoader__.load({
     }
 
     return {
+      // Factory `inject` names Cordis CLIENT SERVICES available in this module's
+      // context (slots/locale/layout/connection). This is a different layer than
+      // package.json's `dsh.client.inject`, which names CLIENT PACKAGES the host
+      // must load to provide slot DOM, locale, theme tokens and layout CSS before
+      // this factory runs. Both declarations are intentional and must stay in sync.
       inject: ['slots', 'locale', 'layout', 'connection'],
       apply(ctx) {
         ctx.effect(() => {

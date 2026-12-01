@@ -1,0 +1,256 @@
+/**
+ * Typert remote-method core, extracted from index.js so it can be unit-tested
+ * without resolving host packages (@deepseek-ai/cordis, dsh-tools, typert).
+ *
+ * OrchestratorService keeps the 8 public methods with their simple signatures
+ * (required by the typert gateway) and delegates here. All dependencies are
+ * injected explicitly; no `ctx` or host service is imported.
+ */
+import { fetchModelCatalog, suggestDefaultPair, validateRouteAvailable } from './catalog.js'
+import { attachCatalogPricing, calculateOrchestratorSavings } from './pricing.js'
+import { analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from './telemetry.js'
+import { normalizeRoute } from './storage.js'
+
+export function createOrchestratorRemote({
+  store,
+  telemetry,
+  controller,
+  llm,
+  getAgents = () => [],
+  getAgent = () => undefined,
+  syncAgentModelForPhase = () => false,
+} = {}) {
+  let catalogCache = null
+
+  function buildImpactAndSessions() {
+    const overrides = store.getPricingOverrides()
+    const telMap = new Map(telemetry.listSessionSummaries().map((t) => [t.sessionId, t.summary]))
+    const rawSessions = controller.listSessionsSummary()
+
+    const orchestratedSteps = []
+    let orchestratedCount = 0
+    let totalActualUsd = 0
+    let totalActualPlannerUsd = 0
+    let totalActualExecutorUsd = 0
+    let totalPlannerOnlyUsd = 0
+    let totalSavedUsd = 0
+    let totalSwitchTaxUsd = 0
+    let pricedSessionCount = 0
+    let aggOverallBilled = 0
+    let aggOverallRead = 0
+    let aggSameModelBilled = 0
+    let aggSameModelRead = 0
+    let aggExecSameBilled = 0
+    let aggExecSameRead = 0
+    let aggSwitchCount = 0
+    let aggSwitchBilled = 0
+    let aggSwitchRead = 0
+    let aggSwitchUncached = 0
+    let totalCompletedTurns = 0
+    let totalFirstPassTurns = 0
+    let totalAutoFailovers = 0
+    const unpricedModelSet = new Set()
+
+    const sessions = rawSessions.map((s) => {
+      const tel = telMap.get(s.sessionId) || null
+      const steps = telemetry.data.sessions?.[s.sessionId]?.steps || []
+      const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0)))
+      const savings = steps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
+      const cacheMetrics = steps.length > 0 ? analyzeCacheTelemetry(steps) : null
+
+      if (isOrchestrated && (steps.length > 0 || (s.completedTurns || 0) > 0)) {
+        totalCompletedTurns += s.completedTurns || 0
+        totalFirstPassTurns += s.firstPassTurns || 0
+        totalAutoFailovers += s.autoFailoverCount || 0
+      }
+
+      if (isOrchestrated && steps.length > 0) {
+        orchestratedCount += 1
+        orchestratedSteps.push(...steps)
+        if (cacheMetrics?.raw) {
+          aggOverallBilled += cacheMetrics.raw.overallBilled
+          aggOverallRead += cacheMetrics.raw.overallRead
+          aggSameModelBilled += cacheMetrics.raw.sameModelBilled
+          aggSameModelRead += cacheMetrics.raw.sameModelRead
+          aggExecSameBilled += cacheMetrics.raw.executorSameModelBilled
+          aggExecSameRead += cacheMetrics.raw.executorSameModelRead
+          aggSwitchCount += cacheMetrics.raw.switchCount
+          aggSwitchBilled += cacheMetrics.raw.switchBilled
+          aggSwitchRead += cacheMetrics.raw.switchRead
+          aggSwitchUncached += cacheMetrics.raw.switchUncachedTokens
+        }
+        if (savings) {
+          totalActualUsd += savings.actualUsd
+          totalActualPlannerUsd += savings.byRole?.planner || 0
+          totalActualExecutorUsd += savings.byRole?.executor || 0
+          totalSwitchTaxUsd += savings.switchTaxUsd || 0
+          for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
+          if (typeof savings.plannerOnlyUsd === 'number') {
+            totalPlannerOnlyUsd += savings.plannerOnlyUsd
+            totalSavedUsd += savings.savedUsd || 0
+            pricedSessionCount += 1
+          }
+        }
+      }
+
+      return {
+        ...s,
+        telemetry: tel
+          ? {
+              ...tel,
+              executorSteadyHitRate: cacheMetrics?.executorSteadyHitRate ?? null,
+              cacheMetrics: cacheMetrics
+                ? {
+                    overallHitRate: cacheMetrics.overallHitRate,
+                    sameModelSteadyHitRate: cacheMetrics.sameModelSteadyHitRate,
+                    executorSteadyHitRate: cacheMetrics.executorSteadyHitRate,
+                    switchCount: cacheMetrics.switchCount,
+                    switchHitRate: cacheMetrics.switchHitRate,
+                    switchUncachedTokens: cacheMetrics.switchUncachedTokens,
+                  }
+                : null,
+            }
+          : null,
+        savings,
+      }
+    })
+
+    const impactSummary = summarizeSteps(orchestratedSteps)
+    const firstPassRate = totalCompletedTurns > 0 ? totalFirstPassTurns / totalCompletedTurns : null
+    const impact = {
+      sessionCount: orchestratedCount,
+      pricedSessionCount,
+      summary: impactSummary,
+      overallHitRate: aggOverallBilled > 0 ? aggOverallRead / aggOverallBilled : null,
+      sameModelSteadyHitRate: aggSameModelBilled > 0 ? aggSameModelRead / aggSameModelBilled : null,
+      executorSteadyHitRate: aggExecSameBilled > 0 ? aggExecSameRead / aggExecSameBilled : null,
+      switchCount: aggSwitchCount,
+      switchHitRate: aggSwitchBilled > 0 ? aggSwitchRead / aggSwitchBilled : null,
+      switchUncachedTokens: aggSwitchUncached,
+      switchTaxUsd: pricedSessionCount > 0 ? totalSwitchTaxUsd : null,
+      completedTurns: totalCompletedTurns,
+      firstPassTurns: totalFirstPassTurns,
+      firstPassRate,
+      autoFailoverCount: totalAutoFailovers,
+      lowFirstPassWarning: totalCompletedTurns >= 3 && firstPassRate !== null && firstPassRate < 0.70,
+      stepOffloadRate: impactSummary.stepCount > 0 ? impactSummary.byRole.executor.stepCount / impactSummary.stepCount : null,
+      actualUsd: totalActualUsd,
+      actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd },
+      plannerOnlyUsd: pricedSessionCount > 0 ? totalPlannerOnlyUsd : null,
+      savedUsd: pricedSessionCount > 0 ? totalSavedUsd : null,
+      savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
+      unpricedModels: [...unpricedModelSet].sort(),
+    }
+    return { sessions, impact }
+  }
+
+  async function getCatalog(force) {
+    if (!force && catalogCache && (Date.now() - catalogCache.ts) < 15000) {
+      const enriched = attachCatalogPricing(catalogCache.raw, store.getPricingOverrides())
+      return { ...enriched, suggestedPair: suggestDefaultPair(enriched) }
+    }
+    const catalog = await fetchModelCatalog(llm)
+    catalogCache = { ts: Date.now(), raw: catalog }
+    const enriched = attachCatalogPricing(catalog, store.getPricingOverrides())
+    return { ...enriched, suggestedPair: suggestDefaultPair(enriched) }
+  }
+
+  async function getState(sessionId) {
+    const snap = controller.getSnapshot(sessionId)
+    const { sessions, impact } = buildImpactAndSessions()
+    return { ...snap, sessions, impact }
+  }
+
+  async function updateGlobal(patch) {
+    if (patch && typeof patch === 'object') {
+      for (const role of ['planner', 'executor']) {
+        if (patch[role]) {
+          const r = normalizeRoute(patch[role])
+          if (!r) return { ok: false, error: `Invalid ${role} route.` }
+          const avail = validateRouteAvailable(llm, r, catalogCache?.raw || null)
+          if (!avail.ok) return { ok: false, error: avail.error }
+        }
+      }
+    }
+    const next = store.updateGlobal(patch)
+    await store.flush()
+    for (const agent of getAgents()) {
+      if (agent.status === 'idle') syncAgentModelForPhase(agent)
+    }
+    return { ok: true, global: next }
+  }
+
+  async function updateSession(sessionId, patch) {
+    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (patch && typeof patch === 'object') {
+      for (const role of ['planner', 'executor']) {
+        if (patch[role]) {
+          const r = normalizeRoute(patch[role])
+          if (!r) return { ok: false, error: `Invalid ${role} route.` }
+          const avail = validateRouteAvailable(llm, r, catalogCache?.raw || null)
+          if (!avail.ok) return { ok: false, error: avail.error }
+        }
+      }
+    }
+    if (patch?.enabled === true) {
+      const state = store.ensureSession(sessionId)
+      state.entered = true
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+    }
+    store.updateSession(sessionId, patch)
+    await store.flush()
+    const agent = getAgent(sessionId)
+    if (agent && (agent.status === 'idle' || patch?.enabled === true || patch?.planner || patch?.executor)) {
+      syncAgentModelForPhase(agent)
+    }
+    return { ok: true, ...(await getState(sessionId)) }
+  }
+
+  async function resetSession(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    store.resetSessionOverrides(sessionId)
+    await store.flush()
+    const agent = getAgent(sessionId)
+    if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
+    return { ok: true, ...(await getState(sessionId)) }
+  }
+
+  async function forceHandback(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    const snap = controller.forceHandback(sessionId, getAgent(sessionId))
+    await store.flush()
+    return { ok: true, ...snap, sessions: controller.listSessionsSummary() }
+  }
+
+  async function getTelemetry(sessionId) {
+    const sessionTel = sessionId ? telemetry.getSessionTelemetry(sessionId) : null
+    if (sessionTel && sessionTel.steps.length > 0) {
+      const eff = store.getEffective(sessionId)
+      sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
+      sessionTel.savings = eff?.planner
+        ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, store.getPricingOverrides())
+        : null
+    }
+    return { session: sessionTel, sessions: telemetry.listSessionSummaries() }
+  }
+
+  async function updatePricingOverride(modelKey, pricing) {
+    if (!modelKey || typeof modelKey !== 'string') return { ok: false, error: 'modelKey is required.' }
+    const overrides = store.setPricingOverride(modelKey, pricing)
+    await store.flush()
+    return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
+  }
+
+  return {
+    buildImpactAndSessions,
+    getCatalog,
+    getState,
+    updateGlobal,
+    updateSession,
+    resetSession,
+    forceHandback,
+    getTelemetry,
+    updatePricingOverride,
+  }
+}

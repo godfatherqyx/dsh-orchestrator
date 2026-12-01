@@ -2,6 +2,14 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## Unreleased — remaining review gaps closed
+
+- **Client pricing**: removed the duplicated `resolveClientPricing` logic; the client now reads `mObj.pricing` computed by the server, eliminating the `Number(x)||0` / `!x` drift. Invalid pricing rates now show an inline error instead of silently returning.
+- **Unpriced warning**: SessionsTab now surfaces a per-session unpriced-model warning (Impact already had a global banner).
+- **Testability**: extracted the 8 typert remote method implementations into dependency-free `src/remote.js`; `index.js` delegates with gateway-safe signatures. Added real execution tests for all 8 methods (including `getTelemetry` with steps, `unpricedModels` propagation, `__proto__` rejection, error paths).
+- **Regressions**: added a tool-admission stability test across all phases including disable; added a client inject-contract test explaining service-name vs package-name layers.
+- **Repo hygiene**: added `CONTRIBUTING.md`, issue/PR templates, compatibility matrix and npm naming note to both READMEs; `check-docs` now verifies required docs are packaged.
+
 ## 0.3.1 — Engineering hardening
 
 - **Fixed**: `getTelemetry(sessionId)` threw `ReferenceError` because `computeSteadyStateHitRate` was used but not imported; the UI silently swallowed the error, leaving Sessions telemetry blank.

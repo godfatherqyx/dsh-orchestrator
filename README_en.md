@@ -162,6 +162,15 @@ dsh plugin --profile desktop add "$(pwd)"
 - The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
 - Compatibility: DSH `>=0.2.2-rc.2 <0.3.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
 
+### Compatibility matrix
+
+| Plugin version | Supported DSH host | Node.js | Notes |
+|---|---|---|---|
+| `v0.3.1` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Verified on 0.2.2-rc.5; unified config, conservative cold restart, hardened cost model |
+| `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18` (historical declaration, now corrected) | Pinned an exact typert peer; upgrade to 0.3.1 is recommended |
+
+> **npm package name note**: prefer `dsh plugin add github:godfatherqyx/dsh-orchestrator`. The unscoped npm name `dsh-orchestrator` has an older registry history (2026-08/09); if you install from npm, verify the publisher and version to avoid an unrelated same-named package. The GitHub repository is authoritative.
+
 ## FAQ
 
 <details>

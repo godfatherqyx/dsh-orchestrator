@@ -621,3 +621,61 @@ test('v0.3.0 fast-failover, first-pass accounting, structured handoff, and /orch
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('tool admission stays stable across phases and after disabling (KV-cache prefix)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-tools-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewEverySteps: 1,
+    })
+    const agent = createMockAgent('sess-tools')
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    controller.onAgentCreated(agent)
+
+    // Before enable: tools are not admitted (session not entered).
+    assert.equal(controller.isToolAdmitted(HANDOFF_TOOL, agent), false)
+    assert.equal(controller.isToolAdmitted(HANDBACK_TOOL, agent), false)
+
+    // Simulate an explicit user enable: entered = true and phase = planning.
+    const state = store.ensureSession(agent.id)
+    state.entered = true
+    state.phase = 'planning'
+    store.updateSession(agent.id, { enabled: true })
+
+    const expectAdmitted = () => {
+      assert.equal(controller.isToolAdmitted(HANDOFF_TOOL, agent), true)
+      assert.equal(controller.isToolAdmitted(HANDBACK_TOOL, agent), true)
+    }
+    expectAdmitted() // planning
+
+    await controller.executeHandoff(
+      { summary: 'S', plan: '# S\n1. Do' },
+      { agent, callId: 'c1', signal: new AbortController().signal },
+    )
+    expectAdmitted() // executing
+    await controller.onPreStep({ agent, messages: [], step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    controller.onSessionEvent(agent.session, { type: 'step/end', data: { step: 2 } })
+    expectAdmitted() // scheduled checkpoint -> planning
+    // Checkpoint returns to planning; re-enter execution before testing handback.
+    await controller.executeHandoff({ summary: 'S2', plan: '# S2\n1. Do' }, { agent, callId: 'c1b', signal: new AbortController().signal })
+    expectAdmitted() // executing again
+    await controller.executeHandback({ reason: 'r', report: 'b' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    expectAdmitted() // handback -> planning
+    controller.onTurnStopping({ agent })
+    expectAdmitted() // turn-stopping / final review
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    expectAdmitted() // user interrupt
+
+    // Even if the session is later disabled, an entered session keeps the tool
+    // set stable so assembly.tools does not mutate mid-session.
+    store.updateSession(agent.id, { enabled: false })
+    expectAdmitted()
+    await store.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

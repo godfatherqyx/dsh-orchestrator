@@ -25,6 +25,17 @@ for (const key of new Set(keyMatches)) {
   if (!configDoc.includes(`\`${key}\``)) errors.push(`docs/CONFIG.md is missing policy key \`${key}\``)
 }
 
+// 1b. required contributor docs exist and are packaged
+const pkg = JSON.parse(read('package.json'))
+for (const doc of ['CONTRIBUTING.md', 'CHANGELOG.md', 'docs/CONFIG.md', 'docs/LIMITATIONS.md', 'docs/DETAIL.md']) {
+  if (!existsSync(join(ROOT, doc))) errors.push(`missing required doc: ${doc}`)
+  const pkgFiles = pkg.files || []
+  const top = doc.split('/')[0]
+  if (!pkgFiles.some((f) => f === top || f === doc || (f.endsWith('/*') && doc.startsWith(f.slice(0, -1))))) {
+    errors.push(`package.json files must include ${doc}`)
+  }
+}
+
 // 2. stale key name
 for (const readme of ['README.md', 'README_en.md']) {
   if (existsSync(join(ROOT, readme)) && read(readme).includes('requireUserApprovalBeforeHandoff')) {

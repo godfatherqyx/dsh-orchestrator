@@ -162,6 +162,15 @@ dsh plugin --profile desktop add "$(pwd)"
 - 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
 - 兼容性：DSH `>=0.2.2-rc.2 <0.3.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
 
+### 兼容矩阵
+
+| 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
+|---|---|---|---|
+| `v0.3.1`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 已按 0.2.2-rc.5 验证；含配置统一、冷重启保守回落与成本口径加固 |
+| `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18`（历史声明，现已更正） | 固定版本 peer 锁定过 typert，建议升到 0.3.1 |
+
+> **npm 包名提示**：推荐用 `dsh plugin add github:godfatherqyx/dsh-orchestrator` 安装。非 scope 包名 `dsh-orchestrator` 在 npm 上有更早的发布历史（2026-08/09），若从 npm 安装请先核对发布者与版本，避免装到同名旧包；本仓库的发布权与版本历史尚未在 README 中给出正式承诺，如有疑问以 GitHub 仓库为准。
+
 ## 常见问题（FAQ）
 
 <details>

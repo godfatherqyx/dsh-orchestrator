@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a reproducible problem with DSH-Orchestrator
+title: "[Bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for the report. Please fill in as much as you can.
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH version
+      placeholder: "0.2.2-rc.5"
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node version
+      placeholder: "22.23.5"
+    validations:
+      required: true
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Phase
+      options: [planning, executing, review, UI/panel, install/activation]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. Enable Orchestrator ...\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: console
+    attributes:
+      label: Browser console / plugin logs (if any)
+      render: shell

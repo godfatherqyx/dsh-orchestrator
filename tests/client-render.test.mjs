@@ -166,3 +166,19 @@ test('client.js has no undeclared cross-component identifier (storeState)', () =
   assert.ok(!/\bstoreState\b/.test(CLIENT), 'client.js must not use the removed storeState variable')
   assert.ok(/\bsnap\.telemetryError\b/.test(CLIENT), 'ControlPanel must read telemetryError from its own snap')
 })
+
+test('client inject contract: factory services and manifest packages are both declared', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  const manifestInject = pkg.dsh?.client?.inject || []
+  assert.ok(manifestInject.includes('@deepseek-ai/dsh-client-locale'), 'locale client package must be declared')
+  assert.ok(manifestInject.includes('@deepseek-ai/dsh-client-ui-layout'), 'layout client package must be declared')
+  const m = /inject:\s*\[([^\]]+)\]/.exec(CLIENT)
+  assert.ok(m, 'client factory must declare its service inject')
+  const services = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1])
+  for (const service of ['slots', 'locale', 'layout', 'connection']) {
+    assert.ok(services.includes(service), `factory inject must include ${service}`)
+  }
+  // The two layers are intentionally different; keep an explicit comment.
+  assert.ok(/different layer than[\s\S]*?dsh\.client\.inject/.test(CLIENT),
+    'client.js must explain why factory inject and package.json inject differ')
+})

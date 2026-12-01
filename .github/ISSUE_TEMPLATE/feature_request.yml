@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest an improvement within the plugin's scope
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: This plugin is intentionally scoped to single-session model routing and cost quantification. Please explain fit.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Why this belongs here (not a sub-session/task-ledger/worktree plugin)
+    validations:
+      required: true
