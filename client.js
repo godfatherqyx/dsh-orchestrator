@@ -1049,7 +1049,6 @@ window.__ModuleLoader__.load({
     function SessionsTab({ store, snap, selectedId, onSelectId, t }) {
       const [query, setQuery] = useState('')
       const [filterMode, setFilterMode] = useState('all')
-      const storeState = useStore(store)
 
       const filtered = useMemo(() => {
         const q = query.trim().toLowerCase()
@@ -1654,8 +1653,8 @@ window.__ModuleLoader__.load({
             ),
           ),
           snap.error && h('div', { className: 'dsho-err' }, snap.error),
-          tab === 'sessions' && storeState.telemetryError && h('div', { className: 'dsho-err' },
-            t('sessions.telemetryError', { error: storeState.telemetryError })),
+          tab === 'sessions' && snap.telemetryError && h('div', { className: 'dsho-err' },
+            t('sessions.telemetryError', { error: snap.telemetryError })),
           snap.flash && h('div', { className: 'dsho-flash' }, snap.flash.text),
 
           tab === 'overview' && h(React.Fragment, null,
