@@ -40,9 +40,9 @@ function renderHelp() {
     'Usage: /orchestrator <subcommand>',
     '  status                             Show current configuration & phase',
     '  on | off                           Enable or disable for this session',
-    '  planner <provider/model|model> [effort]   Set high-tier Planner model',
-    '  executor <provider/model|model> [effort]  Set low-tier Executor model',
-    '  pair <planner> <executor>          Set both Planner and Executor at once',
+    '  planner <provider/model|model> [effort] [--custom]  Set high-tier Planner model',
+    '  executor <provider/model|model> [effort] [--custom] Set low-tier Executor model',
+    '  pair <planner> <executor> [--custom] Set both for this session; --custom allows unknown IDs',
     '  models                             List all available models across DSH providers',
     '  review <N|off>                     Review after every N executor steps',
     '  final-review <smart|always|off>   Control final review when Executor finishes',
@@ -127,44 +127,66 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   if (sub === 'planner' || sub === 'executor' || (sub === 'set' && (tokens[1] === 'planner' || tokens[1] === 'executor'))) {
     const role = sub === 'set' ? tokens[1].toLowerCase() : sub
     const argStart = sub === 'set' ? 2 : 1
-    const rawModel = tokens[argStart]
-    const rawEffort = tokens[argStart + 1]
+    const filtered = tokens.filter((t) => t !== '--custom')
+    const rawModel = filtered[argStart]
+    const rawEffort = filtered[argStart + 1]
+    const customOk = tokens.includes('--custom')
     if (!rawModel) {
       return { kind: 'error', text: `Usage: /orchestrator ${role} <provider/model|model> [reasoningEffort]` }
     }
     const catalog = await fetchModelCatalog(llm)
-    const parsed = parseRouteInput(rawModel, catalog, rawEffort)
+    const parsed = parseRouteInput(rawModel, catalog, rawEffort, { requireCustom: !customOk, allowLiveProvider: true })
     if (!parsed.ok) return { kind: 'error', text: parsed.error }
-    const avail = validateRouteAvailable(llm, parsed.route, catalog)
+    let avail = validateRouteAvailable(llm, parsed.route, catalog)
     if (!avail.ok) return { kind: 'error', text: avail.error }
+    // Only a live-confirmed catalog model is used without explicit consent.
+    if (!customOk && (avail.status === 'custom' || avail.status === 'unverified')) {
+      const want = parsed.route.provider && parsed.route.model
+        ? `${parsed.route.provider}/${parsed.route.model}`
+        : (parsed.route.model || '')
+      return {
+        kind: 'error',
+        text: `${role === 'planner' ? 'Planner' : 'Executor'} ${want} is ${avail.status}. Re-run with --custom to use it explicitly.`,
+      }
+    }
+    const routeNote = avail.status === 'custom' || avail.status === 'unverified'
+      ? ` (${avail.status} model — explicit --custom acknowledged)`
+      : ''
 
     store.updateSession(sessionId, { [role]: parsed.route })
-    if (!store.getGlobal()[role]) {
-      store.updateGlobal({ [role]: parsed.route })
-    }
     controller.syncAgentModelForPhase(agent)
     return {
       kind: 'success',
-      text: `${role === 'planner' ? 'Planner' : 'Executor'} set to ${formatRoute(parsed.route)}.`,
+      text: `${role === 'planner' ? 'Planner' : 'Executor'} set to ${formatRoute(parsed.route)}${routeNote}.`,
     }
   }
 
   if (sub === 'pair') {
-    const rawPlanner = tokens[1]
-    const rawExecutor = tokens[2]
+    const filtered = tokens.filter((t) => t !== '--custom')
+    const rawPlanner = filtered[1]
+    const rawExecutor = filtered[2]
     if (!rawPlanner || !rawExecutor) {
-      return { kind: 'error', text: 'Usage: /orchestrator pair <plannerRoute> <executorRoute>' }
+      return { kind: 'error', text: 'Usage: /orchestrator pair <plannerRoute> <executorRoute> [--custom]' }
     }
     const catalog = await fetchModelCatalog(llm)
-    const pRes = parseRouteInput(rawPlanner, catalog)
+    const customOk = tokens.includes('--custom')
+    const pRes = parseRouteInput(rawPlanner, catalog, undefined, { requireCustom: !customOk, allowLiveProvider: true })
     if (!pRes.ok) return { kind: 'error', text: `Planner: ${pRes.error}` }
-    const eRes = parseRouteInput(rawExecutor, catalog)
+    const eRes = parseRouteInput(rawExecutor, catalog, undefined, { requireCustom: !customOk, allowLiveProvider: true })
     if (!eRes.ok) return { kind: 'error', text: `Executor: ${eRes.error}` }
 
     const pAvail = validateRouteAvailable(llm, pRes.route, catalog)
-    if (!pAvail.ok) return { kind: 'error', text: pAvail.error }
+    if (!pAvail.ok) return { kind: 'error', text: `Planner: ${pAvail.error}` }
     const eAvail = validateRouteAvailable(llm, eRes.route, catalog)
-    if (!eAvail.ok) return { kind: 'error', text: eAvail.error }
+    if (!eAvail.ok) return { kind: 'error', text: `Executor: ${eAvail.error}` }
+    if (!customOk) {
+      const wantConsent = []
+      if (pAvail.status === 'custom' || pAvail.status === 'unverified') wantConsent.push(`Planner (${pAvail.status})`)
+      if (eAvail.status === 'custom' || eAvail.status === 'unverified') wantConsent.push(`Executor (${eAvail.status})`)
+      if (wantConsent.length > 0) {
+        return { kind: 'error', text: `${wantConsent.join(' and ')} could not be confirmed against the current catalog. Re-run with --custom to use them explicitly.` }
+      }
+    }
 
     const state = store.ensureSession(sessionId)
     state.phase = 'planning'
@@ -175,13 +197,6 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       planner: pRes.route,
       executor: eRes.route,
     })
-    const g = store.getGlobal()
-    if (!g.planner || !g.executor) {
-      store.updateGlobal({
-        ...(g.planner ? {} : { planner: pRes.route }),
-        ...(g.executor ? {} : { executor: eRes.route }),
-      })
-    }
     controller.syncAgentModelForPhase(agent)
     return {
       kind: 'success',

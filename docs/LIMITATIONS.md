@@ -24,9 +24,12 @@ This plugin deliberately does **less** than other "orchestrator" plugins. It rou
 
 ## Model routing
 
-- `validateRouteAvailable` checks provider registration and, when a catalog is available, the model's supported thinking efforts. Custom model IDs not present in the catalog are accepted (vendors can advertise dynamic models).
+- `validateRouteAvailable` checks provider registration and, when a catalog is available, the model's supported thinking efforts. A model absent from the catalog is **custom** or **unverified**, not equal to "valid": the UI only offers catalog entries, while `/orchestrator planner|executor|pair ... --custom` explicitly acknowledges unknown IDs. An unsupported effort on a known model is rejected.
 - Switching provider/model mid-session preserves conversation history but cold-start cache misses on the first switch step are expected and measured as `switchUncachedTokens`.
-- If the runtime advertises only one model, no "suggested pair" is offered (a Planner equal to the Executor would be a no-op).
+- If the runtime advertises only one model, no "suggested pair" is offered (a Planner equal to the Executor would be a no-op). Pair suggestions are name-based and never auto-enable. The composer suggestion renders only when **both** routes are unset, so an explicit choice is never overwritten; saving routes as global defaults is a separate explicit action that does not enable orchestration.
+- A registered provider whose model listing failed is `unverified`; a model absent from a successfully listed catalog is `custom`. **Both require an explicit `--custom`** before the CLI writes a route — saying "we could not verify it" is not consent to use it. Classification keeps the distinct status so the confirmation message is honest about which case applies.
+- `requireUserApproval` fails closed: a missing answerer or a `NO_PROVIDER` reply refuses the handoff instead of reporting cancellation. After the awaited approval the plugin rechecks the abort signal, the session record identity, the planner/executor routes, the handoff budget, and the user-turn counter; any change discards the approval and no handoff occurs.
+- When a `verifyCommand` is supplied, the plugin does **not** execute it. Evidence is associated only when a shell tool call's command matches the requested command exactly and consumes one call id; a new user turn clears it. Host repair results (`ToolOutcomeUnknownError` / `ToolNotStartedError`) are treated as unknown, not as a failed command. The host exposes failure state, not a universal exit code, so a result without an error is reported as `unconfirmed` — never `succeeded`. The prompt shows the status only (no raw command or error text). The Sessions panel surfaces the same status.
 
 ## UI
 

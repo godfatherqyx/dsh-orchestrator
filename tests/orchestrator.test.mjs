@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { OrchestratorStore } from '../src/storage.js'
 import { fetchModelCatalog, parseRouteInput, suggestDefaultPair, validateRouteAvailable } from '../src/catalog.js'
-import { HANDBACK_TOOL, HANDOFF_TOOL, buildProtocolSection, checkToolGuard, detectMutatingShellCommand } from '../src/protocol.js'
+import { HANDBACK_TOOL, HANDOFF_TOOL, buildProtocolSection, buildReviewNotice, checkToolGuard, detectMutatingShellCommand } from '../src/protocol.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { handleOrchestratorCommand } from '../src/commands.js'
 
@@ -676,6 +676,108 @@ test('tool admission stays stable across phases and after disabling (KV-cache pr
     expectAdmitted()
     await store.flush()
   } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('approval gate fails closed when no answerer exists', async () => {
+  let store
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-approval-'))
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      requireUserApproval: true,
+    })
+    const agent = createMockAgent('sess-approval')
+    const controller = new OrchestratorController({ store, llm: createMockLlm(), getUserQuestions: () => undefined })
+    controller.onAgentCreated(agent)
+    await assert.rejects(
+      () => controller.executeHandoff({ summary: 'S', plan: '# S\n1. Do' }, { agent, callId: 'c1', signal: new AbortController().signal }),
+      /no user-question provider/i,
+    )
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+    assert.equal(agent.selections.length, 1) // only the initial planner sync, no handoff
+  } finally {
+    await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('approval gate cancel and explicit approve; recheck after await', async () => {
+  let store
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-approval2-'))
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      requireUserApproval: true,
+    })
+    const agent = createMockAgent('sess-approval2')
+    let mode = 'cancel'
+    const controller = new OrchestratorController({
+      store,
+      llm: createMockLlm(),
+      getUserQuestions: () => ({
+        ask: async () => {
+          if (mode === 'cancel') throw Object.assign(new Error('cancelled'), { code: 'ASK_CANCELLED' })
+          return { answers: [{ id: 'orchestrator-plan-review', selected: ['Approve'] }] }
+        },
+      }),
+    })
+    controller.onAgentCreated(agent)
+    const cancelled = await controller.executeHandoff({ summary: 'S', plan: '# S\n1. Do' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    assert.equal(cancelled.handedOff, false)
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+    mode = 'approve'
+    const ok = await controller.executeHandoff({ summary: 'S', plan: '# S\n1. Do' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    assert.equal(ok.handedOff, true)
+    assert.equal(store.getSession(agent.id).phase, 'executing')
+  } finally {
+    await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('verification evidence only from observed tool results, never model prose', async () => {
+  let store
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-evidence-'))
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+    })
+    const agent = createMockAgent('sess-evidence')
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    controller.onAgentCreated(agent)
+    await controller.executeHandoff({ summary: 'S', plan: '# S\n1. Do', verifyCommand: 'npm test' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'not-observed')
+    // Model prose is not observed by the session event stream.
+    controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 10 }, message: { content: [{ type: 'text', text: 'npm test passed' }] } } })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'not-observed')
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: 'v1', args: { command: 'npm test' } } })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'observed-pending')
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'FAIL', message: { toolCallId: 'v1' } } })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'failed')
+    const notice = buildReviewNotice('final_review', {
+      executor: 'exec',
+      planSummary: 'S',
+      verification: controller._runtimeFor(agent.id).verifyEvidence,
+    })
+    const text = notice.content[0].text
+    assert.match(text, /failed/)
+    assert.doesNotMatch(text, /npm test/) // raw command is intentionally not injected into the prompt
+  } finally {
+    await store.flush()
     await rm(dir, { recursive: true, force: true })
   }
 })

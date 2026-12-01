@@ -108,6 +108,9 @@ export async function fetchModelCatalog(llm) {
       const models = enrichedList.map(normalizeModelEntry).filter(Boolean)
       providers.push({ id: pid, name: pname, models })
     } catch (err) {
+      // Keep a placeholder so classification can distinguish "listing failed"
+      // (unverified) from "provider does not exist" (invalid).
+      providers.push({ id: pid, name: pname, models: [], listingFailed: true })
       failures.push({
         id: pid,
         name: pname,
@@ -123,7 +126,7 @@ export async function fetchModelCatalog(llm) {
  * Parse a user-supplied model string (`provider/model` or bare `model`) plus optional effort.
  * Returns `{ ok: true, route }` or `{ ok: false, error }`.
  */
-export function parseRouteInput(rawInput, catalog, optionalEffort) {
+export function parseRouteInput(rawInput, catalog, optionalEffort, options = {}) {
   const trimmed = String(rawInput || '').trim()
   if (!trimmed) {
     return { ok: false, error: 'Model specification cannot be empty. Use <provider>/<model> or <model>.' }
@@ -153,8 +156,17 @@ export function parseRouteInput(rawInput, catalog, optionalEffort) {
     if (providers.length > 0) {
       const pEntry = providers.find((p) => p.id === provider)
       if (!pEntry) {
+        if (options.allowLiveProvider === true) {
+          // Let classifyRoute() consult the live runtime instead of the catalog.
+          return { ok: true, route: effort ? { provider, model, reasoningEffort: effort } : { provider, model } }
+        }
         const available = providers.map((p) => p.id).join(', ') || '(none)'
         return { ok: false, error: `Provider "${provider}" is not registered. Available providers: ${available}` }
+      }
+      if (pEntry.models.length === 0) {
+        // Registered provider whose model listing failed: cannot verify, but
+        // that is not evidence the model is wrong. Gated later as 'unverified'.
+        return { ok: true, route: effort ? { provider, model, reasoningEffort: effort } : { provider, model }, unverified: true }
       }
       if (pEntry.models.length > 0) {
         const mEntry = pEntry.models.find((m) => m.id === model)
@@ -197,10 +209,24 @@ export function parseRouteInput(rawInput, catalog, optionalEffort) {
     }
   }
 
-  return {
-    ok: true,
-    route: effort ? { provider, model, reasoningEffort: effort } : { provider, model },
+  const route = effort ? { provider, model, reasoningEffort: effort } : { provider, model }
+  if (options.requireCustom !== true) return { ok: true, route }
+
+  const catalogProvider = providers.find((p) => p.id === provider)
+  if (catalogProvider && (catalogProvider.listingFailed || catalogProvider.models.length === 0)) {
+    return { ok: true, route, unverified: true }
   }
+  const modelEntry = catalogProvider?.models?.find((m) => m.id === model
+    || m.id.toLowerCase() === String(model).toLowerCase())
+  if (!modelEntry) {
+    return {
+      ok: false,
+      status: 'custom-requires-confirmation',
+      route,
+      error: `${provider}/${model} is not in the current model catalog. Re-run with --custom to use it explicitly.`,
+    }
+  }
+  return { ok: true, route }
 }
 
 /**
@@ -212,11 +238,25 @@ export function parseRouteInput(rawInput, catalog, optionalEffort) {
  * same rule.
  */
 export function validateRouteAvailable(llm, route, catalog = null) {
+  const classified = classifyRoute(llm, route, catalog)
+  if (!classified.ok) return { ok: false, error: classified.error, status: classified.status }
+  return { ok: true, status: classified.status, modelEntry: classified.modelEntry, catalogAvailable: classified.catalogAvailable }
+}
+
+/**
+ * Classify a route without rejecting unverified custom models.
+ *
+ * - `known`: provider and model are in the catalog; effort is checked.
+ * - `custom`: provider registered but model absent; caller must confirm custom use.
+ * - `unverified`: runtime cannot safely enumerate models; caller must confirm.
+ * - `invalid` / `unavailable`: hard failures.
+ */
+export function classifyRoute(llm, route, catalog = null) {
   if (!route || !route.provider || !route.model) {
-    return { ok: false, error: 'Route is incomplete (provider and model are required).' }
+    return { ok: false, status: 'invalid', error: 'Route is incomplete (provider and model are required).' }
   }
   if (!llm || typeof llm.listProviders !== 'function') {
-    return { ok: false, error: 'LLM runtime is unavailable.' }
+    return { ok: false, status: 'unavailable', error: 'LLM runtime is unavailable.' }
   }
   const providers = llm.listProviders() || []
   const providerEntry = providers.find((p) => p.id === route.provider)
@@ -224,22 +264,35 @@ export function validateRouteAvailable(llm, route, catalog = null) {
     const names = providers.map((p) => p.id).join(', ') || '(none)'
     return {
       ok: false,
+      status: 'invalid',
       error: `Provider "${route.provider}" for route "${route.provider}/${route.model}" is not currently registered (available: ${names}).`,
     }
   }
-  const catalogProvider = (catalog?.providers || []).find((p) => p.id === route.provider)
-  const modelEntry = catalogProvider?.models?.find((m) => m.id === route.model
+  const providersFromCatalog = catalog?.providers || []
+  const catalogProvider = providersFromCatalog.find((p) => p.id === route.provider)
+  if (!catalogProvider) {
+    return { ok: true, status: 'unverified', catalogAvailable: false, modelEntry: null }
+  }
+  const models = catalogProvider.models || []
+  if (models.length === 0) {
+    return { ok: true, status: 'unverified', catalogAvailable: false, modelEntry: null }
+  }
+  const modelEntry = models.find((m) => m.id === route.model
     || m.id.toLowerCase() === String(route.model).toLowerCase())
-  if (modelEntry && route.reasoningEffort && Array.isArray(modelEntry.reasoningEfforts)
+  if (!modelEntry) {
+    return { ok: true, status: 'custom', catalogAvailable: true, modelEntry: null }
+  }
+  if (route.reasoningEffort && Array.isArray(modelEntry.reasoningEfforts)
       && modelEntry.reasoningEfforts.length > 0
       && !modelEntry.reasoningEfforts.some((e) => e.id === route.reasoningEffort)) {
     const valid = modelEntry.reasoningEfforts.map((e) => e.id).join(', ')
     return {
       ok: false,
+      status: 'invalid',
       error: `Reasoning effort "${route.reasoningEffort}" is not supported by ${route.provider}/${route.model}. Supported: ${valid}`,
     }
   }
-  return { ok: true }
+  return { ok: true, status: 'known', catalogAvailable: true, modelEntry }
 }
 
 /** Suggest a sensible initial Planner + Executor pair from the discovered catalog (for UI quick-fill). */

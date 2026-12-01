@@ -10,6 +10,7 @@ import {
   buildReviewNotice,
   checkToolGuard,
   firstHeading,
+  SHELL_TOOLS,
 } from './protocol.js'
 
 const REVIEW_QUESTION_ID = 'orchestrator-plan-review'
@@ -54,6 +55,11 @@ export class OrchestratorController {
         turnOutcomeRecorded: false,
         lastBilledInput: 0,
         compactedBeforeReturn: false,
+        // Conservative verification evidence: never inferred from model prose.
+        verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
+        // Monotonic per-session user-turn counter. An approval obtained before a
+        // new user turn must not be applied afterwards.
+        userTurnSeq: 0,
       }
       this.runtime.set(sessionId, rt)
     }
@@ -105,6 +111,8 @@ export class OrchestratorController {
             ...session,
             hasPendingReview: Boolean(rt?.pendingReview),
             pendingReviewKind: rt?.pendingReview?.kind || null,
+            // Exposed for the UI: verification is only ever observed, never assumed.
+            verification: rt?.verifyEvidence || null,
           }
         : null,
     }
@@ -135,6 +143,8 @@ export class OrchestratorController {
         updatedAt: s.updatedAt,
         historyCount: s.history.length,
         history: s.history.slice(),
+        // Same source as the detail snapshot; only observed states, never inferred.
+        verification: this.runtime.get(id)?.verifyEvidence || null,
       })
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -190,6 +200,8 @@ export class OrchestratorController {
   onInboxInserted(agent, message) {
     if (!agent || !message) return
     if (message.source?.kind !== 'user') return
+    const turnRt = this._runtimeFor(agent.id)
+    turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) return
@@ -213,6 +225,8 @@ export class OrchestratorController {
     rt.hadExecutedInTurn = false
     rt.turnOutcomeRecorded = false
     rt.compactedBeforeReturn = false
+    // Evidence belongs to one execution attempt; a new user turn starts over.
+    rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
 
     if (wasExecuting) {
       rt.pendingReview = { kind: 'user_interrupt' }
@@ -266,6 +280,7 @@ export class OrchestratorController {
           executor: formatRoute(effective.executor),
           planSummary: state.activePlanSummary,
           detail: review.detail,
+          verification: rt.verifyEvidence,
         })
         return { ...decision, messages: [...decision.messages, notice] }
       }
@@ -352,6 +367,18 @@ export class OrchestratorController {
         rt.askQuestionCallId = event.data.callId || null
       } else if (event.data?.name === 'compress' && state?.phase === 'executing') {
         rt.compressCallId = event.data.callId || null
+      } else if (state?.phase === 'executing' && rt.verifyEvidence?.status === 'not-observed') {
+        // Conservative: only an explicit shell command equal to the planned
+        // verify command may be associated with this attempt.
+        const callId = event.data?.callId
+        const name = String(event.data?.name || '')
+        const args = event.data?.arguments ?? event.data?.args ?? {}
+        const command = typeof args === 'string' ? args : (args.command ?? args.cmd)
+        if (callId && SHELL_TOOLS.has(name) && typeof command === 'string'
+            && command.trim() === rt.verifyEvidence.command.trim()) {
+          rt.verifyEvidence.callId = callId
+          rt.verifyEvidence.status = 'observed-pending'
+        }
       }
       return
     }
@@ -368,6 +395,17 @@ export class OrchestratorController {
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
+      const ev = rt.verifyEvidence
+      if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
+        // `dsh-session` synthesises repair results (ToolOutcomeUnknownError /
+        // ToolNotStartedError) when an outcome was never observed. Those mean
+        // "unknown", not "the command failed".
+        const repairCode = event.data?.error?.code
+        const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
+        const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
+        ev.status = unknown ? 'unconfirmed' : (isErr ? 'failed' : 'unconfirmed')
+        ev.callId = null
+      }
       if (state?.phase === 'executing') {
         const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
         if (isErr) {
@@ -525,6 +563,7 @@ export class OrchestratorController {
           agent.steer(buildReviewNotice('final_review', {
             executor: formatRoute(effective.executor),
             planSummary: state.activePlanSummary,
+            verification: rt.verifyEvidence,
           }))
         } else {
           rt.activeReviewKind = null
@@ -584,6 +623,7 @@ export class OrchestratorController {
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(effective.executor),
         planSummary: state.activePlanSummary,
+        verification: rt.verifyEvidence,
       }))
       return
     }
@@ -672,44 +712,80 @@ export class OrchestratorController {
       throw new Error(`Cannot hand off to Executor: ${avail.error}`)
     }
 
+    // Captured before awaiting host UI: a new user turn, a re-entry, or a
+    // replaced session record must invalidate any approval we receive later.
+    const approvalToken = {
+      state,
+      handoffsInTurn: state.handoffsInTurn,
+      turnSeq: this._runtimeFor(sessionId).userTurnSeq || 0,
+    }
+
     if (effective.requireUserApproval) {
       const userQuestions = this.getUserQuestions()
-      if (userQuestions && typeof userQuestions.ask === 'function') {
-        let answer
-        try {
-          answer = await userQuestions.ask({
-            questions: [{
-              id: REVIEW_QUESTION_ID,
-              header: 'Orchestrator Plan Review',
-              question: `Approve this plan and hand off to ${formatRoute(effective.executor)}?`,
-              detail: planText,
-              options: [
-                { label: APPROVE_LABEL, description: `Switch to ${formatRoute(effective.executor)} and execute.` },
-                { label: KEEP_PLANNING_LABEL, description: 'Stay on Planner and revise the plan.' },
-              ],
-              intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec.callId },
-            }],
-            agent,
-            signal: exec.signal,
-          })
-        } catch (err) {
-          if (err && err.code === 'ASK_CANCELLED') {
-            exec.concludeTurn?.()
-            return { handedOff: false, executor: formatRoute(effective.executor), summary: 'Cancelled by user' }
-          }
-          throw err
-        }
-        const items = (answer?.answers || []).filter((a) => a.id === REVIEW_QUESTION_ID)
-        const item = items.length === 1 ? items[0] : undefined
-        if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
-          const feedback = item?.custom || ''
-          throw new Error(
-            feedback
-              ? `User requested plan revision before handoff: ${feedback}`
-              : 'User chose to keep planning; revise the plan and call handoff again.',
-          )
-        }
+      // A configured approval gate must never silently disappear because the
+      // answering surface is missing in this profile. Leave the session in
+      // Planning and report how to proceed.
+      if (!userQuestions || typeof userQuestions.ask !== 'function') {
+        throw new Error('Plan approval is enabled but no user-question provider is available. Disable requireUserApproval or enable the host answerer before handing off.')
       }
+      let answer
+      try {
+        answer = await userQuestions.ask({
+          questions: [{
+            id: REVIEW_QUESTION_ID,
+            header: 'Orchestrator Plan Review',
+            question: `Approve this plan and hand off to ${formatRoute(effective.executor)}?`,
+            detail: planText,
+            options: [
+              { label: APPROVE_LABEL, description: `Switch to ${formatRoute(effective.executor)} and execute.` },
+              { label: KEEP_PLANNING_LABEL, description: 'Stay on Planner and revise the plan.' },
+            ],
+            intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec.callId },
+          }],
+          agent,
+          signal: exec.signal,
+        })
+      } catch (err) {
+        if (err && err.code === 'ASK_CANCELLED') {
+          exec.concludeTurn?.()
+          return { handedOff: false, executor: formatRoute(effective.executor), summary: 'Cancelled by user' }
+        }
+        if (err && err.code === 'NO_PROVIDER') {
+          throw new Error('Plan approval is enabled but no answerer is attached to this session. No handoff occurred.')
+        }
+        throw err
+      }
+      const items = (answer?.answers || []).filter((a) => a.id === REVIEW_QUESTION_ID)
+      const item = items.length === 1 ? items[0] : undefined
+      if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
+        const feedback = item?.custom || ''
+        throw new Error(
+          feedback
+            ? `User requested plan revision before handoff: ${feedback}`
+            : 'User chose to keep planning; revise the plan and call handoff again.',
+        )
+      }
+      // The question awaited host UI; re-read mutable state before committing.
+      const currentEffective = this.store.getEffective(sessionId)
+      const currentState = this.store.getSession(sessionId)
+      if (exec.signal?.aborted) {
+        throw new Error('Handoff was aborted while waiting for plan approval. No handoff occurred.')
+      }
+      if (!this.isReady(currentEffective) || !currentState || currentState !== approvalToken.state || currentState.phase !== 'planning') {
+        throw new Error('State changed while waiting for plan approval. No handoff occurred; review current session state and call handoff again.')
+      }
+      if ((this._runtimeFor(sessionId).userTurnSeq || 0) !== approvalToken.turnSeq) {
+        throw new Error('A new user turn arrived while waiting for plan approval. The approval no longer applies; re-evaluate the request and call handoff again.')
+      }
+      const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
+      if (routeKey(currentEffective.executor) !== routeKey(effective.executor)
+          || routeKey(currentEffective.planner) !== routeKey(effective.planner)
+          || currentState.handoffsInTurn !== approvalToken.handoffsInTurn
+          || currentState.handoffsInTurn >= currentEffective.maxHandoffsPerTurn) {
+        throw new Error('Routes or handoff budget changed while waiting for plan approval. No handoff occurred; call handoff again with the current plan.')
+      }
+      const recheck = validateRouteAvailable(this.llm, currentEffective.executor)
+      if (!recheck.ok) throw new Error(`Cannot hand off to Executor: ${recheck.error}`)
     }
 
     const summary = (typeof args?.summary === 'string' && args.summary.trim())
@@ -741,6 +817,9 @@ export class OrchestratorController {
     rt.compactedBeforeReturn = false
     rt.consecutiveToolErrors = 0
     rt.lastToolErrorSnippet = ''
+    rt.verifyEvidence = normVerify
+      ? { status: 'not-observed', command: normVerify, callId: null, detail: null }
+      : { status: 'not-requested', command: null, callId: null, detail: null }
     rt.hadExecutedInTurn = true
     rt.turnOutcomeRecorded = false
 

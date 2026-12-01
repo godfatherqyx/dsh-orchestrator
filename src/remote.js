@@ -6,7 +6,7 @@
  * (required by the typert gateway) and delegates here. All dependencies are
  * injected explicitly; no `ctx` or host service is imported.
  */
-import { fetchModelCatalog, suggestDefaultPair, validateRouteAvailable } from './catalog.js'
+import { classifyRoute, fetchModelCatalog, suggestDefaultPair } from './catalog.js'
 import { attachCatalogPricing, calculateOrchestratorSavings } from './pricing.js'
 import { analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from './telemetry.js'
 import { normalizeRoute } from './storage.js'
@@ -145,14 +145,26 @@ export function createOrchestratorRemote({
   }
 
   async function getCatalog(force) {
+    let raw
     if (!force && catalogCache && (Date.now() - catalogCache.ts) < 15000) {
-      const enriched = attachCatalogPricing(catalogCache.raw, store.getPricingOverrides())
-      return { ...enriched, suggestedPair: suggestDefaultPair(enriched) }
+      raw = catalogCache.raw
+    } else {
+      raw = await fetchModelCatalog(llm)
+      catalogCache = { ts: Date.now(), raw }
     }
-    const catalog = await fetchModelCatalog(llm)
-    catalogCache = { ts: Date.now(), raw: catalog }
-    const enriched = attachCatalogPricing(catalog, store.getPricingOverrides())
-    return { ...enriched, suggestedPair: suggestDefaultPair(enriched) }
+    const enriched = attachCatalogPricing(raw, store.getPricingOverrides())
+    const suggestedPair = suggestDefaultPair(enriched)
+    return {
+      ...enriched,
+      suggestedPair,
+      // Existing global/session routes are never auto-promoted. Show status so
+      // the UI can label a saved custom/unverified model honestly.
+      routeStatus: {
+        planner: suggestedPair.planner ? 'known' : 'unconfigured',
+        executor: suggestedPair.executor ? 'known' : 'unconfigured',
+      },
+      catalogAvailable: Array.isArray(raw?.providers) && raw.providers.length > 0,
+    }
   }
 
   async function getState(sessionId) {
@@ -161,18 +173,42 @@ export function createOrchestratorRemote({
     return { ...snap, sessions, impact }
   }
 
-  async function updateGlobal(patch) {
-    if (patch && typeof patch === 'object') {
-      for (const role of ['planner', 'executor']) {
-        if (patch[role]) {
-          const r = normalizeRoute(patch[role])
-          if (!r) return { ok: false, error: `Invalid ${role} route.` }
-          const avail = validateRouteAvailable(llm, r, catalogCache?.raw || null)
-          if (!avail.ok) return { ok: false, error: avail.error }
+  function routeKey(r) {
+    return `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
+  }
+
+  async function validateRoutePatch(patch, current) {
+    if (!patch || typeof patch !== 'object') return { ok: true }
+    const needsCatalog = ['planner', 'executor'].some((role) => patch[role])
+    let catalog = null
+    if (needsCatalog) catalog = (await getCatalog(false)) // fresh/TTL catalog for writes
+    const normalized = {}
+    for (const role of ['planner', 'executor']) {
+      if (!patch[role]) continue
+      const r = normalizeRoute(patch[role])
+      if (!r) return { ok: false, error: `Invalid ${role} route.` }
+      if (current && routeKey(current[role]) === routeKey(r)) continue // unchanged stored custom route
+      const av = classifyRoute(llm, r, catalog?.providers ? catalog : null)
+      if (!av.ok) return { ok: false, error: av.error }
+      let finalRoute = r
+      if (av.status === 'known' && av.modelEntry?.id) finalRoute = { ...r, model: av.modelEntry.id }
+      if ((av.status === 'custom' || av.status === 'unverified') && patch[`confirm${role[0].toUpperCase()}${role.slice(1)}Custom`] !== true) {
+        return {
+          ok: false,
+          status: 'custom-requires-confirmation',
+          error: `${role} model ${r.provider}/${r.model} is ${av.status}. Set confirm${role[0].toUpperCase()}${role.slice(1)}Custom=true to use it explicitly.`,
         }
       }
+      normalized[role] = finalRoute
     }
-    const next = store.updateGlobal(patch)
+    return { ok: true, normalized }
+  }
+
+  async function updateGlobal(patch) {
+    const checked = await validateRoutePatch(patch, store.getGlobal())
+    if (!checked.ok) return { ok: false, error: checked.error }
+    const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+    const next = store.updateGlobal(effectivePatch)
     await store.flush()
     for (const agent of getAgents()) {
       if (agent.status === 'idle') syncAgentModelForPhase(agent)
@@ -182,26 +218,20 @@ export function createOrchestratorRemote({
 
   async function updateSession(sessionId, patch) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
-    if (patch && typeof patch === 'object') {
-      for (const role of ['planner', 'executor']) {
-        if (patch[role]) {
-          const r = normalizeRoute(patch[role])
-          if (!r) return { ok: false, error: `Invalid ${role} route.` }
-          const avail = validateRouteAvailable(llm, r, catalogCache?.raw || null)
-          if (!avail.ok) return { ok: false, error: avail.error }
-        }
-      }
-    }
-    if (patch?.enabled === true) {
+    const current = store.getEffective(sessionId)
+    const checked = await validateRoutePatch(patch, current)
+    if (!checked.ok) return { ok: false, error: checked.error }
+    const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+    if (effectivePatch?.enabled === true) {
       const state = store.ensureSession(sessionId)
       state.entered = true
       state.phase = 'planning'
       state.executorStepsSinceReview = 0
     }
-    store.updateSession(sessionId, patch)
+    store.updateSession(sessionId, effectivePatch)
     await store.flush()
     const agent = getAgent(sessionId)
-    if (agent && (agent.status === 'idle' || patch?.enabled === true || patch?.planner || patch?.executor)) {
+    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor)) {
       syncAgentModelForPhase(agent)
     }
     return { ok: true, ...(await getState(sessionId)) }

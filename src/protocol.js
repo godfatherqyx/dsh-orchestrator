@@ -286,16 +286,20 @@ export function buildPreReturnCompactNotice({ tokens = 0, executor, planner } = 
 export function buildReviewNotice(kind, info = {}) {
   let text = ''
   let summary = ''
+  const verification = info.verification
+  const verificationLine = verification && verification.command
+    ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
+    : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : '')
 
   if (kind === 'scheduled_checkpoint') {
     const steps = info.steps ?? 0
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
     summary = `Scheduled plan review after ${steps} executor step(s)`
-    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.`
+    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${verificationLine}`
   } else if (kind === 'final_review') {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
     summary = 'Final plan review before closing turn'
-    text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.`
+    text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${verificationLine}`
   } else if (kind === 'error_failover') {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
     const errCount = info.errors ?? 3

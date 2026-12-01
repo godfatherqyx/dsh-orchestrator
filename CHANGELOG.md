@@ -2,13 +2,17 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
-## Unreleased — remaining review gaps closed
+## 0.3.2 — Correctness and consent hardening
 
 - **Client pricing**: removed the duplicated `resolveClientPricing` logic; the client now reads `mObj.pricing` computed by the server, eliminating the `Number(x)||0` / `!x` drift. Invalid pricing rates now show an inline error instead of silently returning.
 - **Unpriced warning**: SessionsTab now surfaces a per-session unpriced-model warning (Impact already had a global banner).
 - **Testability**: extracted the 8 typert remote method implementations into dependency-free `src/remote.js`; `index.js` delegates with gateway-safe signatures. Added real execution tests for all 8 methods (including `getTelemetry` with steps, `unpricedModels` propagation, `__proto__` rejection, error paths).
 - **Regressions**: added a tool-admission stability test across all phases including disable; added a client inject-contract test explaining service-name vs package-name layers.
 - **Repo hygiene**: added `CONTRIBUTING.md`, issue/PR templates, compatibility matrix and npm naming note to both READMEs; `check-docs` now verifies required docs are packaged.
+- **Approval gate**: fails closed when no answerer exists; `NO_PROVIDER` is no longer reported as user cancellation; the awaited approval is discarded if the abort signal, session record, routes, handoff budget, or user-turn counter changed in the meantime.
+- **Route consent**: `custom` and `unverified` routes both require an explicit `--custom` (CLI) or `confirm<Role>Custom` (remote) before persisting; a provider whose model listing failed is `unverified` rather than silently rejected or silently accepted. Known models are normalised to the catalog's canonical id, and unchanged stored routes are not re-validated.
+- **Verification evidence**: only an exact shell-command match on one call id is associated; host repair results (`ToolOutcomeUnknownError` / `ToolNotStartedError`) mean unknown, not failed; an unconfirmed outcome is never reported as success; a new user turn clears prior evidence; status is exposed in the session list and panel without injecting raw commands into prompts.
+- **Recommendations**: the composer suggestion only appears when both routes are unset, and saving suggested routes as global defaults is a separate action that does not enable orchestration.
 
 ## 0.3.1 — Engineering hardening
 
