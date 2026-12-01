@@ -395,19 +395,18 @@ export class OrchestratorController {
     if (event.type === 'tool/result') {
       const callId = event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
+      const repairCode = event.data?.error?.code
+      const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
+      const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
       const ev = rt.verifyEvidence
       if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
         // `dsh-session` synthesises repair results (ToolOutcomeUnknownError /
         // ToolNotStartedError) when an outcome was never observed. Those mean
         // "unknown", not "the command failed".
-        const repairCode = event.data?.error?.code
-        const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
-        const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
         ev.status = unknown ? 'unconfirmed' : (isErr ? 'failed' : 'unconfirmed')
         ev.callId = null
       }
-      if (state?.phase === 'executing') {
-        const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
+      if (state?.phase === 'executing' && !unknown) {
         if (isErr) {
           rt.toolErrorsInTurn += 1
           rt.consecutiveToolErrors += 1

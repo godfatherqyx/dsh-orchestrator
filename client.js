@@ -264,9 +264,9 @@ window.__ModuleLoader__.load({
       const ep = resolveClientPricing(executor.provider, executor.model, catalog)
       if (!pp.matched || !ep.matched) return null
       if (ep.isFree) return { mode: 'model-tier', tier: 'optimal', isFreeExecutor: true, breakEvenSteps: 1 }
-      const inRatio = ep.input > 0 ? pp.input / ep.input : 1
-      const outRatio = ep.output > 0 ? pp.output / ep.output : 1
-      const ratio = 0.6 * outRatio + 0.4 * inRatio
+      const inRatio = ep.input > 0 ? pp.input / ep.input : (pp.input > 0 ? Infinity : 1)
+      const outRatio = ep.output > 0 ? pp.output / ep.output : (pp.output > 0 ? Infinity : 1)
+      const ratio = (!Number.isFinite(inRatio) || !Number.isFinite(outRatio)) ? Infinity : (0.6 * outRatio + 0.4 * inRatio)
       const ctx = 100000
       const coldUsd = (ctx * (ep.input || 0)) / 1_000_000
       const steadyP = ((ctx * 0.95 * (pp.cacheRead || 0)) + (ctx * 0.05 * (pp.input || 0)) + (600 * (pp.output || 0))) / 1_000_000
@@ -287,6 +287,7 @@ window.__ModuleLoader__.load({
       commitRef.current = onCommit
       useEffect(() => { setDraft(String(value ?? min ?? 0)) }, [value, min])
       useEffect(() => {
+        if (draft.trim() === '') return
         const id = setTimeout(() => {
           const n = Number(draft)
           if (Number.isFinite(n) && n !== Number(value)) commitRef.current(n)
@@ -294,8 +295,12 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(id)
       }, [draft, value])
       const commitNow = () => {
+        if (draft.trim() === '') {
+          setDraft(String(value ?? min ?? 0))
+          return
+        }
         const n = Number(draft)
-        if (Number.isFinite(n)) commitRef.current(n)
+        if (Number.isFinite(n) && n !== Number(value)) commitRef.current(n)
       }
       return h('input', {
         className: className || 'dsho-input',
@@ -320,7 +325,7 @@ window.__ModuleLoader__.load({
       } else if (eco.isFreeExecutor) {
         text = t('pair.freeExec')
       } else {
-        const r = eco.ratio >= 10 ? Math.round(eco.ratio) : eco.ratio.toFixed(1)
+        const r = !Number.isFinite(eco.ratio) ? '∞' : (eco.ratio >= 10 ? Math.round(eco.ratio) : eco.ratio.toFixed(1))
         const s = eco.breakEvenSteps != null ? String(eco.breakEvenSteps) : '∞'
         if (eco.tier === 'optimal') {
           text = t('pair.optimal', { ratio: r, steps: s })

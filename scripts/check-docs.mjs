@@ -17,12 +17,14 @@ const ROOT = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
 const errors = []
 
-// 1. config keys documented
+// 1. config keys documented and declared in index.js static Config
 const configFields = read('src/config-fields.js')
 const configDoc = read('docs/CONFIG.md')
+const indexJs = read('index.js')
 const keyMatches = [...configFields.matchAll(/key:\s*'([a-zA-Z][\w]*)'/g)].map((m) => m[1])
 for (const key of new Set(keyMatches)) {
   if (!configDoc.includes(`\`${key}\``)) errors.push(`docs/CONFIG.md is missing policy key \`${key}\``)
+  if (!new RegExp(`\\b${key}\\s*:`).test(indexJs)) errors.push(`index.js static Config is missing config key ${key}`)
 }
 
 // 1b. required contributor docs exist and are packaged

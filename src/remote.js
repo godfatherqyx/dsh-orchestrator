@@ -154,14 +154,14 @@ export function createOrchestratorRemote({
     }
     const enriched = attachCatalogPricing(raw, store.getPricingOverrides())
     const suggestedPair = suggestDefaultPair(enriched)
+    const g = store.getGlobal()
+    const statusFor = (r) => (!r ? 'unconfigured' : classifyRoute(llm, r, raw).status)
     return {
       ...enriched,
       suggestedPair,
-      // Existing global/session routes are never auto-promoted. Show status so
-      // the UI can label a saved custom/unverified model honestly.
       routeStatus: {
-        planner: suggestedPair.planner ? 'known' : 'unconfigured',
-        executor: suggestedPair.executor ? 'known' : 'unconfigured',
+        planner: statusFor(g.planner),
+        executor: statusFor(g.executor),
       },
       catalogAvailable: Array.isArray(raw?.providers) && raw.providers.length > 0,
     }
@@ -177,6 +177,10 @@ export function createOrchestratorRemote({
     return `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
   }
 
+  function modelKey(r) {
+    return `${r?.provider || ''}/${r?.model || ''}`
+  }
+
   async function validateRoutePatch(patch, current) {
     if (!patch || typeof patch !== 'object') return { ok: true }
     const needsCatalog = ['planner', 'executor'].some((role) => patch[role])
@@ -188,11 +192,14 @@ export function createOrchestratorRemote({
       const r = normalizeRoute(patch[role])
       if (!r) return { ok: false, error: `Invalid ${role} route.` }
       if (current && routeKey(current[role]) === routeKey(r)) continue // unchanged stored custom route
+      const sameStoredModel = Boolean(current && current[role] && modelKey(current[role]) === modelKey(r))
       const av = classifyRoute(llm, r, catalog?.providers ? catalog : null)
       if (!av.ok) return { ok: false, error: av.error }
       let finalRoute = r
       if (av.status === 'known' && av.modelEntry?.id) finalRoute = { ...r, model: av.modelEntry.id }
-      if ((av.status === 'custom' || av.status === 'unverified') && patch[`confirm${role[0].toUpperCase()}${role.slice(1)}Custom`] !== true) {
+      if ((av.status === 'custom' || av.status === 'unverified')
+          && !sameStoredModel
+          && patch[`confirm${role[0].toUpperCase()}${role.slice(1)}Custom`] !== true) {
         return {
           ok: false,
           status: 'custom-requires-confirmation',

@@ -213,3 +213,68 @@ test('unverified provider requires explicit --custom in the CLI', async () => {
     assert.equal(store.getSession(a.id).executor.provider, 'broken')
   } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
 })
+
+test('host repair results do not increment error failover streak or taint first-pass rate', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-correct-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir }); await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'p', model: 'known' },
+      executor: { provider: 'p', model: 'known' },
+      finalReview: 'off',
+      failoverConsecutiveErrors: 3,
+    })
+    const a = agent()
+    const c = new OrchestratorController({ store, llm: llm() }); c.onAgentCreated(a)
+    c.onInboxInserted(a, { source: { kind: 'user' } })
+    await c.executeHandoff({ plan: '# x', verifyCommand: 'npm test' }, { agent: a })
+    for (let i = 1; i <= 3; i += 1) {
+      c.onSessionEvent(a.session, {
+        type: 'tool/result',
+        data: { isError: true, error: { code: i === 2 ? 'TOOL_NOT_STARTED' : 'TOOL_OUTCOME_UNKNOWN' }, message: { toolCallId: `rep-${i}` } },
+      })
+    }
+    const s = store.getSession(a.id)
+    assert.equal(s.phase, 'executing')
+    assert.equal(s.autoFailoverCount, 0)
+    c.onTurnStopping({ agent: a })
+    assert.equal(s.completedTurns, 1)
+    assert.equal(s.firstPassTurns, 1)
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+})
+
+test('getCatalog routeStatus reflects saved global routes and custom route allows effort update', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-correct-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir }); await store.load()
+    const live = { listProviders: () => [{ id: 'p' }], listModels: async () => [{ id: 'known' }] }
+    const remote = createOrchestratorRemote({
+      store,
+      telemetry: { listSessionSummaries: () => [], data: { sessions: {} } },
+      controller: { getSnapshot: () => ({}), listSessionsSummary: () => [] },
+      llm: live,
+    })
+    const initCat = await remote.getCatalog(false)
+    assert.deepEqual(initCat.routeStatus, { planner: 'unconfigured', executor: 'unconfigured' })
+
+    const setRes = await remote.updateGlobal({
+      planner: { provider: 'p', model: 'my-custom', reasoningEffort: 'low' },
+      confirmPlannerCustom: true,
+      executor: { provider: 'p', model: 'known' },
+    })
+    assert.equal(setRes.ok, true)
+
+    const afterCat = await remote.getCatalog(false)
+    assert.deepEqual(afterCat.routeStatus, { planner: 'custom', executor: 'known' })
+
+    // Updating only reasoningEffort on an already-stored custom route succeeds without re-confirming
+    const effortRes = await remote.updateGlobal({
+      planner: { provider: 'p', model: 'my-custom', reasoningEffort: 'high' },
+    })
+    assert.equal(effortRes.ok, true)
+    assert.equal(effortRes.global.planner.reasoningEffort, 'high')
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+})

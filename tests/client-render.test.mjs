@@ -37,8 +37,7 @@ function loadClientFactory() {
   return captured.factory
 }
 
-function makeReact(forcedTab) {
-  let hooks = null
+function makeReact(forcedTab, seededStoreState = null) {
   const setter = () => {}
   const React = {
     Fragment: 'Fragment',
@@ -47,6 +46,9 @@ function makeReact(forcedTab) {
       // ControlPanel owns the `tab` state (useState('overview')). Force it so a
       // single render pass can exercise every tab's component tree.
       if (forcedTab && init === 'overview') return [forcedTab, setter]
+      if (seededStoreState && value && typeof value === 'object' && value.loading === true && Array.isArray(value.sessions)) {
+        return [seededStoreState, setter]
+      }
       return [value, setter]
     },
     useEffect() { return undefined },
@@ -61,15 +63,17 @@ function makeReact(forcedTab) {
   return { factoryArgs: requireStub }
 }
 
-function renderElement(el, depth = 0) {
-  if (el == null || typeof el !== 'object' || depth > 40) return
-  if (Array.isArray(el)) { for (const x of el) renderElement(x, depth + 1); return }
+function renderElement(el, depth = 0, textOut = null) {
+  if (el == null || depth > 40) return
+  if (typeof el === 'string' || typeof el === 'number') { if (textOut) textOut.push(String(el)); return }
+  if (typeof el !== 'object') return
+  if (Array.isArray(el)) { for (const x of el) renderElement(x, depth + 1, textOut); return }
   if (typeof el.type === 'function') {
     const out = el.type({ ...el.props, children: el.children })
-    renderElement(out, depth + 1)
+    renderElement(out, depth + 1, textOut)
     return
   }
-  renderElement(el.children, depth + 1)
+  renderElement(el.children, depth + 1, textOut)
 }
 
 function makeState() {
@@ -94,8 +98,9 @@ function makeState() {
     history: [{ ts: Date.now(), type: 'handoff', fromModel: 'a', toModel: 'b', summary: 'plan' }],
     activePlan: '- do the thing',
     activePlanSummary: 'do the thing',
+    verification: { status: 'unconfirmed', command: 'npm test', callId: null, detail: null },
     telemetry: { stepCount: 2, byRole: { planner: { stepCount: 1 }, executor: { stepCount: 1 } }, executorOffloadRate: 0.5, cacheHitRate: 0.9 },
-    savings: { actualUsd: 0.2, savedUsd: 0.1, savedPct: 0.3, switchTaxUsd: 0.01 },
+    savings: { actualUsd: 0.2, savedUsd: 0.1, savedPct: 0.3, switchTaxUsd: 0.01, unpricedModels: ['unknown-vendor/mystic-model'] },
   }
   return {
     loading: false,
@@ -126,22 +131,13 @@ function makeState() {
   }
 }
 
-test('client.js renders all four tabs without throwing (tab-switch crash regression)', () => {
+test('client.js renders all four tabs with populated state without throwing', () => {
   const factory = loadClientFactory()
   for (const tab of ['overview', 'impact', 'sessions', 'models']) {
-    const { factoryArgs } = makeReact(tab)
+    const state = makeState()
+    const { factoryArgs } = makeReact(tab, state)
     const mod = factory(factoryArgs)
     const registrations = []
-    const state = makeState()
-    const store = {
-      getState: () => state,
-      subscribe: () => () => {},
-      refresh: async () => {},
-      loadSessionTelemetry: async () => null,
-      updateGlobal: async () => {}, updateSession: async () => {},
-      resetSession: async () => {}, forceHandback: async () => {},
-      updatePricingOverride: async () => {}, dispose() {},
-    }
     const ctx = {
       effect: () => () => {},
       locale: { register() {}, bind: () => (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key) },
@@ -156,8 +152,22 @@ test('client.js renders all four tabs without throwing (tab-switch crash regress
     assert.doesNotThrow(() => mod.apply(ctx), `apply() must not throw for tab ${tab}`)
     const main = registrations.find((r) => r.opts.name === 'main')
     assert.ok(main && typeof main.Component === 'function', 'main panel component must be registered')
-    assert.doesNotThrow(() => renderElement(main.Component()), `rendering tab "${tab}" must not throw`)
+    const text = []
+    assert.doesNotThrow(() => renderElement(main.Component(), 0, text), `rendering tab "${tab}" must not throw`)
+    const joined = text.join(' ')
+    if (tab === 'impact') assert.match(joined, /impact\.unpricedWarn/)
+    if (tab === 'sessions') {
+      assert.match(joined, /sessions\.telemetryError/)
+      assert.match(joined, /sessions\.verifyEvidence/)
+      assert.match(joined, /sess-render-smoke/)
+    }
+    if (tab === 'models') assert.match(joined, /GPT X/)
   }
+})
+
+test('DebouncedNumberInput ignores empty draft and unchanged blur', () => {
+  assert.match(CLIENT, /if\s*\(draft\.trim\(\)\s*===\s*''\)\s*return/)
+  assert.match(CLIENT, /if\s*\(Number\.isFinite\(n\)\s*&&\s*n\s*!==\s*Number\(value\)\)/)
 })
 
 test('client.js has no undeclared cross-component identifier (storeState)', () => {

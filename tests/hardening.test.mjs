@@ -23,8 +23,6 @@ test('static import scan: every identifier used in index.js is imported or decla
     for (const m of text.matchAll(/import\s*\{([^}]+)\}\s*from/g)) {
       for (const n of m[1].split(',')) imports.add(n.trim().split(/\s+as\s+/).pop())
     }
-    const declared = new Set()
-    for (const m of text.matchAll(/(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/g)) declared.add(m[1])
     // check specifically the helper that used to be missing
     if (file === 'index.js' && text.includes('computeSteadyStateHitRate(')) {
       assert.ok(imports.has('computeSteadyStateHitRate'), 'index.js must import computeSteadyStateHitRate')
