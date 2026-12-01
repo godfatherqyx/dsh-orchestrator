@@ -108,7 +108,7 @@ test('a new user turn while awaiting approval invalidates the approval', async (
     let controller
     controller = new OrchestratorController({ store, llm: llm(), getUserQuestions: () => ({ ask: async () => {
       // Simulate the user sending a new message while the question is open.
-      controller.onInboxInserted(a, { source: { kind: 'user' } })
+      controller.onInboxClaimed(a, { source: { kind: 'user' } })
       return { answers: [{ id: 'orchestrator-plan-review', selected: ['Approve'] }] }
     } }) })
     controller.onAgentCreated(a)
@@ -171,7 +171,7 @@ test('a new user turn clears the previous attempt evidence', async () => {
     c.onSessionEvent(a.session, { type: 'tool/call', data: { name: 'bash', callId: 'v2', args: { command: 'npm test' } } })
     c.onSessionEvent(a.session, { type: 'tool/result', data: { isError: true, error: 'boom', message: { toolCallId: 'v2' } } })
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'failed')
-    c.onInboxInserted(a, { source: { kind: 'user' } })
+    c.onInboxClaimed(a, { source: { kind: 'user' } })
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'not-requested')
   } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
 })
@@ -228,7 +228,7 @@ test('host repair results do not increment error failover streak or taint first-
     })
     const a = agent()
     const c = new OrchestratorController({ store, llm: llm() }); c.onAgentCreated(a)
-    c.onInboxInserted(a, { source: { kind: 'user' } })
+    c.onInboxClaimed(a, { source: { kind: 'user' } })
     await c.executeHandoff({ plan: '# x', verifyCommand: 'npm test' }, { agent: a })
     for (let i = 1; i <= 3; i += 1) {
       c.onSessionEvent(a.session, {

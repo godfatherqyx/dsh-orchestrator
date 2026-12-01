@@ -54,6 +54,13 @@ export default class OrchestratorService extends Service {
       getAgents: () => (typeof ctx.agents.list === 'function' ? ctx.agents.list() : []),
       getAgent: (id) => (typeof ctx.agents.get === 'function' ? ctx.agents.get(id) : undefined),
       syncAgentModelForPhase: (agent) => this.controller.syncAgentModelForPhase(agent),
+      canAccessSession: (sessionId) => {
+        const ra = (typeof ctx.get === 'function' ? ctx.get('remoteAccess') : undefined) ?? ctx.remoteAccess
+        if (ra && typeof ra.allows === 'function') {
+          return Boolean(ra.allows({ kind: 'session', id: sessionId }))
+        }
+        return true
+      },
     })
     this.typertRemote = bindTypertRemote(this, 'orchestrator')
   }
@@ -75,8 +82,8 @@ export default class OrchestratorService extends Service {
       if (!agent || agentHooks.has(agent)) return
       const disposers = []
       this.controller.onAgentCreated(agent)
-      disposers.push(agent.ctx.on('agent/inbox/inserted', ({ agent: target, message }) => {
-        this.controller.onInboxInserted(target, message)
+      disposers.push(agent.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
+        this.controller.onInboxClaimed(target, message, turn)
       }))
       disposers.push(agent.ctx.on('agent/pre-step', (payload, next) => {
         return this.controller.onPreStep(payload, next)

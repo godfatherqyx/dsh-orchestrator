@@ -9,6 +9,7 @@ import {
   buildProtocolSection,
   buildReviewNotice,
   checkToolGuard,
+  extractShellCommand,
   firstHeading,
   SHELL_TOOLS,
 } from './protocol.js'
@@ -52,6 +53,7 @@ export class OrchestratorController {
         consecutiveToolErrors: 0,
         lastToolErrorSnippet: '',
         hadAutoFailoverInTurn: false,
+        hadReviewReworkInTurn: false,
         hadExecutedInTurn: false,
         turnOutcomeRecorded: false,
         lastBilledInput: 0,
@@ -201,10 +203,12 @@ export class OrchestratorController {
   }
 
   /**
-   * Fires inside agent.send() before wakeDriver() invokes preStep().
-   * Ensures every new user prompt or mid-execution user steering starts on Planner.
+   * Fires inside agent.preStep() when the driver actually claims an inbox item
+   * (either `next-step` steer or `next-turn` queued input) before reading `model.current()`.
+   * Queuing a `next-turn` prompt while Executor is running therefore does NOT interrupt
+   * the active turn prematurely.
    */
-  onInboxInserted(agent, message) {
+  onInboxClaimed(agent, message, _turn) {
     if (!agent || !message) return
     if (message.source?.kind !== 'user') return
     const turnRt = this._runtimeFor(agent.id)
@@ -215,7 +219,9 @@ export class OrchestratorController {
 
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
-    const wasExecuting = state.phase === 'executing'
+    const prevPhase = state.phase
+    const wasExecuting = prevPhase === 'executing'
+    const wasReviewing = prevPhase === 'reviewing'
     rt.pendingReview = null
     rt.activeReviewKind = null
     rt.planningStepsInPhase = 0
@@ -229,6 +235,7 @@ export class OrchestratorController {
     rt.consecutiveToolErrors = 0
     rt.lastToolErrorSnippet = ''
     rt.hadAutoFailoverInTurn = false
+    rt.hadReviewReworkInTurn = false
     rt.hadExecutedInTurn = false
     rt.turnOutcomeRecorded = false
     rt.compactedBeforeReturn = false
@@ -237,13 +244,13 @@ export class OrchestratorController {
     // Evidence belongs to one execution attempt; a new user turn starts over.
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
 
-    if (wasExecuting) {
+    if (wasExecuting || wasReviewing) {
       rt.pendingReview = { kind: 'user_interrupt' }
       this.store.pushHistory(sessionId, {
         type: 'user_interrupt',
-        fromModel: formatRoute(effective.executor),
+        fromModel: formatRoute(wasReviewing ? (effective.reviewer || effective.planner) : effective.executor),
         toModel: formatRoute(effective.planner),
-        summary: state.activePlanSummary || 'User interrupted execution',
+        summary: state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : 'User interrupted execution'),
       })
     }
 
@@ -372,6 +379,8 @@ export class OrchestratorController {
   onSessionEvent(session, event) {
     if (!session || !event) return
     const sessionId = session.id
+    const effective = this.store.getEffective(sessionId)
+    if (!this.isReady(effective)) return
     const rt = this._runtimeFor(sessionId)
 
     if (event.type === 'tool/call') {
@@ -380,13 +389,12 @@ export class OrchestratorController {
         rt.askQuestionCallId = event.data.callId || null
       } else if (event.data?.name === 'compress' && state?.phase === 'executing') {
         rt.compressCallId = event.data.callId || null
-      } else if (state?.phase === 'executing' && rt.verifyEvidence?.status === 'not-observed') {
+      } else if (state?.phase === 'executing' && rt.verifyEvidence?.command && rt.verifyEvidence.status !== 'observed-pending') {
         // Conservative: only an explicit shell command equal to the planned
         // verify command may be associated with this attempt.
         const callId = event.data?.callId
         const name = String(event.data?.name || '')
-        const args = event.data?.arguments ?? event.data?.args ?? {}
-        const command = typeof args === 'string' ? args : (args.command ?? args.cmd)
+        const command = extractShellCommand(event.data?.arguments ?? event.data?.args)
         if (callId && SHELL_TOOLS.has(name) && typeof command === 'string'
             && command.trim() === rt.verifyEvidence.command.trim()) {
           rt.verifyEvidence.callId = callId
@@ -406,7 +414,7 @@ export class OrchestratorController {
       return
     }
     if (event.type === 'tool/result') {
-      const callId = event.data?.message?.toolCallId
+      const callId = event.data?.callId ?? event.data?.toolCallId ?? event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
       const repairCode = event.data?.error?.code
       const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
@@ -486,7 +494,6 @@ export class OrchestratorController {
     rt.pendingPlanningNudge = null
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
-    const effective = this.store.getEffective(sessionId)
     const state = this.store.ensureSession(sessionId)
     const stepsCompleted = state.executorStepsSinceReview
 
@@ -525,6 +532,7 @@ export class OrchestratorController {
     state.completedTurns = (state.completedTurns || 0) + 1
     const cleanFirstPass = !rt.hadHandbackInTurn
       && !rt.hadAutoFailoverInTurn
+      && !rt.hadReviewReworkInTurn
       && state.handoffsInTurn === 1
       && rt.toolErrorsInTurn === 0
     if (cleanFirstPass) {
@@ -534,9 +542,24 @@ export class OrchestratorController {
     rt.hadExecutedInTurn = false
   }
 
+  _finalizeTurn(state, rt) {
+    this._recordTurnOutcome(state, rt)
+    rt.activeReviewKind = null
+    rt.reviewRoundsInTurn = 0
+    rt.hadHandbackInTurn = false
+    rt.toolErrorsInTurn = 0
+    rt.consecutiveToolErrors = 0
+    rt.hadAutoFailoverInTurn = false
+    rt.hadReviewReworkInTurn = false
+    rt.compactedBeforeReturn = false
+    rt.compactedBeforeFinalReview = false
+    rt.executorStepsInTurn = 0
+  }
+
   /**
    * Fires when the turn is about to close (no live tool calls, no nextStep input).
-   * If in Execution phase and finalReview policy triggers, steer the turn into a Planner review step.
+   * If in Execution phase and finalReview policy triggers, steer the turn into a Planner or Reviewer step.
+   * Turn outcomes (`completedTurns` / `firstPassTurns`) are settled once when the turn truly ends.
    */
   onTurnStopping({ agent }) {
     if (!agent) return
@@ -584,13 +607,11 @@ export class OrchestratorController {
       }))
     }
 
-    // Dedicated Reviewer finished reviewing without calling handoff -> return cleanly to Planning.
+    // Dedicated Reviewer finished reviewing without calling handoff -> settle turn once & return cleanly to Planning.
     if (state.phase === 'reviewing') {
+      this._finalizeTurn(state, rt)
       state.phase = 'planning'
       state.updatedAt = Date.now()
-      rt.activeReviewKind = null
-      rt.reviewRoundsInTurn = 0
-      rt.compactedBeforeFinalReview = false
       if (plannerAvailable) {
         agent.model.select(plannerSel)
       }
@@ -603,22 +624,16 @@ export class OrchestratorController {
     if (state.phase !== 'executing') {
       if (rt.pendingReview?.kind === 'scheduled_checkpoint') {
         rt.pendingReview = null
-        this._recordTurnOutcome(state, rt)
-        rt.hadHandbackInTurn = false
-        rt.toolErrorsInTurn = 0
-        rt.consecutiveToolErrors = 0
-        rt.hadAutoFailoverInTurn = false
         const withinReviewCap = !useDedicatedReviewer || (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
         const targetOk = useDedicatedReviewer || plannerAvailable
         if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
           enterFinalReview(false)
         } else {
-          rt.activeReviewKind = null
-          rt.reviewRoundsInTurn = 0
+          this._finalizeTurn(state, rt)
           this.store.scheduleSave()
         }
       } else {
-        this._recordTurnOutcome(state, rt)
+        this._finalizeTurn(state, rt)
         this.store.scheduleSave()
       }
       return
@@ -647,7 +662,6 @@ export class OrchestratorController {
     }
 
     const wasCompacted = Boolean(rt.compactedBeforeFinalReview)
-    this._recordTurnOutcome(state, rt)
     state.executorStepsSinceReview = 0
     state.phase = 'planning'
     state.updatedAt = Date.now()
@@ -657,10 +671,6 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.executorStepsInTurn = 0
-    rt.hadHandbackInTurn = false
-    rt.toolErrorsInTurn = 0
-    rt.consecutiveToolErrors = 0
-    rt.hadAutoFailoverInTurn = false
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
 
@@ -671,8 +681,7 @@ export class OrchestratorController {
       return
     }
 
-    rt.activeReviewKind = null
-    rt.reviewRoundsInTurn = 0
+    this._finalizeTurn(state, rt)
     if (plannerAvailable) {
       agent.model.select(plannerSel)
     }
@@ -853,6 +862,10 @@ export class OrchestratorController {
     const enrichedPlan = sections.join('\n\n')
 
     const rt = this._runtimeFor(sessionId)
+    const isReviewRework = sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review'
+    if (isReviewRework) {
+      rt.hadReviewReworkInTurn = true
+    }
     rt.pendingReview = null
     rt.activeReviewKind = null
     rt.scheduledReviewAfterStep = null
@@ -868,7 +881,6 @@ export class OrchestratorController {
       ? { status: 'not-observed', command: normVerify, callId: null, detail: null }
       : { status: 'not-requested', command: null, callId: null, detail: null }
     rt.hadExecutedInTurn = true
-    rt.turnOutcomeRecorded = false
 
     state.phase = 'executing'
     state.activePlan = enrichedPlan

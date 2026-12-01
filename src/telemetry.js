@@ -450,7 +450,9 @@ export class TelemetryStore {
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null
       const payload = JSON.stringify(this.data, null, 2)
-      this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+      const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
+      this._writeQueue = writePromise
+      writePromise.catch(() => {})
     }, delayMs)
     if (typeof this._saveTimer.unref === 'function') this._saveTimer.unref()
     return this._writeQueue
@@ -461,7 +463,9 @@ export class TelemetryStore {
       clearTimeout(this._saveTimer)
       this._saveTimer = null
       const payload = JSON.stringify(this.data, null, 2)
-      this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
+      const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
+      this._writeQueue = writePromise
+      writePromise.catch(() => {})
     }
     await this._writeQueue
   }

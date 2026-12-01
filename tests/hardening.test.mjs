@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -8,7 +8,8 @@ import { OrchestratorStore, createDefaultSessionState, DEFAULT_GLOBAL_CONFIG } f
 import { OrchestratorController } from '../src/state-machine.js'
 import { suggestDefaultPair, validateRouteAvailable } from '../src/catalog.js'
 import { detectMutatingShellCommand } from '../src/protocol.js'
-import { computeSteadyStateHitRate } from '../src/telemetry.js'
+import { TelemetryStore, computeSteadyStateHitRate } from '../src/telemetry.js'
+import { createOrchestratorRemote } from '../src/remote.js'
 
 const REMOTE_METHODS = [
   'getCatalog', 'getState', 'getTelemetry', 'updateGlobal', 'updateSession',
@@ -163,18 +164,23 @@ test('createOrchestratorRemote: all 8 RPC methods execute with real effect', asy
     assert.equal(us.ok, true)
     assert.equal(us.session.phase, 'planning')
 
-    // 4. getState with unpricedModels propagation
+    // 4. getState() global exposes unpricedModels; getState('s1') is strictly session-scoped
     telemetry.recordSessionEvent({ id: 's1' }, {
       type: 'assistant/message',
       data: { turn: 1, step: 1, message: { source: { provider: 'unknown-vendor', model: 'unpriced-model' } }, usage: { inputTokens: 1000, outputTokens: 100 } },
     }, 'executor')
     await telemetry.flush()
-    const state = await remote.getState('s1')
-    assert.ok(Array.isArray(state.impact.unpricedModels), 'getState must expose unpricedModels')
+    const globalState = await remote.getState()
+    assert.ok(Array.isArray(globalState.impact.unpricedModels), 'global getState() must expose unpricedModels')
+    const singleState = await remote.getState('s1')
+    assert.equal(singleState.session.sessionId ?? 's1', 's1')
+    assert.equal('sessions' in singleState, false)
+    assert.equal('impact' in singleState, false)
 
-    // 5. getTelemetry with real steps (the original ReferenceError site)
+    // 5. getTelemetry('s1') returns only s1 without cross-session list
     const tel = await remote.getTelemetry('s1')
     assert.equal(tel.session.steps.length, 1)
+    assert.equal('sessions' in tel, false)
     assert.ok(tel.session.summary && typeof tel.session.summary.executorSteadyHitRate !== 'undefined')
 
     // 6. updatePricingOverride + __proto__ rejection
@@ -188,11 +194,13 @@ test('createOrchestratorRemote: all 8 RPC methods execute with real effect', asy
     const fh = await remote.forceHandback('s1', { id: 'agent-1' })
     assert.equal(fh.ok, true)
     assert.equal(fh.agentSeen, true)
+    assert.equal('sessions' in fh, false)
 
     // 8. resetSession (verify compact/failover overrides cleared)
     store.updateSession('s1', { compactBeforePlannerTokens: 999, failoverConsecutiveErrors: 9 })
     const rs = await remote.resetSession('s1')
     assert.equal(rs.ok, true)
+    assert.equal('sessions' in rs, false)
     assert.equal(store.getSession('s1').compactBeforePlannerTokens, undefined)
     assert.equal(store.getSession('s1').failoverConsecutiveErrors, undefined)
 
@@ -201,6 +209,89 @@ test('createOrchestratorRemote: all 8 RPC methods execute with real effect', asy
     assert.equal((await remote.resetSession('')).ok, false)
     assert.equal((await remote.forceHandback('')).ok, false)
     assert.equal((await remote.updatePricingOverride('', {})).ok, false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('review #1: caller authorization isolates sessions and filters global lists/impact', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-auth-iso-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const telemetry = new TelemetryStore({ storageDir: dir })
+    await telemetry.load()
+    const llm = { listProviders: () => [{ id: 'p1', name: 'P1' }], listModels: async () => [{ id: 'm1', name: 'M1' }] }
+    const controller = new OrchestratorController({ store, llm })
+    store.updateGlobal({ planner: { provider: 'p1', model: 'm1' }, executor: { provider: 'p1', model: 'm1' } })
+
+    const s1 = store.ensureSession('s1')
+    s1.activePlan = 'secret-s1'
+    s1.enabled = true
+    const s2 = store.ensureSession('s2')
+    s2.activePlan = 'secret-s2'
+    s2.enabled = true
+    telemetry.recordSessionEvent({ id: 's1' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'p1', model: 'm1' } }, usage: { inputTokens: 100, outputTokens: 10 } } }, 'executor')
+    telemetry.recordSessionEvent({ id: 's2' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'p1', model: 'm1' } }, usage: { inputTokens: 900, outputTokens: 90 } } }, 'executor')
+    await store.flush()
+    await telemetry.flush()
+
+    const remote = createOrchestratorRemote({
+      store,
+      telemetry,
+      controller,
+      llm,
+      canAccessSession: (sid) => sid === 's1',
+    })
+
+    const gState = await remote.getState()
+    assert.deepEqual(gState.sessions.map((s) => s.sessionId), ['s1'])
+    assert.equal(gState.impact.summary.total, 110)
+
+    const gTel = await remote.getTelemetry()
+    assert.deepEqual(gTel.sessions.map((s) => s.sessionId), ['s1'])
+
+    await assert.rejects(() => remote.getState('s2'), /Forbidden/)
+    await assert.rejects(() => remote.getTelemetry('s2'), /Forbidden/)
+    assert.equal((await remote.updateSession('s2', { enabled: false })).ok, false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('review #7 & #8: first-start honors explicit host policies, and write failure rolls back and reports error', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-host-persist-'))
+  try {
+    // #7: fresh store applies host policies even when routes are also supplied
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.applyHostConfig({
+      plannerProvider: 'p1',
+      plannerModel: 'm1',
+      executorProvider: 'p2',
+      executorModel: 'm2',
+      defaultEnabled: true,
+      reviewEverySteps: 5,
+      finalReview: 'always',
+    })
+    assert.equal(store.getGlobal().defaultEnabled, true)
+    assert.equal(store.getGlobal().reviewEverySteps, 5)
+    assert.equal(store.getGlobal().finalReview, 'always')
+
+    // #8: write failure surfaces error and rolls back in-memory mutation
+    const blockerFile = join(dir, 'not-a-dir')
+    await writeFile(blockerFile, 'x', 'utf8')
+    const unwritableStore = new OrchestratorStore({ filePath: join(blockerFile, 'state.json') })
+    await unwritableStore.load()
+    const telemetry = new TelemetryStore({ storageDir: dir })
+    await telemetry.load()
+    const controller = new OrchestratorController({ store: unwritableStore, llm: { listProviders: () => [], listModels: async () => [] } })
+    const remote = createOrchestratorRemote({ store: unwritableStore, telemetry, controller, llm: { listProviders: () => [], listModels: async () => [] } })
+
+    const res = await remote.updateGlobal({ finalReview: 'always' })
+    assert.equal(res.ok, false)
+    assert.match(res.error, /Failed to persist/)
+    assert.equal(unwritableStore.getGlobal().finalReview, 'smart')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

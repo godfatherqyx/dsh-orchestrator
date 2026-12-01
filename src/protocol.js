@@ -77,15 +77,23 @@ function stripQuotedLiterals(cmd) {
   return out
 }
 
-function extractShellCommand(toolArgs) {
+export function extractShellCommand(toolArgs) {
   if (!toolArgs) return ''
   if (typeof toolArgs === 'string') {
+    const trimmed = toolArgs.trim()
+    if (!trimmed) return ''
     try {
-      const parsed = JSON.parse(toolArgs)
-      return typeof parsed?.command === 'string' ? parsed.command : (typeof parsed?.cmd === 'string' ? parsed.cmd : toolArgs)
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object') {
+        return typeof parsed.command === 'string'
+          ? parsed.command
+          : (typeof parsed.cmd === 'string' ? parsed.cmd : '')
+      }
     } catch {
+      if (trimmed.startsWith('{')) return ''
       return toolArgs
     }
+    return trimmed.startsWith('{') ? '' : toolArgs
   }
   if (typeof toolArgs === 'object') {
     if (typeof toolArgs.command === 'string') return toolArgs.command

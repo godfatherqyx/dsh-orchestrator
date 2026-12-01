@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -194,7 +194,7 @@ test('state-machine: stabilizes {{model}}/{{provider}} variables and blocks comp
     assert.equal(controller.checkGuard({ agent, name: 'read' }), undefined)
 
     // Next user turn clears activeReviewKind (todo_write allowed again in planning; compress remains planning-blocked until handoff)
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     assert.equal(controller.checkGuard({ agent, name: 'todo_write' }), undefined)
     assert.ok(controller.checkGuard({ agent, name: 'compress' }))
 
@@ -263,7 +263,7 @@ test('state-machine: full cycle (Planner -> Handoff -> Executor -> Checkpoint ->
     assert.equal(agent.model.current().model, 'gpt-6.2-sol')
 
     // User prompt arrives -> Planner selected
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     assert.equal(store.getSession('sess-cycle').phase, 'planning')
     assert.equal(agent.model.current().model, 'gpt-6.2-sol')
 
@@ -302,7 +302,7 @@ test('state-machine: full cycle (Planner -> Handoff -> Executor -> Checkpoint ->
 
     // User interrupt mid-execution flips back to Planner
     await controller.executeHandoff({ summary: 'Fix', plan: '# Plan\n3. Fix' }, { agent, callId: 'c3', signal: new AbortController().signal })
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     assert.equal(store.getSession('sess-cycle').phase, 'planning')
     assert.equal(agent.model.current().model, 'gpt-6.2-sol')
   } finally {
@@ -379,7 +379,7 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     assert.equal(controller.planNudgeAfterSteps, 5)
     const agent = createMockAgent('sess-nudge')
     controller.onAgentCreated(agent)
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
 
     // 5th planning step fires step_limit nudge (default=5); ask_user_question result fires post_answer nudge
     for (let s = 1; s <= 4; s++) {
@@ -424,7 +424,7 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     const paced = new OrchestratorController({ store, llm: createMockLlm(), executorNudgeAfterSteps: 3 })
     const agent2 = createMockAgent('sess-pace')
     paced.onAgentCreated(agent2)
-    paced.onInboxInserted(agent2, { source: { kind: 'user' } })
+    paced.onInboxClaimed(agent2, { source: { kind: 'user' } })
     await paced.executeHandoff({ summary: 'Pace', plan: '- Run' }, { agent: agent2, callId: 'p1', signal: new AbortController().signal })
     for (let s = 1; s <= 2; s++) {
       const d = await paced.onPreStep({ agent: agent2, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
@@ -437,7 +437,7 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     assert.equal(agent2.model.current().model, 'deepseek-v4.1-flash-1017')
     const p4 = await paced.onPreStep({ agent: agent2, messages: [], step: 4, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
     assert.equal(p4.messages.length, 0)
-    paced.onInboxInserted(agent2, { source: { kind: 'user' } })
+    paced.onInboxClaimed(agent2, { source: { kind: 'user' } })
     assert.equal(paced._runtimeFor('sess-pace').executorStepsInTurn, 0)
   } finally {
     if (store) await store.flush()
@@ -464,7 +464,7 @@ test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool
     controller.onAgentCreated(agent)
 
     // 1. Clean 1-handoff turn -> smart finalReview skips Planner re-entry
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Clean', plan: '- Do X' }, { agent, callId: 'c1', signal: new AbortController().signal })
     await controller.onPreStep({ agent, messages: [], step: 1, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
     controller.onTurnStopping({ agent })
@@ -472,7 +472,7 @@ test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool
     assert.equal(store.getSession('sess-smart').phase, 'planning')
 
     // 2. Turn with an Executor tool error -> smart finalReview triggers Planner review
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Err', plan: '- Do Y' }, { agent, callId: 'c2', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, message: { toolCallId: 't-err' } } })
     controller.onTurnStopping({ agent })
@@ -511,7 +511,7 @@ test('pre-return compact & pacing: Executor compacts once when context >= thresh
     controller.onAgentCreated(agent)
 
     // 1. Below threshold (80K) -> no pre-return compact steer
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Small', plan: '- Small task' }, { agent, callId: 'hc1', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 80000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } } })
     controller.onTurnStopping({ agent })
@@ -519,7 +519,7 @@ test('pre-return compact & pacing: Executor compacts once when context >= thresh
     assert.equal(store.getSession('sess-compact').phase, 'planning')
 
     // 2. Above threshold (150K) -> steers pre_return_compact on Executor once, suppresses post-compress anchor, then exits cleanly
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Large', plan: '- Large task' }, { agent, callId: 'hc2', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 2000, cacheReadTokens: 148000, cacheWriteTokens: 0, outputTokens: 600 } } })
     controller.onTurnStopping({ agent })
@@ -571,7 +571,7 @@ test('v0.3.0 fast-failover, first-pass accounting, structured handoff, and /orch
     controller.onAgentCreated(agent)
 
     // 1. Clean 1-handoff turn -> completedTurns=1, firstPassTurns=1
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     const handoffRes = await controller.executeHandoff({
       summary: 'Structured task',
       plan: '- Step 1\n- Step 2',
@@ -589,7 +589,7 @@ test('v0.3.0 fast-failover, first-pass accounting, structured handoff, and /orch
     assert.equal(store.getSession('sess-failover').firstPassTurns, 1)
 
     // 2. 2 errors + 1 success resets consecutive counter (no failover); then 3 consecutive errors triggers auto-failover
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Failover test', plan: '- Run' }, { agent, callId: 'hf-s2', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'err1', message: { toolCallId: 'e1' } } })
     controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'err2', message: { toolCallId: 'e2' } } })
@@ -668,7 +668,7 @@ test('tool admission stays stable across phases and after disabling (KV-cache pr
     expectAdmitted() // handback -> planning
     controller.onTurnStopping({ agent })
     expectAdmitted() // turn-stopping / final review
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     expectAdmitted() // user interrupt
 
     // Even if the session is later disabled, an entered session keeps the tool
@@ -804,7 +804,7 @@ test('dedicated reviewer phase: executing -> reviewing -> handoff fix -> reviewi
     const agent = createMockAgent('sess-rev-1')
     const controller = new OrchestratorController({ store, llm, maxFinalReviewRounds: 2 })
     controller.onAgentCreated(agent)
-    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
 
     // 1. Planner hands off to Executor
     await controller.executeHandoff({ summary: 'Implement X', plan: '# X\n1. Edit a.js' }, { agent, callId: 'h1', signal: new AbortController().signal })
@@ -934,6 +934,152 @@ test('slash commands: /orchestrator reviewer and /orchestrator usage', async () 
     assert.match(usageRes.text, /\[Reviewer\]/)
     assert.match(usageRes.text, /openai\/gpt-6\.2-sol/)
     assert.match(usageRes.text, /google\/gemini-3\.5-flash/)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('review #2 & #3: JSON-string tool/call.arguments matches verifyCommand, and queued next-turn does not interrupt Executor', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-json-claim-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'off',
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+    })
+    const agent = createMockAgent('sess-json-claim')
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    await controller.executeHandoff(
+      { summary: 'Run tests', plan: '- Fix & test', verifyCommand: 'npm test' },
+      { agent, callId: 'h1', signal: new AbortController().signal },
+    )
+
+    // Finding #2: DSH emits tool/call.arguments as a raw JSON string.
+    controller.onSessionEvent(agent.session, {
+      type: 'tool/call',
+      data: { name: 'bash', callId: 'call-npm-1', arguments: JSON.stringify({ command: 'npm test' }) },
+    })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'observed-pending')
+
+    // Replaying failure result (both data.callId and message.toolCallId shapes)
+    controller.onSessionEvent(agent.session, {
+      type: 'tool/result',
+      data: { isError: true, error: 'Test failed', callId: 'call-npm-1' },
+    })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'failed')
+
+    // Re-running verifyCommand after fix updates status back to observed-pending
+    controller.onSessionEvent(agent.session, {
+      type: 'tool/call',
+      data: { name: 'bash', callId: 'call-npm-2', arguments: JSON.stringify({ command: 'npm test' }) },
+    })
+    assert.equal(controller._runtimeFor(agent.id).verifyEvidence.status, 'observed-pending')
+
+    // Finding #3: Queuing next-turn input only fires agent/inbox/inserted, NOT agent/inbox/claimed.
+    const idxSrc = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+    assert.match(idxSrc, /agent\/inbox\/claimed/)
+    assert.doesNotMatch(idxSrc, /agent\/inbox\/inserted/)
+    assert.equal(store.getSession(agent.id).phase, 'executing')
+    assert.equal(store.getSession(agent.id).history.some((h) => h.type === 'user_interrupt'), false)
+
+    // Only when the driver claims the queued message on the next turn does it switch to Planner
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+    assert.equal(store.getSession(agent.id).history.at(-1).type, 'user_interrupt')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('review #5: turn with Reviewer rework counts as 1 completed turn and 0 first-pass turns', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-rework-turn-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'always',
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewer: { provider: 'openai', model: 'gpt-6-luna' },
+    })
+    const agent = createMockAgent('sess-rework-turn')
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    await controller.executeHandoff({ summary: 'S1', plan: '- Step 1' }, { agent, callId: 'h1', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // enters reviewing (turn NOT finished yet)
+    assert.equal(store.getSession(agent.id).phase, 'reviewing')
+    assert.equal(store.getSession(agent.id).completedTurns, 0)
+
+    // Reviewer requests rework
+    await controller.executeHandoff({ summary: 'Fix bug', plan: '- Fix' }, { agent, callId: 'h2', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // enters reviewing round 2
+    assert.equal(store.getSession(agent.id).completedTurns, 0)
+
+    // Reviewer approves -> turn truly finishes
+    controller.onTurnStopping({ agent })
+    const s = store.getSession(agent.id)
+    assert.equal(s.phase, 'planning')
+    assert.equal(s.completedTurns, 1)
+    assert.equal(s.firstPassTurns, 0)
+
+    // Next user turn: clean execution + Reviewer approves immediately -> completedTurns=2, firstPassTurns=1
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    await controller.executeHandoff({ summary: 'S2', plan: '- Clean' }, { agent, callId: 'h3', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // enters reviewing
+    controller.onTurnStopping({ agent }) // approves
+    assert.equal(s.completedTurns, 2)
+    assert.equal(s.firstPassTurns, 1)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('review #6: disabling orchestrator mid-execution stops error_failover and model switching', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-disable-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      failoverConsecutiveErrors: 3,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+    })
+    const agent = createMockAgent('sess-disable-mid')
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+    await controller.executeHandoff({ summary: 'Exec', plan: '- Run' }, { agent, callId: 'h1', signal: new AbortController().signal })
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+
+    const offRes = await handleOrchestratorCommand({ agent, rawInput: 'off', controller, store, llm: createMockLlm() })
+    assert.equal(offRes.kind, 'success')
+    assert.equal(store.getEffective(agent.id).enabled, false)
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+
+    for (let i = 1; i <= 3; i += 1) {
+      controller.onSessionEvent(agent.session, {
+        type: 'tool/result',
+        data: { isError: true, error: `err-${i}`, callId: `c-${i}` },
+      })
+    }
+    assert.equal(store.getSession(agent.id).autoFailoverCount, 0)
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })

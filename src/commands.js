@@ -130,6 +130,11 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'off') {
+    const s = store.getSession(sessionId)
+    if (s) {
+      s.phase = 'planning'
+      s.executorStepsSinceReview = 0
+    }
     store.updateSession(sessionId, { enabled: false })
     controller.clearRuntime(sessionId)
     return { kind: 'success', text: 'Orchestrator OFF for this session.' }

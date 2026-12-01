@@ -18,7 +18,8 @@ This plugin deliberately does **less** than other "orchestrator" plugins. It rou
 
 ## Cold restart and persistence
 
-- Global/session settings and history are JSON files with atomic writes and caps (200 sessions / 50 history entries). Corrupt files fall back to clean defaults.
+- Global/session settings and history are JSON files with atomic writes and caps (200 sessions / 50 history entries). Corrupt files fall back to clean defaults. Failed persistence writes propagate errors to RPC callers and roll back the in-memory mutation instead of silently succeeding.
+- Single-session RPCs (`getState(sessionId)`, `getTelemetry(sessionId)`, `updateSession`, `resetSession`, `forceHandback`) return only the requested session's state without embedding other sessions' plans/histories; global list/impact reads filter sessions through `ctx.remoteAccess.allows({ kind: 'session', id })` when present.
 - Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review, final-review round count) are **not** persisted. On startup a persisted `executing` or `reviewing` phase is reset to `planning` with an audit entry — interrupted work is **not** resumed automatically.
 - Telemetry saving is debounced (~250ms) and flushed on shutdown. A hard crash can lose the last few steps of telemetry.
 

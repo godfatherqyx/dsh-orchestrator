@@ -545,6 +545,36 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const mergeSessionIntoList = (list, sessionId, res) => {
+        if (!Array.isArray(list) || !sessionId || !res?.session) return list
+        const eff = res.effective || {}
+        const s = res.session
+        const patch = {
+          enabled: eff.enabled,
+          phase: s.phase,
+          planner: eff.planner,
+          executor: eff.executor,
+          reviewer: eff.reviewer || null,
+          activePlanSummary: s.activePlanSummary,
+          activePlan: s.activePlan,
+          finalReview: eff.finalReview,
+          reviewEverySteps: eff.reviewEverySteps,
+          enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
+          compactBeforePlannerTokens: eff.compactBeforePlannerTokens,
+          failoverConsecutiveErrors: eff.failoverConsecutiveErrors,
+          executorStepsSinceReview: s.executorStepsSinceReview,
+          totalHandoffs: s.totalHandoffs,
+          completedTurns: s.completedTurns || 0,
+          firstPassTurns: s.firstPassTurns || 0,
+          autoFailoverCount: s.autoFailoverCount || 0,
+          updatedAt: s.updatedAt,
+          historyCount: Array.isArray(s.history) ? s.history.length : 0,
+          history: Array.isArray(s.history) ? s.history : [],
+          verification: s.verification ?? null,
+        }
+        return list.map((item) => (item.sessionId === sessionId ? { ...item, ...patch } : item))
+      }
+
       const updateSession = async (sessionId, patch, flashMsg) => {
         try {
           const res = await callRpc(ctx, 'updateSession', { sessionId, patch })
@@ -553,7 +583,7 @@ window.__ModuleLoader__.load({
           patchState({
             error: null,
             global: res.global || state.global,
-            sessions: Array.isArray(res.sessions) ? res.sessions : state.sessions,
+            sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
             impact: res.impact || state.impact,
             sessionSnapshots: nextSnaps,
             ...(flashMsg ? { flash: { text: flashMsg, ts: Date.now() } } : {}),
@@ -570,7 +600,7 @@ window.__ModuleLoader__.load({
           const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
           patchState({
             error: null,
-            sessions: Array.isArray(res.sessions) ? res.sessions : state.sessions,
+            sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
             impact: res.impact || state.impact,
             sessionSnapshots: nextSnaps,
           })
@@ -586,7 +616,7 @@ window.__ModuleLoader__.load({
           const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
           patchState({
             error: null,
-            sessions: Array.isArray(res.sessions) ? res.sessions : state.sessions,
+            sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
             impact: res.impact || state.impact,
             sessionSnapshots: nextSnaps,
           })

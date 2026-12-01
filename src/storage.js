@@ -187,6 +187,7 @@ export class OrchestratorStore {
     }
     this._writeQueue = Promise.resolve()
     this._loaded = false
+    this._persistedFileExists = false
   }
 
   async load() {
@@ -236,10 +237,12 @@ export class OrchestratorStore {
         pricingOverrides: normalizePricingOverridesMap(parsed && parsed.pricingOverrides),
       }
       this._pruneSessions()
+      this._persistedFileExists = true
     } catch (err) {
       if (!err || err.code !== 'ENOENT') {
         // Corrupted or unreadable file falls back cleanly without crashing host startup.
       }
+      this._persistedFileExists = false
       this.data = {
         version: CURRENT_STORAGE_VERSION,
         global: normalizeGlobal({}),
@@ -256,6 +259,8 @@ export class OrchestratorStore {
   applyHostConfig(config) {
     if (!config || typeof config !== 'object') return
     const force = Boolean(config.overridePersisted)
+    const isFresh = !this._persistedFileExists && !this._hasExplicitPersistedGlobal()
+    const canApplyPolicy = force || isFresh
     const g = this.data.global
     if (force || g.planner === null) {
       const planner = normalizeRoute({
@@ -281,29 +286,29 @@ export class OrchestratorStore {
       })
       if (reviewer) g.reviewer = reviewer
     }
-    if (typeof config.defaultEnabled === 'boolean' && (force || !this._hasExplicitPersistedGlobal())) {
+    if (typeof config.defaultEnabled === 'boolean' && canApplyPolicy) {
       g.defaultEnabled = config.defaultEnabled
     }
-    if (typeof config.reviewEverySteps === 'number' && force) {
+    if (typeof config.reviewEverySteps === 'number' && canApplyPolicy) {
       g.reviewEverySteps = normalizePositiveInt(config.reviewEverySteps, g.reviewEverySteps, 0, 100)
     }
-    if (config.finalReview !== undefined && force) g.finalReview = normalizeFinalReview(config.finalReview, g.finalReview)
-    if (typeof config.requireUserApproval === 'boolean' && force) g.requireUserApproval = config.requireUserApproval
-    if (typeof config.enforceReadOnlyInPlan === 'boolean' && force) g.enforceReadOnlyInPlan = config.enforceReadOnlyInPlan
-    if (typeof config.blockShellInPlan === 'boolean' && force) g.blockShellInPlan = config.blockShellInPlan
-    if (typeof config.maxHandoffsPerTurn === 'number' && force) {
+    if (config.finalReview !== undefined && canApplyPolicy) g.finalReview = normalizeFinalReview(config.finalReview, g.finalReview)
+    if (typeof config.requireUserApproval === 'boolean' && canApplyPolicy) g.requireUserApproval = config.requireUserApproval
+    if (typeof config.enforceReadOnlyInPlan === 'boolean' && canApplyPolicy) g.enforceReadOnlyInPlan = config.enforceReadOnlyInPlan
+    if (typeof config.blockShellInPlan === 'boolean' && canApplyPolicy) g.blockShellInPlan = config.blockShellInPlan
+    if (typeof config.maxHandoffsPerTurn === 'number' && canApplyPolicy) {
       g.maxHandoffsPerTurn = normalizePositiveInt(config.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
     }
-    if (typeof config.compactBeforePlannerTokens === 'number' && force) {
+    if (typeof config.compactBeforePlannerTokens === 'number' && canApplyPolicy) {
       g.compactBeforePlannerTokens = normalizeCompactThreshold(config.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
     }
-    if (typeof config.failoverConsecutiveErrors === 'number' && force) {
+    if (typeof config.failoverConsecutiveErrors === 'number' && canApplyPolicy) {
       g.failoverConsecutiveErrors = normalizePositiveInt(config.failoverConsecutiveErrors, g.failoverConsecutiveErrors, 0, 10)
     }
   }
 
   _hasExplicitPersistedGlobal() {
-    return this.data.global.planner !== null || this.data.global.executor !== null || this.data.global.defaultEnabled
+    return this.data.global.planner !== null || this.data.global.executor !== null || this.data.global.reviewer !== null || this.data.global.defaultEnabled
   }
 
   getGlobal() {
@@ -473,8 +478,11 @@ export class OrchestratorStore {
   scheduleSave() {
     this._pruneSessions()
     const payload = JSON.stringify(this.data, null, 2)
-    this._writeQueue = this._writeQueue.then(() => this._atomicWrite(payload)).catch(() => {})
-    return this._writeQueue
+    const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
+    this._writeQueue = writePromise
+    // Prevent unhandledRejection for fire-and-forget callers while letting await flush() / scheduleSave() reject.
+    writePromise.catch(() => {})
+    return writePromise
   }
 
   async flush() {
@@ -488,6 +496,7 @@ export class OrchestratorStore {
     try {
       await writeFile(tmp, payload, 'utf8')
       await rename(tmp, this.filePath)
+      this._persistedFileExists = true
     } catch (err) {
       try { await unlink(tmp) } catch { /* ignore */ }
       throw err

@@ -634,8 +634,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     } else if (s?.role === 'executor') {
       plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     } else {
-      const pr = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
-      plannerOnlyUsd += calculateStepCost(s, pr)
+      plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     }
   }
 

@@ -259,3 +259,21 @@ test('byRoleModel merges efforts per role/model, includes reviewer, and aggregat
     Number(cost.totalUsd.toFixed(8)),
   )
 })
+
+test('review #4: expensive dedicated Reviewer does not invert counterfactual plannerOnlyUsd savings', () => {
+  const overrides = {
+    'cheap/planner': { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 2 },
+    'free/executor': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+    'expensive/reviewer': { input: 10, cacheRead: 1, cacheWrite: 12.5, output: 20 },
+  }
+  const steps = [
+    extractStepUsage({ turn: 1, step: 1, role: 'planner', provider: 'cheap', model: 'planner', usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ turn: 1, step: 2, role: 'planner', provider: 'cheap', model: 'planner', usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ turn: 1, step: 3, role: 'executor', provider: 'free', model: 'executor', usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ turn: 1, step: 4, role: 'reviewer', provider: 'expensive', model: 'reviewer', usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+  ]
+  const sv = calculateOrchestratorSavings(steps, { provider: 'cheap', model: 'planner' }, overrides)
+  assert.equal(Number(sv.actualUsd.toFixed(2)), 12.00)
+  assert.equal(Number(sv.plannerOnlyUsd.toFixed(2)), 4.00)
+  assert.equal(Number(sv.savedUsd.toFixed(2)), -8.00)
+})

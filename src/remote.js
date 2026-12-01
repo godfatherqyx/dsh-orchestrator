@@ -19,13 +19,38 @@ export function createOrchestratorRemote({
   getAgents = () => [],
   getAgent = () => undefined,
   syncAgentModelForPhase = () => false,
+  canAccessSession = () => true,
 } = {}) {
   let catalogCache = null
+
+  function cloneStoreSnapshot() {
+    const raw = JSON.parse(JSON.stringify(store.data))
+    const overrides = Object.create(null)
+    if (raw.pricingOverrides && typeof raw.pricingOverrides === 'object') {
+      for (const [k, v] of Object.entries(raw.pricingOverrides)) overrides[k] = v
+    }
+    raw.pricingOverrides = overrides
+    return raw
+  }
+
+  function restoreStoreSnapshot(snapshot) {
+    store.data = snapshot
+  }
+
+  async function flushOrRollback(snapshot, errPrefix) {
+    try {
+      await store.flush()
+      return null
+    } catch (err) {
+      restoreStoreSnapshot(snapshot)
+      return { ok: false, error: `${errPrefix}: ${err instanceof Error ? err.message : String(err)}` }
+    }
+  }
 
   function buildImpactAndSessions() {
     const overrides = store.getPricingOverrides()
     const telMap = new Map(telemetry.listSessionSummaries().map((t) => [t.sessionId, t.summary]))
-    const rawSessions = controller.listSessionsSummary()
+    const rawSessions = controller.listSessionsSummary().filter((s) => canAccessSession(s.sessionId))
 
     const orchestratedSteps = []
     let orchestratedCount = 0
@@ -173,7 +198,13 @@ export function createOrchestratorRemote({
   }
 
   async function getState(sessionId) {
-    const snap = controller.getSnapshot(sessionId)
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      if (!canAccessSession(sessionId)) {
+        throw new Error('Forbidden: caller does not have access to this session.')
+      }
+      return controller.getSnapshot(sessionId)
+    }
+    const snap = controller.getSnapshot(undefined)
     const { sessions, impact } = buildImpactAndSessions()
     return { ...snap, sessions, impact }
   }
@@ -220,8 +251,10 @@ export function createOrchestratorRemote({
     const checked = await validateRoutePatch(patch, store.getGlobal())
     if (!checked.ok) return { ok: false, error: checked.error }
     const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+    const snapshot = cloneStoreSnapshot()
     const next = store.updateGlobal(effectivePatch)
-    await store.flush()
+    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist global settings')
+    if (rollbackErr) return rollbackErr
     for (const agent of getAgents()) {
       if (agent.status === 'idle') syncAgentModelForPhase(agent)
     }
@@ -230,59 +263,88 @@ export function createOrchestratorRemote({
 
   async function updateSession(sessionId, patch) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
     const current = store.getEffective(sessionId)
     const checked = await validateRoutePatch(patch, current)
     if (!checked.ok) return { ok: false, error: checked.error }
     const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+    const snapshot = cloneStoreSnapshot()
     if (effectivePatch?.enabled === true) {
       const state = store.ensureSession(sessionId)
       state.entered = true
       state.phase = 'planning'
       state.executorStepsSinceReview = 0
+    } else if (effectivePatch?.enabled === false) {
+      const state = store.getSession(sessionId)
+      if (state) {
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+      }
     }
     store.updateSession(sessionId, effectivePatch)
-    await store.flush()
+    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist session settings')
+    if (rollbackErr) return rollbackErr
+    if (effectivePatch?.enabled === false && typeof controller.clearRuntime === 'function') {
+      controller.clearRuntime(sessionId)
+    }
     const agent = getAgent(sessionId)
     if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'reviewer' in (effectivePatch || {}))) {
       syncAgentModelForPhase(agent)
     }
-    return { ok: true, ...(await getState(sessionId)) }
+    return { ok: true, ...controller.getSnapshot(sessionId) }
   }
 
   async function resetSession(sessionId) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+    const snapshot = cloneStoreSnapshot()
     store.resetSessionOverrides(sessionId)
-    await store.flush()
+    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist session reset')
+    if (rollbackErr) return rollbackErr
     const agent = getAgent(sessionId)
     if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
-    return { ok: true, ...(await getState(sessionId)) }
+    return { ok: true, ...controller.getSnapshot(sessionId) }
   }
 
   async function forceHandback(sessionId) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+    const snapshot = cloneStoreSnapshot()
     const snap = controller.forceHandback(sessionId, getAgent(sessionId))
-    await store.flush()
-    return { ok: true, ...snap, sessions: controller.listSessionsSummary() }
+    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist handback')
+    if (rollbackErr) return rollbackErr
+    return { ok: true, ...snap }
   }
 
   async function getTelemetry(sessionId) {
-    const sessionTel = sessionId ? telemetry.getSessionTelemetry(sessionId) : null
-    if (sessionTel && sessionTel.steps.length > 0) {
-      const eff = store.getEffective(sessionId)
-      const overrides = store.getPricingOverrides()
-      sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
-      sessionTel.cost = calculateStepsCost(sessionTel.steps, overrides)
-      sessionTel.savings = eff?.planner
-        ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, overrides)
-        : null
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      if (!canAccessSession(sessionId)) {
+        throw new Error('Forbidden: caller does not have access to this session.')
+      }
+      const sessionTel = telemetry.getSessionTelemetry(sessionId)
+      if (sessionTel && sessionTel.steps.length > 0) {
+        const eff = store.getEffective(sessionId)
+        const overrides = store.getPricingOverrides()
+        sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
+        sessionTel.cost = calculateStepsCost(sessionTel.steps, overrides)
+        sessionTel.savings = eff?.planner
+          ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, overrides)
+          : null
+      }
+      return { session: sessionTel }
     }
-    return { session: sessionTel, sessions: telemetry.listSessionSummaries() }
+    return {
+      session: null,
+      sessions: telemetry.listSessionSummaries().filter((t) => canAccessSession(t.sessionId)),
+    }
   }
 
   async function updatePricingOverride(modelKey, pricing) {
     if (!modelKey || typeof modelKey !== 'string') return { ok: false, error: 'modelKey is required.' }
+    const snapshot = cloneStoreSnapshot()
     const overrides = store.setPricingOverride(modelKey, pricing)
-    await store.flush()
+    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist pricing override')
+    if (rollbackErr) return rollbackErr
     return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
   }
 
