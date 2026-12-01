@@ -9,6 +9,7 @@ import { fetchModelCatalog, parseRouteInput, suggestDefaultPair, validateRouteAv
 import { HANDBACK_TOOL, HANDOFF_TOOL, buildProtocolSection, buildReviewNotice, checkToolGuard, detectMutatingShellCommand } from '../src/protocol.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { handleOrchestratorCommand } from '../src/commands.js'
+import { extractStepUsage, summarizeSteps } from '../src/telemetry.js'
 
 function createMockLlm() {
   const providers = [
@@ -778,6 +779,163 @@ test('verification evidence only from observed tool results, never model prose',
     assert.doesNotMatch(text, /npm test/) // raw command is intentionally not injected into the prompt
   } finally {
     await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('dedicated reviewer phase: executing -> reviewing -> handoff fix -> reviewing -> planning + round cap', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-reviewer-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'always',
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      reviewer: { provider: 'openai', model: 'gpt-5.4-codex', reasoningEffort: 'high' },
+    })
+
+    const llm = {
+      listProviders: () => [{ id: 'openai' }, { id: 'qwen-token-plan-cn' }],
+      listModels: async (p) => (p === 'openai' ? [{ id: 'gpt-6.2-sol' }, { id: 'gpt-5.4-codex' }] : [{ id: 'deepseek-v4.1-flash-1017' }]),
+    }
+    const agent = createMockAgent('sess-rev-1')
+    const controller = new OrchestratorController({ store, llm, maxFinalReviewRounds: 2 })
+    controller.onAgentCreated(agent)
+    controller.onInboxInserted(agent, { source: { kind: 'user' } })
+
+    // 1. Planner hands off to Executor
+    await controller.executeHandoff({ summary: 'Implement X', plan: '# X\n1. Edit a.js' }, { agent, callId: 'h1', signal: new AbortController().signal })
+    assert.equal(store.getSession(agent.id).phase, 'executing')
+
+    // 2. Executor finishes -> enters reviewing phase on dedicated Reviewer
+    controller.onTurnStopping({ agent })
+    const s1 = store.getSession(agent.id)
+    assert.equal(s1.phase, 'reviewing')
+    assert.equal(agent.selections.at(-1).model, 'gpt-5.4-codex')
+    assert.equal(agent.selections.at(-1).reasoningEffort, 'high')
+    assert.match(agent.steered.at(-1).content[0].text, /phase -> reviewing/)
+
+    // Read-only guard applies in reviewing phase
+    assert.ok(controller.checkGuard({ agent, name: 'edit', arguments: {} })?.reason.includes('Final Review'))
+    assert.ok(controller.checkGuard({ agent, name: 'compress', arguments: {} })?.reason.includes('Final Review'))
+    assert.equal(controller.checkGuard({ agent, name: 'bash', arguments: { command: 'git diff' } }), undefined)
+
+    // 3. Option A: Reviewer finds a defect and hands off directly back to Executor
+    await controller.executeHandoff({ summary: 'Fix edge case', plan: '- Handle null in a.js' }, { agent, callId: 'h2', signal: new AbortController().signal })
+    assert.equal(store.getSession(agent.id).phase, 'executing')
+    assert.equal(agent.selections.at(-1).model, 'deepseek-v4.1-flash-1017')
+
+    // 4. Executor finishes fix -> round 2 reviewing
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession(agent.id).phase, 'reviewing')
+    assert.equal(agent.selections.at(-1).model, 'gpt-5.4-codex')
+
+    // 5. Reviewer approves and stops without handoff -> returns to planning on Planner
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+    assert.equal(agent.selections.at(-1).model, 'gpt-6.2-sol')
+
+    // 6. Verify round cap (maxFinalReviewRounds = 2): if Reviewer handed off twice, 3rd stop goes to planning directly
+    await controller.executeHandoff({ summary: 'R1', plan: '- R1' }, { agent, callId: 'h3', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // round 1
+    assert.equal(store.getSession(agent.id).phase, 'reviewing')
+    await controller.executeHandoff({ summary: 'R2', plan: '- R2' }, { agent, callId: 'h4', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // round 2
+    assert.equal(store.getSession(agent.id).phase, 'reviewing')
+    await controller.executeHandoff({ summary: 'R3', plan: '- R3' }, { agent, callId: 'h5', signal: new AbortController().signal })
+    controller.onTurnStopping({ agent }) // exceeds cap -> planning directly
+    assert.equal(store.getSession(agent.id).phase, 'planning')
+    assert.equal(agent.selections.at(-1).model, 'gpt-6.2-sol')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('reconcileColdRestart rolls back reviewing phase to planning', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-cold-rev-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const s = store.ensureSession('sess-cold-rev')
+    s.phase = 'reviewing'
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const count = controller.reconcileColdRestart()
+    assert.equal(count, 1)
+    assert.equal(store.getSession('sess-cold-rev').phase, 'planning')
+    assert.equal(store.getSession('sess-cold-rev').history.at(-1).type, 'cold_restart')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('slash commands: /orchestrator reviewer and /orchestrator usage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-cmd-rev-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const llm = createMockLlm()
+    const agent = createMockAgent('sess-cmd-rev')
+    const controller = new OrchestratorController({ store, llm })
+    controller.onAgentCreated(agent)
+
+    const setRes = await handleOrchestratorCommand({
+      agent,
+      rawInput: 'reviewer openai/gpt-6.2-sol high',
+      controller,
+      store,
+      llm,
+    })
+    assert.equal(setRes.kind, 'success')
+    assert.equal(store.getEffective(agent.id).reviewer.model, 'gpt-6.2-sol')
+    assert.equal(store.getEffective(agent.id).reviewer.reasoningEffort, 'high')
+
+    const clearRes = await handleOrchestratorCommand({
+      agent,
+      rawInput: 'reviewer planner',
+      controller,
+      store,
+      llm,
+    })
+    assert.equal(clearRes.kind, 'success')
+    assert.equal(store.getEffective(agent.id).reviewer, null)
+
+    const mockTelemetry = {
+      getSessionTelemetry: () => ({
+        steps: [
+          extractStepUsage({ role: 'planner', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'medium', usage: { inputTokens: 1000, cacheReadTokens: 8000, outputTokens: 500 } }),
+          extractStepUsage({ role: 'executor', provider: 'google', model: 'gemini-3.5-flash', usage: { inputTokens: 2000, cacheReadTokens: 10000, outputTokens: 800 } }),
+          extractStepUsage({ role: 'reviewer', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high', usage: { inputTokens: 1500, cacheReadTokens: 5000, outputTokens: 300 } }),
+        ],
+        summary: summarizeSteps([
+          extractStepUsage({ role: 'planner', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'medium', usage: { inputTokens: 1000, cacheReadTokens: 8000, outputTokens: 500 } }),
+          extractStepUsage({ role: 'executor', provider: 'google', model: 'gemini-3.5-flash', usage: { inputTokens: 2000, cacheReadTokens: 10000, outputTokens: 800 } }),
+          extractStepUsage({ role: 'reviewer', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high', usage: { inputTokens: 1500, cacheReadTokens: 5000, outputTokens: 300 } }),
+        ]),
+      }),
+    }
+    const usageRes = await handleOrchestratorCommand({
+      agent,
+      rawInput: 'usage',
+      controller,
+      store,
+      llm,
+      telemetry: mockTelemetry,
+    })
+    assert.equal(usageRes.kind, 'success')
+    assert.match(usageRes.text, /\[Planner\]/)
+    assert.match(usageRes.text, /\[Executor\]/)
+    assert.match(usageRes.text, /\[Reviewer\]/)
+    assert.match(usageRes.text, /openai\/gpt-6\.2-sol/)
+    assert.match(usageRes.text, /google\/gemini-3\.5-flash/)
+  } finally {
+    if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })
   }
 })

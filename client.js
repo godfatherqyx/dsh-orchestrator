@@ -33,8 +33,13 @@ window.__ModuleLoader__.load({
       on: 'On',
       planning: 'Planning',
       executing: 'Executing',
+      reviewing: 'Reviewing',
       planner: 'Planner Model',
       executor: 'Executor Model',
+      reviewer: 'Reviewer Model (Optional Final Review)',
+      'reviewer.sameAsPlanner': 'Same as Planner (default)',
+      'reviewer.offHint': 'Final review is currently Off — switch it to Smart or Always for the Reviewer model to run.',
+      'reviewer.hint': 'Only replaces the model used for Final Review; Planning & handback still use Planner.',
       effort: 'Thinking Effort',
       effortDefault: 'Default',
       effortFixed: 'fixed',
@@ -54,7 +59,7 @@ window.__ModuleLoader__.load({
       'tab.models': 'Models & Pricing',
       'policy.title': 'Orchestration Policies',
       'policy.reviewEvery': 'Periodic Planner checkpoint (every N executor steps, 0 = event-driven, recommended)',
-      'policy.finalReview': 'Final Planner review before closing turn',
+      'policy.finalReview': 'Final review before closing turn',
       'policy.finalSmart': 'Smart (on errors / handbacks)',
       'policy.finalAlways': 'Always',
       'policy.finalOff': 'Off',
@@ -95,6 +100,15 @@ window.__ModuleLoader__.load({
       'impact.legUncached': 'Uncached Input',
       'impact.legCacheWrite': 'Cache Write',
       'impact.legOutput': 'Output',
+      'breakdown.title': 'Token & Cost Breakdown by Role & Model',
+      'breakdown.colRoleModel': 'Role / Model',
+      'breakdown.colSteps': 'Steps',
+      'breakdown.colInput': 'Input (Unc / Hit / Write)',
+      'breakdown.colOutput': 'Output',
+      'breakdown.colTotal': 'Total',
+      'breakdown.colHit': 'Cache Hit',
+      'breakdown.colCost': 'Cost',
+      'breakdown.empty': 'No step telemetry recorded yet.',
       'sessions.emptyTitle': 'No sessions recorded yet',
       'sessions.emptyBody': 'Open a chat session and enable Orchestrator from the input bar to track phase transitions, handoffs, and per-step cache hit rates.',
       'sessions.search': 'Search session or plan…',
@@ -144,8 +158,13 @@ window.__ModuleLoader__.load({
       on: '已开启',
       planning: '规划中',
       executing: '执行中',
+      reviewing: '终审中',
       planner: '高阶规划模型 (Planner)',
       executor: '低阶执行模型 (Executor)',
+      reviewer: '独立终审模型 (Reviewer，可选)',
+      'reviewer.sameAsPlanner': '沿用 Planner（默认）',
+      'reviewer.offHint': '当前终审策略为「关闭」— 切换为「智能按需」或「每轮必审」后，配置的 Reviewer 模型才会执行终审。',
+      'reviewer.hint': '仅替换最终 Review 阶段使用的模型；日常规划与异常回退仍由 Planner 负责。',
       effort: '思考强度',
       effortDefault: '默认',
       effortFixed: '固定',
@@ -165,7 +184,7 @@ window.__ModuleLoader__.load({
       'tab.models': '可用模型与价格',
       'policy.title': '编排策略',
       'policy.reviewEvery': '定期检查点间隔（每 N 个执行步回归复核；0 = 事件驱动，不中途打断，推荐）',
-      'policy.finalReview': '结束前 Planner 终审策略',
+      'policy.finalReview': '结束前终审策略',
       'policy.finalSmart': '智能按需（仅异常/回退时）',
       'policy.finalAlways': '每轮必审',
       'policy.finalOff': '关闭',
@@ -206,6 +225,15 @@ window.__ModuleLoader__.load({
       'impact.legUncached': '未命中输入',
       'impact.legCacheWrite': '缓存写入',
       'impact.legOutput': '输出',
+      'breakdown.title': '分角色 × 分模型 Token 与成本明细',
+      'breakdown.colRoleModel': '角色 / 模型',
+      'breakdown.colSteps': '步数',
+      'breakdown.colInput': '输入 (未命中 / 命中 / 写入)',
+      'breakdown.colOutput': '输出',
+      'breakdown.colTotal': '总 Token',
+      'breakdown.colHit': '缓存命中率',
+      'breakdown.colCost': '费用',
+      'breakdown.empty': '暂无 Step 遥测记录。',
       'sessions.emptyTitle': '暂无会话记录',
       'sessions.emptyBody': '在任意对话输入框开启编排器后，可在此查看状态切换时间线、交接计划与逐 Step 缓存命中详情。',
       'sessions.search': '搜索会话 ID 或计划摘要…',
@@ -619,19 +647,26 @@ window.__ModuleLoader__.load({
 .dsho-chip:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary)}
 .dsho-chip.active-plan{border-color:color-mix(in srgb,var(--color-blue-500,#3b82f6) 55%,transparent);background:color-mix(in srgb,var(--color-blue-500,#3b82f6) 11%,transparent);color:var(--dsw-alias-label-primary)}
 .dsho-chip.active-exec{border-color:color-mix(in srgb,var(--color-emerald-500,#10b981) 55%,transparent);background:color-mix(in srgb,var(--color-emerald-500,#10b981) 11%,transparent);color:var(--dsw-alias-label-primary)}
+.dsho-chip.active-rev{border-color:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 55%,transparent);background:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 11%,transparent);color:var(--dsw-alias-label-primary)}
 .dsho-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dsw-alias-label-tertiary)}
 .dsho-dot.plan{background:var(--color-blue-500,#3b82f6)}
 .dsho-dot.exec{background:var(--color-emerald-500,#10b981);box-shadow:0 0 0 3px color-mix(in srgb,var(--color-emerald-500,#10b981) 20%,transparent)}
+.dsho-dot.rev{background:var(--color-violet-500,#8b5cf6);box-shadow:0 0 0 3px color-mix(in srgb,var(--color-violet-500,#8b5cf6) 20%,transparent)}
 .dsho-chip.active-plan .dsho-dot{background:var(--color-blue-500,#3b82f6)}
 .dsho-chip.active-exec .dsho-dot{background:var(--color-emerald-500,#10b981)}
+.dsho-chip.active-rev .dsho-dot{background:var(--color-violet-500,#8b5cf6)}
 .dsho-popover{position:fixed;z-index:2200;width:380px;max-width:calc(100vw - 24px);background:var(--dsw-alias-bg-overlay,#1e1e22);border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));border-radius:12px;box-shadow:var(--dsw-shadow-lv3,0 16px 40px rgba(0,0,0,.35));padding:14px;color:var(--dsw-alias-label-primary);font-size:12.5px}
 .dsho-pop-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .dsho-pop-title{font-weight:650;font-size:13px;display:flex;align-items:center;gap:6px}
 .dsho-badge{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;background:color-mix(in srgb,var(--color-neutral-500,#71717a) 15%,transparent);color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .dsho-badge.plan{background:color-mix(in srgb,var(--color-blue-500,#3b82f6) 15%,transparent);color:var(--color-blue-500,#3b82f6)}
 .dsho-badge.exec{background:color-mix(in srgb,var(--color-emerald-500,#10b981) 15%,transparent);color:var(--color-emerald-500,#10b981)}
+.dsho-badge.rev{background:color-mix(in srgb,var(--color-violet-500,#8b5cf6) 15%,transparent);color:var(--color-violet-500,#8b5cf6)}
 .dsho-badge.warn{background:color-mix(in srgb,var(--color-amber-500,#f59e0b) 15%,transparent);color:var(--color-amber-500,#f59e0b)}
 .dsho-badge.bad{background:color-mix(in srgb,var(--color-red-500,#ef4444) 15%,transparent);color:var(--color-red-500,#ef4444)}
+.dsho-role-row td{background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));font-weight:600}
+.dsho-model-indent{padding-left:18px !important}
+.dsho-effort-tag{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:4px;font-size:10px;background:rgba(128,128,128,.16);color:var(--dsw-alias-label-secondary)}
 .dsho-field{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
 .dsho-field label{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary)}
 .dsho-meta-line{font-size:11px;color:var(--dsw-alias-label-tertiary);display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
@@ -741,7 +776,7 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 8, cy: 8, r: 3.5 }))
     }
 
-    function RouteSelector({ label, value, catalog, onChange, t, compact = false }) {
+    function RouteSelector({ label, value, catalog, onChange, t, compact = false, emptyLabel = null }) {
       const providers = catalog?.providers || []
       const currentKey = routeKey(value)
       const selectedModel = useMemo(() => {
@@ -774,7 +809,7 @@ window.__ModuleLoader__.load({
         h('label', null, label),
         h('div', { className: 'dsho-row' },
           h('select', { className: 'dsho-select', value: currentKey, onChange: onModelSelect },
-            h('option', { value: '' }, t('unconfigured')),
+            h('option', { value: '' }, emptyLabel || t('unconfigured')),
             currentKey && !providers.some((p) => p.id === value.provider && p.models.some((m) => m.id === value.model))
               ? h('option', { value: currentKey }, currentKey)
               : null,
@@ -804,7 +839,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function CostComparisonSvg({ plannerOnlyUsd, actualUsd, plannerUsd, executorUsd, t }) {
+    function CostComparisonSvg({ plannerOnlyUsd, actualUsd, plannerUsd, executorUsd, reviewerUsd = 0, t }) {
       const maxVal = Math.max(0.0001, plannerOnlyUsd || 0, actualUsd || 0)
       const labelW = 148
       const barW = 410
@@ -815,6 +850,7 @@ window.__ModuleLoader__.load({
       const wBaseline = plannerOnlyUsd ? Math.max(4, (plannerOnlyUsd / maxVal) * barW) : 0
       const wPlan = actualUsd > 0 ? Math.max(plannerUsd > 0 ? 3 : 0, (plannerUsd / maxVal) * barW) : 0
       const wExec = actualUsd > 0 ? Math.max(executorUsd > 0 ? 3 : 0, (executorUsd / maxVal) * barW) : 0
+      const wRev = actualUsd > 0 ? Math.max(reviewerUsd > 0 ? 3 : 0, (reviewerUsd / maxVal) * barW) : 0
 
       return h('svg', { viewBox: `0 0 ${svgW} ${svgH}`, style: { width: '100%', height: 'auto', display: 'block' } },
         h('text', { x: 0, y: 24, fill: 'currentColor', fontSize: 12, fontWeight: 600 }, t('impact.plannerOnly')),
@@ -826,6 +862,7 @@ window.__ModuleLoader__.load({
         h('rect', { x: labelW, y: 45, width: barW, height: 18, rx: 4, fill: 'rgba(128,128,128,0.12)' }),
         wPlan > 0 && h('rect', { x: labelW, y: 45, width: wPlan, height: 18, rx: 3, fill: '#3b82f6' }),
         wExec > 0 && h('rect', { x: labelW + wPlan, y: 45, width: wExec, height: 18, rx: 3, fill: '#10b981' }),
+        wRev > 0 && h('rect', { x: labelW + wPlan + wExec, y: 45, width: wRev, height: 18, rx: 3, fill: '#8b5cf6' }),
         h('text', { x: labelW + barW + 10, y: 58, fill: 'currentColor', fontSize: 11.5, fontFamily: 'ui-monospace, Menlo, monospace' }, fmtUsd(actualUsd)),
       )
     }
@@ -906,10 +943,10 @@ window.__ModuleLoader__.load({
           const cx = padL + i * colW + (colW - barW) / 2
           const hit = s.cacheHitRate || 0
           const bh = Math.max(4, hit * 50)
-          const fill = s.role === 'planner' ? '#3b82f6' : (s.role === 'executor' ? '#10b981' : '#94a3b8')
+          const fill = s.role === 'planner' ? '#3b82f6' : (s.role === 'executor' ? '#10b981' : (s.role === 'reviewer' ? '#8b5cf6' : '#94a3b8'))
           return h('g', { key: `${s.turn}:${s.step}:${i}` },
             h('rect', { x: cx, y: 56 - bh, width: barW, height: bh, rx: 2, fill, opacity: 0.78 },
-              h('title', null, `T${s.turn}:S${s.step} · ${s.role} (${s.model}) · Cache ${fmtPct(s.cacheHitRate)} · In ${fmtNum(s.billedInput)} · Out ${fmtNum(s.output)} · ${fmtMs(s.durationMs)}`)),
+              h('title', null, `T${s.turn}:S${s.step} · ${s.role} (${s.model}${s.reasoningEffort ? `@${s.reasoningEffort}` : ''}) · Cache ${fmtPct(s.cacheHitRate)} · In ${fmtNum(s.billedInput)} · Out ${fmtNum(s.output)} · ${fmtMs(s.durationMs)}`)),
           )
         }),
         list.length > 1 && h('polyline', {
@@ -917,6 +954,69 @@ window.__ModuleLoader__.load({
         }),
         h('text', { x: padL, y: 70, fill: 'currentColor', opacity: 0.55, fontSize: 9.5, fontFamily: 'ui-monospace, Menlo, monospace' }, 'S1'),
         h('text', { x: svgW - padR, y: 70, textAnchor: 'end', fill: 'currentColor', opacity: 0.55, fontSize: 9.5, fontFamily: 'ui-monospace, Menlo, monospace' }, `S${list.length} (${fmtPct(list[list.length - 1]?.cacheHitRate)})`),
+      )
+    }
+
+    function RoleModelBreakdownTable({ summary, costByRoleModel, costByRole = null, t }) {
+      const roles = [
+        { key: 'planner', label: 'Planner', badge: 'plan' },
+        { key: 'executor', label: 'Executor', badge: 'exec' },
+        { key: 'reviewer', label: 'Reviewer', badge: 'rev' },
+        { key: 'single', label: 'Single', badge: '' },
+      ].filter((r) => (summary?.byRole?.[r.key]?.stepCount || 0) > 0)
+
+      if (roles.length === 0) {
+        return h('p', { className: 'dsho-sub' }, t('breakdown.empty'))
+      }
+
+      const rows = []
+      for (const r of roles) {
+        const rb = summary.byRole[r.key]
+        const models = Object.values(summary.byRoleModel?.[r.key] || {})
+          .sort((a, b) => (b.total - a.total) || String(a.key).localeCompare(String(b.key)))
+        const roleUsd = costByRole?.[r.key]
+          ?? models.reduce((acc, m) => acc + (costByRoleModel?.[r.key]?.[m.key]?.usd || 0), 0)
+        const hasAnyCost = costByRole?.[r.key] != null || models.some((m) => costByRoleModel?.[r.key]?.[m.key]?.usd != null)
+
+        rows.push(h('tr', { key: `role-${r.key}`, className: 'dsho-role-row' },
+          h('td', null, h('span', { className: `dsho-badge ${r.badge}` }, r.label)),
+          h('td', { className: 'num dsho-mono' }, String(rb.stepCount || 0)),
+          h('td', { className: 'num dsho-mono' }, `${fmtNum(rb.uncachedInput || 0)} / ${fmtNum(rb.cacheRead || 0)} / ${fmtNum(rb.cacheWrite || 0)}`),
+          h('td', { className: 'num dsho-mono' }, fmtNum(rb.output || 0)),
+          h('td', { className: 'num dsho-mono' }, fmtNum(rb.total || 0)),
+          h('td', { className: 'num dsho-mono' }, fmtPct(rb.cacheHitRate)),
+          h('td', { className: 'num dsho-mono' }, hasAnyCost ? fmtUsd(roleUsd) : '—'),
+        ))
+
+        for (const m of models) {
+          const mUsd = costByRoleModel?.[r.key]?.[m.key]?.usd
+          rows.push(h('tr', { key: `rm-${r.key}-${m.key}` },
+            h('td', { className: 'dsho-mono dsho-model-indent' },
+              m.key,
+              Array.isArray(m.efforts) && m.efforts.map((ef) => h('span', { key: ef, className: 'dsho-effort-tag' }, ef))),
+            h('td', { className: 'num dsho-mono' }, String(m.stepCount || 0)),
+            h('td', { className: 'num dsho-mono' }, `${fmtNum(m.uncachedInput || 0)} / ${fmtNum(m.cacheRead || 0)} / ${fmtNum(m.cacheWrite || 0)}`),
+            h('td', { className: 'num dsho-mono' }, fmtNum(m.output || 0)),
+            h('td', { className: 'num dsho-mono' }, fmtNum(m.total || 0)),
+            h('td', { className: 'num dsho-mono' }, fmtPct(m.cacheHitRate)),
+            h('td', { className: 'num dsho-mono' }, typeof mUsd === 'number' ? fmtUsd(mUsd) : '—'),
+          ))
+        }
+      }
+
+      return h('div', { className: 'dsho-table-wrap' },
+        h('table', { className: 'dsho-table' },
+          h('thead', null, h('tr', null,
+            h('th', null, t('breakdown.colRoleModel')),
+            h('th', { className: 'num' }, t('breakdown.colSteps')),
+            h('th', { className: 'num' }, t('breakdown.colInput')),
+            h('th', { className: 'num' }, t('breakdown.colOutput')),
+            h('th', { className: 'num' }, t('breakdown.colTotal')),
+            h('th', { className: 'num' }, t('breakdown.colHit')),
+            h('th', { className: 'num' }, t('breakdown.colCost')),
+          )),
+          h('tbody', null, rows),
+        ),
       )
     }
 
@@ -939,7 +1039,11 @@ window.__ModuleLoader__.load({
         { id: 'all', label: t('impact.allRole'), summary: s },
         { id: 'planner', label: `Planner (${s.byRole?.planner?.stepCount || 0})`, summary: s.byRole?.planner },
         { id: 'executor', label: `Executor (${s.byRole?.executor?.stepCount || 0})`, summary: s.byRole?.executor },
+        ...((s.byRole?.reviewer?.stepCount || 0) > 0
+          ? [{ id: 'reviewer', label: `Reviewer (${s.byRole.reviewer.stepCount})`, summary: s.byRole.reviewer }]
+          : []),
       ]
+      const hasAnyReviewerSteps = (s.byRole?.reviewer?.stepCount || 0) > 0 || orchSessions.some((x) => (x.telemetry?.byRole?.reviewer?.stepCount || 0) > 0)
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
         h('div', { className: 'dsho-strip' },
@@ -987,6 +1091,7 @@ window.__ModuleLoader__.load({
             actualUsd: impact.actualUsd,
             plannerUsd: impact.actualByRole?.planner ?? impact.actualUsd,
             executorUsd: impact.actualByRole?.executor ?? 0,
+            reviewerUsd: impact.actualByRole?.reviewer ?? 0,
             t,
           }),
         ),
@@ -997,13 +1102,23 @@ window.__ModuleLoader__.load({
         ),
 
         h('section', { className: 'dsho-card' },
+          h('h3', null, t('breakdown.title')),
+          h(RoleModelBreakdownTable, {
+            summary: s,
+            costByRoleModel: impact.actualByRoleModel,
+            costByRole: impact.actualByRole,
+            t,
+          }),
+        ),
+
+        h('section', { className: 'dsho-card' },
           h('h3', null, t('impact.tableTitle')),
           h('div', { className: 'dsho-table-wrap' },
             h('table', { className: 'dsho-table' },
               h('thead', null, h('tr', null,
                 h('th', null, 'Session'),
                 h('th', null, 'Planner → Executor'),
-                h('th', { className: 'num' }, 'P / E'),
+                h('th', { className: 'num' }, hasAnyReviewerSteps ? 'P / E / R' : 'P / E'),
                 h('th', { className: 'num' }, 'Offload'),
                 h('th', { className: 'num' }, 'Overall / Steady'),
                 h('th', { className: 'num' }, 'Actual'),
@@ -1013,10 +1128,13 @@ window.__ModuleLoader__.load({
               h('tbody', null, orchSessions.map((sess) => {
                 const st = sess.telemetry
                 const sv = sess.savings
+                const stepSplit = hasAnyReviewerSteps
+                  ? `${st.byRole?.planner?.stepCount || 0} / ${st.byRole?.executor?.stepCount || 0} / ${st.byRole?.reviewer?.stepCount || 0}`
+                  : `${st.byRole?.planner?.stepCount || 0} / ${st.byRole?.executor?.stepCount || 0}`
                 return h('tr', { key: sess.sessionId },
                   h('td', { className: 'dsho-mono' }, sess.sessionId.slice(0, 18)),
-                  h('td', { className: 'dsho-mono' }, `${shortModelName(sess.planner) || '—'} → ${shortModelName(sess.executor) || '—'}`),
-                  h('td', { className: 'num dsho-mono' }, `${st.byRole?.planner?.stepCount || 0} / ${st.byRole?.executor?.stepCount || 0}`),
+                  h('td', { className: 'dsho-mono' }, `${shortModelName(sess.planner) || '—'} → ${shortModelName(sess.executor) || '—'}${sess.reviewer ? ` → ${shortModelName(sess.reviewer)}` : ''}`),
+                  h('td', { className: 'num dsho-mono' }, stepSplit),
                   h('td', { className: 'num dsho-mono' }, fmtPct(st.executorOffloadRate)),
                   h('td', { className: 'num dsho-mono' }, `${fmtPct(st.cacheHitRate)} / ${fmtPct(st.executorSteadyHitRate ?? st.cacheHitRate)}`),
                   h('td', { className: 'num dsho-mono' }, sv ? fmtUsd(sv.actualUsd) : '—'),
@@ -1098,7 +1216,7 @@ window.__ModuleLoader__.load({
           ),
           filtered.map((s) => {
             const isSel = activeSession?.sessionId === s.sessionId
-            const dotClass = !s.enabled ? '' : (s.phase === 'executing' ? 'exec' : 'plan')
+            const dotClass = !s.enabled ? '' : (s.phase === 'executing' ? 'exec' : (s.phase === 'reviewing' ? 'rev' : 'plan'))
             return h('button', {
               key: s.sessionId,
               type: 'button',
@@ -1113,7 +1231,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsho-mono', style: { fontSize: 10.5, opacity: 0.65 } }, fmtTime(s.updatedAt)),
             ),
             h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-              `${shortModelName(s.planner) || '—'} → ${shortModelName(s.executor) || '—'}`),
+              `${shortModelName(s.planner) || '—'} → ${shortModelName(s.executor) || '—'}${s.reviewer ? ` → ${shortModelName(s.reviewer)}` : ''}`),
             s.telemetry && h('div', { className: 'dsho-mono', style: { fontSize: 10.5, color: 'var(--dsw-alias-label-tertiary)' } },
               `${s.telemetry.stepCount} ${t('sessions.steps')} · Offload ${fmtPct(s.telemetry.executorOffloadRate)}${s.savings?.savedUsd ? ` · -${fmtUsd(s.savings.savedUsd)}` : ''}`),
             )
@@ -1126,14 +1244,14 @@ window.__ModuleLoader__.load({
               h('div', null,
                 h('div', { className: 'dsho-row', style: { gap: 8, flexWrap: 'wrap' } },
                   h('span', { className: 'dsho-mono', style: { fontWeight: 700, fontSize: 13 } }, activeSession.sessionId),
-                  h('span', { className: `dsho-badge ${activeSession.enabled ? (activeSession.phase === 'executing' ? 'exec' : 'plan') : ''}` },
-                    activeSession.enabled ? (activeSession.phase === 'executing' ? t('executing') : t('planning')) : t('off')),
+                  h('span', { className: `dsho-badge ${activeSession.enabled ? (activeSession.phase === 'executing' ? 'exec' : (activeSession.phase === 'reviewing' ? 'rev' : 'plan')) : ''}` },
+                    activeSession.enabled ? (activeSession.phase === 'executing' ? t('executing') : (activeSession.phase === 'reviewing' ? t('reviewing') : t('planning'))) : t('off')),
                 ),
                 h('div', { className: 'dsho-sub dsho-mono' },
-                  `${routeKey(activeSession.planner) || t('unconfigured')}${activeSession.planner?.reasoningEffort ? `@${activeSession.planner.reasoningEffort}` : ''} → ${routeKey(activeSession.executor) || t('unconfigured')}${activeSession.executor?.reasoningEffort ? `@${activeSession.executor.reasoningEffort}` : ''}`),
+                  `${routeKey(activeSession.planner) || t('unconfigured')}${activeSession.planner?.reasoningEffort ? `@${activeSession.planner.reasoningEffort}` : ''} → ${routeKey(activeSession.executor) || t('unconfigured')}${activeSession.executor?.reasoningEffort ? `@${activeSession.executor.reasoningEffort}` : ''}${activeSession.reviewer ? ` → R: ${routeKey(activeSession.reviewer)}${activeSession.reviewer.reasoningEffort ? `@${activeSession.reviewer.reasoningEffort}` : ''}` : ''}`),
               ),
               h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-                activeSession.phase === 'executing' && h('button', {
+                (activeSession.phase === 'executing' || activeSession.phase === 'reviewing') && h('button', {
                   type: 'button',
                   className: 'dsho-btn sm',
                   onClick: () => void store.forceHandback(activeSession.sessionId),
@@ -1150,7 +1268,9 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dsho-strip-item' },
                 h('span', { className: 'dsho-strip-label' }, t('sessions.steps')),
                 h('span', { className: 'dsho-strip-val' }, String(tel.stepCount || 0)),
-                h('span', { className: 'dsho-strip-sub' }, `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0}`),
+                h('span', { className: 'dsho-strip-sub' }, (tel.byRole?.reviewer?.stepCount || 0) > 0
+                  ? `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0} / R ${tel.byRole.reviewer.stepCount}`
+                  : `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0}`),
               ),
               h('div', { className: 'dsho-strip-item' },
                 h('span', { className: 'dsho-strip-label' }, t('impact.offload')),
@@ -1175,12 +1295,23 @@ window.__ModuleLoader__.load({
               ),
           ),
 
+          tel && h('section', { className: 'dsho-card' },
+            h('h3', null, t('breakdown.title')),
+            h(RoleModelBreakdownTable, {
+              summary: tel,
+              costByRoleModel: sv?.byRoleModel || detail?.cost?.byRoleModel,
+              costByRole: sv?.byRole || detail?.cost?.byRole,
+              t,
+            }),
+          ),
+
           h('section', { className: 'dsho-card' },
             h('h3', null,
               t('sessions.waterfallTitle'),
               detail?.steps?.length > 0 && h('div', { className: 'dsho-legend', style: { margin: 0 } },
                 h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#3b82f6' } }), 'Planner'),
                 h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#10b981' } }), 'Executor'),
+                (tel?.byRole?.reviewer?.stepCount || 0) > 0 && h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#8b5cf6' } }), 'Reviewer'),
               ),
             ),
             detail?.steps?.length > 0
@@ -1459,10 +1590,10 @@ window.__ModuleLoader__.load({
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
 
       const chipClass = ready
-        ? `dsho-chip ${phase === 'executing' ? 'active-exec' : 'active-plan'}`
+        ? `dsho-chip ${phase === 'executing' ? 'active-exec' : (phase === 'reviewing' ? 'active-rev' : 'active-plan')}`
         : 'dsho-chip'
       const chipLabel = ready
-        ? `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}`
+        ? `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}${eff.reviewer ? ` → ${shortModelName(eff.reviewer)}` : ''}`
         : t('panel')
 
       const popover = open && createPortal
@@ -1477,10 +1608,12 @@ window.__ModuleLoader__.load({
               h(OrchestratorIcon, { size: 15 }),
               h('span', null, t('panel')),
             ),
-            ready && h('span', { className: `dsho-badge ${phase === 'executing' ? 'exec' : 'plan'}` },
+            ready && h('span', { className: `dsho-badge ${phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')}` },
               phase === 'executing'
                 ? `${t('executing')} · ${shortModelName(eff.executor)}${eff.reviewEverySteps > 0 ? ` (${sess?.executorStepsSinceReview || 0}/${eff.reviewEverySteps})` : ''}`
-                : `${t('planning')} · ${shortModelName(eff.planner)}`),
+                : (phase === 'reviewing'
+                  ? `${t('reviewing')} · ${shortModelName(eff.reviewer || eff.planner)}`
+                  : `${t('planning')} · ${shortModelName(eff.planner)}`)),
           ),
           h('label', { className: 'dsho-switch', style: { marginBottom: 8 } },
             h('span', null, t('enableSession')),
@@ -1504,6 +1637,16 @@ window.__ModuleLoader__.load({
             t,
             onChange: (route) => void store.updateSession(sessionId, { executor: route }),
           }),
+          h(RouteSelector, {
+            label: t('reviewer'),
+            value: eff.reviewer || null,
+            catalog: snap.catalog,
+            emptyLabel: t('reviewer.sameAsPlanner'),
+            t,
+            onChange: (route) => void store.updateSession(sessionId, { reviewer: route }),
+          }),
+          eff.finalReview === 'off' && eff.reviewer && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' } },
+            t('reviewer.offHint')),
           h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 4, gap: 6, flexWrap: 'wrap' } },
             h('button', {
               type: 'button',
@@ -1523,6 +1666,7 @@ window.__ModuleLoader__.load({
               onClick: () => void store.updateGlobal({
                 planner: eff.planner,
                 executor: eff.executor,
+                reviewer: eff.reviewer ?? null,
                 reviewEverySteps: eff.reviewEverySteps,
                 finalReview: eff.finalReview,
                 enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
@@ -1571,7 +1715,7 @@ window.__ModuleLoader__.load({
             }),
           ),
           h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 10 } },
-            phase === 'executing' && h('button', {
+            (phase === 'executing' || phase === 'reviewing') && h('button', {
               type: 'button',
               className: 'dsho-btn sm',
               onClick: () => void store.forceHandback(sessionId),
@@ -1715,6 +1859,23 @@ window.__ModuleLoader__.load({
                   t,
                   onChange: (route) => void store.updateGlobal({ executor: route }, t('saved.global')),
                 }),
+                h(RouteSelector, {
+                  label: t('reviewer'),
+                  value: g.reviewer || null,
+                  catalog: snap.catalog,
+                  emptyLabel: t('reviewer.sameAsPlanner'),
+                  t,
+                  onChange: (route) => void store.updateGlobal({ reviewer: route }, t('saved.global')),
+                }),
+                h('p', {
+                  className: 'dsho-sub',
+                  style: {
+                    fontSize: 11,
+                    marginTop: -4,
+                    marginBottom: 10,
+                    color: g.finalReview === 'off' ? 'var(--color-amber-500,#f59e0b)' : undefined,
+                  },
+                }, g.finalReview === 'off' ? t('reviewer.offHint') : t('reviewer.hint')),
                 h(PairEconomicsBadge, { planner: g.planner, executor: g.executor, catalog: snap.catalog, t }),
                 h('div', { className: 'dsho-row', style: { marginTop: 8, flexWrap: 'wrap' } },
                   h('button', {

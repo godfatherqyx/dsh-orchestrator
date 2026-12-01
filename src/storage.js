@@ -58,6 +58,7 @@ function normalizeGlobal(raw) {
     defaultEnabled: typeof g.defaultEnabled === 'boolean' ? g.defaultEnabled : DEFAULT_GLOBAL_CONFIG.defaultEnabled,
     planner: normalizeRoute(g.planner),
     executor: normalizeRoute(g.executor),
+    reviewer: normalizeRoute(g.reviewer),
     reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
     finalReview: normalizeFinalReview(g.finalReview, DEFAULT_GLOBAL_CONFIG.finalReview),
     requireUserApproval: typeof g.requireUserApproval === 'boolean' ? g.requireUserApproval : DEFAULT_GLOBAL_CONFIG.requireUserApproval,
@@ -105,6 +106,7 @@ function normalizeSession(raw) {
   if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled
   if (raw.planner !== undefined) base.planner = raw.planner === null ? null : normalizeRoute(raw.planner)
   if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
+  if (raw.reviewer !== undefined) base.reviewer = raw.reviewer === null ? null : normalizeRoute(raw.reviewer)
   if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
   if (raw.finalReview !== undefined && raw.finalReview !== null) {
     const fr = normalizeFinalReview(raw.finalReview, null)
@@ -116,7 +118,7 @@ function normalizeSession(raw) {
   if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
   if (raw.compactBeforePlannerTokens !== undefined) base.compactBeforePlannerTokens = normalizeCompactThreshold(raw.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
   if (raw.failoverConsecutiveErrors !== undefined) base.failoverConsecutiveErrors = normalizePositiveInt(raw.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
-  base.phase = raw.phase === 'executing' ? 'executing' : 'planning'
+  base.phase = raw.phase === 'executing' || raw.phase === 'reviewing' ? raw.phase : 'planning'
   base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
   base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
   base.executorStepsSinceReview = normalizePositiveInt(raw.executorStepsSinceReview, 0, 0, 10000)
@@ -140,6 +142,7 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     enabled: session && typeof session.enabled === 'boolean' ? session.enabled : globalCfg.defaultEnabled,
     planner: session && session.planner !== undefined ? session.planner : globalCfg.planner,
     executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
+    reviewer: session && session.reviewer !== undefined ? session.reviewer : globalCfg.reviewer,
     reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
     finalReview: session && session.finalReview !== undefined ? normalizeFinalReview(session.finalReview, globalCfg.finalReview) : globalCfg.finalReview,
     requireUserApproval: session && typeof session.requireUserApproval === 'boolean' ? session.requireUserApproval : globalCfg.requireUserApproval,
@@ -270,6 +273,14 @@ export class OrchestratorStore {
       })
       if (executor) g.executor = executor
     }
+    if (force || g.reviewer === null) {
+      const reviewer = normalizeRoute({
+        provider: config.reviewerProvider,
+        model: config.reviewerModel,
+        reasoningEffort: config.reviewerReasoningEffort,
+      })
+      if (reviewer) g.reviewer = reviewer
+    }
     if (typeof config.defaultEnabled === 'boolean' && (force || !this._hasExplicitPersistedGlobal())) {
       g.defaultEnabled = config.defaultEnabled
     }
@@ -352,6 +363,7 @@ export class OrchestratorStore {
     if (typeof patch.defaultEnabled === 'boolean') g.defaultEnabled = patch.defaultEnabled
     if (patch.planner !== undefined) g.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
     if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    if (patch.reviewer !== undefined) g.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
     if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
     if (patch.finalReview !== undefined) g.finalReview = normalizeFinalReview(patch.finalReview, g.finalReview)
     if (typeof patch.requireUserApproval === 'boolean') g.requireUserApproval = patch.requireUserApproval
@@ -378,6 +390,10 @@ export class OrchestratorStore {
     if ('executor' in patch) {
       if (patch.executor === undefined) delete s.executor
       else s.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    }
+    if ('reviewer' in patch) {
+      if (patch.reviewer === undefined) delete s.reviewer
+      else s.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
     }
     if ('reviewEverySteps' in patch) {
       if (patch.reviewEverySteps === undefined || patch.reviewEverySteps === null) delete s.reviewEverySteps
@@ -424,6 +440,7 @@ export class OrchestratorStore {
     delete s.enabled
     delete s.planner
     delete s.executor
+    delete s.reviewer
     // Derived from SESSION_OVERRIDABLE_KEYS so newly added policy fields cannot
     // be forgotten here (compactBeforePlannerTokens/failover used to leak).
     for (const key of SESSION_OVERRIDABLE_KEYS) delete s[key]

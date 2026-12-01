@@ -1,4 +1,5 @@
 import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
+import { calculateStepsCost } from './pricing.js'
 
 /** Tokenize command arguments supporting single/double quoted strings. */
 function splitArgs(raw) {
@@ -20,6 +21,7 @@ function renderStatus(controller, sessionId) {
     `- Phase: ${s?.phase || 'planning'}`,
     `- Planner: ${formatRoute(eff.planner)}`,
     `- Executor: ${formatRoute(eff.executor)}`,
+    `- Reviewer: ${eff.reviewer ? formatRoute(eff.reviewer) : 'same as Planner'}${eff.reviewer && eff.finalReview === 'off' ? ' (inactive while final-review is off)' : ''}`,
     `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
     `- Final review: ${eff.finalReview}`,
     `- Pre-return compact: ${eff.compactBeforePlannerTokens > 0 ? `>= ${Math.round(eff.compactBeforePlannerTokens / 1000)}K on Executor` : 'off'}`,
@@ -42,7 +44,9 @@ function renderHelp() {
     '  on | off                           Enable or disable for this session',
     '  planner <provider/model|model> [effort] [--custom]  Set high-tier Planner model',
     '  executor <provider/model|model> [effort] [--custom] Set low-tier Executor model',
+    '  reviewer <provider/model|planner|off> [effort] [--custom] Optional dedicated Final Review model',
     '  pair <planner> <executor> [--custom] Set both for this session; --custom allows unknown IDs',
+    '  usage                              Show per-role & per-model token/cost breakdown for this session',
     '  models                             List all available models across DSH providers',
     '  review <N|off>                     Review after every N executor steps',
     '  final-review <smart|always|off>   Control final review when Executor finishes',
@@ -54,8 +58,41 @@ function renderHelp() {
   ].join('\n')
 }
 
+function fmtTokensShort(n) {
+  if (!n || n < 1000) return String(n || 0)
+  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}K`
+  return `${(n / 1_000_000).toFixed(2)}M`
+}
+
+function renderUsage(sessionTel, overrides) {
+  if (!sessionTel || !Array.isArray(sessionTel.steps) || sessionTel.steps.length === 0) {
+    return 'No step telemetry recorded yet for this session.'
+  }
+  const sum = sessionTel.summary
+  const cost = calculateStepsCost(sessionTel.steps, overrides)
+  const lines = [
+    `Session usage: ${sum.stepCount} step(s), ${fmtTokensShort(sum.total)} tokens, $${cost.totalUsd.toFixed(4)}`,
+  ]
+  const roleLabels = { planner: 'Planner', executor: 'Executor', reviewer: 'Reviewer', single: 'Single' }
+  for (const roleKey of ['planner', 'executor', 'reviewer', 'single']) {
+    const rb = sum.byRole?.[roleKey]
+    if (!rb || rb.stepCount === 0) continue
+    const roleUsd = cost.byRole?.[roleKey] || 0
+    const hit = rb.cacheHitRate != null ? `${(rb.cacheHitRate * 100).toFixed(1)}% hit` : '—'
+    lines.push(`\n[${roleLabels[roleKey]}] ${rb.stepCount} step(s) · ${fmtTokensShort(rb.total)} tok · ${hit} · $${roleUsd.toFixed(4)}`)
+    const models = Object.values(sum.byRoleModel?.[roleKey] || {}).sort((a, b) => (b.total - a.total) || a.key.localeCompare(b.key))
+    for (const m of models) {
+      const mUsd = cost.byRoleModel?.[roleKey]?.[m.key]?.usd ?? 0
+      const mHit = m.cacheHitRate != null ? `${(m.cacheHitRate * 100).toFixed(1)}%` : '—'
+      const effStr = m.efforts?.length ? ` [${m.efforts.join(', ')}]` : ''
+      lines.push(`  - ${m.key}${effStr}: ${m.stepCount}s · total ${fmtTokensShort(m.total)} (unc ${fmtTokensShort(m.uncachedInput)} / cr ${fmtTokensShort(m.cacheRead)} / cw ${fmtTokensShort(m.cacheWrite)} / out ${fmtTokensShort(m.output)}) · hit ${mHit} · $${mUsd.toFixed(4)}`)
+    }
+  }
+  return lines.join('\n')
+}
+
 /** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
-export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm }) {
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry }) {
   const sessionId = agent?.id
   if (!sessionId) {
     return { kind: 'error', text: 'No active session.' }
@@ -124,7 +161,12 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return { kind: 'success', text: lines.join('\n') }
   }
 
-  if (sub === 'planner' || sub === 'executor' || (sub === 'set' && (tokens[1] === 'planner' || tokens[1] === 'executor'))) {
+  if (sub === 'usage') {
+    const sessionTel = telemetry?.getSessionTelemetry?.(sessionId) || null
+    return { kind: 'success', text: renderUsage(sessionTel, store.getPricingOverrides()) }
+  }
+
+  if (sub === 'planner' || sub === 'executor' || sub === 'reviewer' || (sub === 'set' && (tokens[1] === 'planner' || tokens[1] === 'executor' || tokens[1] === 'reviewer'))) {
     const role = sub === 'set' ? tokens[1].toLowerCase() : sub
     const argStart = sub === 'set' ? 2 : 1
     const filtered = tokens.filter((t) => t !== '--custom')
@@ -132,7 +174,12 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const rawEffort = filtered[argStart + 1]
     const customOk = tokens.includes('--custom')
     if (!rawModel) {
-      return { kind: 'error', text: `Usage: /orchestrator ${role} <provider/model|model> [reasoningEffort]` }
+      return { kind: 'error', text: `Usage: /orchestrator ${role} <provider/model|model${role === 'reviewer' ? '|planner|off' : ''}> [reasoningEffort]` }
+    }
+    if (role === 'reviewer' && ['planner', 'clear', 'off', 'none', 'same'].includes(rawModel.toLowerCase())) {
+      store.updateSession(sessionId, { reviewer: null })
+      controller.syncAgentModelForPhase(agent)
+      return { kind: 'success', text: 'Reviewer cleared (final review will use Planner).' }
     }
     const catalog = await fetchModelCatalog(llm)
     const parsed = parseRouteInput(rawModel, catalog, rawEffort, { requireCustom: !customOk, allowLiveProvider: true })
@@ -140,13 +187,14 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     let avail = validateRouteAvailable(llm, parsed.route, catalog)
     if (!avail.ok) return { kind: 'error', text: avail.error }
     // Only a live-confirmed catalog model is used without explicit consent.
+    const roleTitle = role === 'planner' ? 'Planner' : (role === 'executor' ? 'Executor' : 'Reviewer')
     if (!customOk && (avail.status === 'custom' || avail.status === 'unverified')) {
       const want = parsed.route.provider && parsed.route.model
         ? `${parsed.route.provider}/${parsed.route.model}`
         : (parsed.route.model || '')
       return {
         kind: 'error',
-        text: `${role === 'planner' ? 'Planner' : 'Executor'} ${want} is ${avail.status}. Re-run with --custom to use it explicitly.`,
+        text: `${roleTitle} ${want} is ${avail.status}. Re-run with --custom to use it explicitly.`,
       }
     }
     const routeNote = avail.status === 'custom' || avail.status === 'unverified'
@@ -155,9 +203,12 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
 
     store.updateSession(sessionId, { [role]: parsed.route })
     controller.syncAgentModelForPhase(agent)
+    const inactiveHint = role === 'reviewer' && store.getEffective(sessionId).finalReview === 'off'
+      ? ' (Note: final-review is currently off; enable smart or always for Reviewer to run.)'
+      : ''
     return {
       kind: 'success',
-      text: `${role === 'planner' ? 'Planner' : 'Executor'} set to ${formatRoute(parsed.route)}${routeNote}.`,
+      text: `${roleTitle} set to ${formatRoute(parsed.route)}${routeNote}.${inactiveHint}`,
     }
   }
 

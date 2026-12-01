@@ -57,9 +57,10 @@ flowchart LR
   <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
 </p>
 
-- **双模型、思考强度与价差回本测算**：分别为 **Planner** 和 **Executor** 选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
+- **双模型 / 可选独立终审模型、思考强度与价差回本测算**：分别为 **Planner**、**Executor** 以及可选的 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
 - **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
 - **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
+- **分角色 × 分模型 Token 与成本明细**：Impact 与 Sessions 详情页（以及 `/orchestrator usage`）均按 `Planner / Executor / Reviewer` 展开每个实际使用模型的步数、输入构成（未命中/读缓存/写缓存）、输出、命中率与费用。
 
 ---
 

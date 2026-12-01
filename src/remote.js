@@ -7,7 +7,7 @@
  * injected explicitly; no `ctx` or host service is imported.
  */
 import { classifyRoute, fetchModelCatalog, suggestDefaultPair } from './catalog.js'
-import { attachCatalogPricing, calculateOrchestratorSavings } from './pricing.js'
+import { attachCatalogPricing, calculateOrchestratorSavings, calculateStepsCost } from './pricing.js'
 import { analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from './telemetry.js'
 import { normalizeRoute } from './storage.js'
 
@@ -32,6 +32,7 @@ export function createOrchestratorRemote({
     let totalActualUsd = 0
     let totalActualPlannerUsd = 0
     let totalActualExecutorUsd = 0
+    let totalActualReviewerUsd = 0
     let totalPlannerOnlyUsd = 0
     let totalSavedUsd = 0
     let totalSwitchTaxUsd = 0
@@ -54,7 +55,7 @@ export function createOrchestratorRemote({
     const sessions = rawSessions.map((s) => {
       const tel = telMap.get(s.sessionId) || null
       const steps = telemetry.data.sessions?.[s.sessionId]?.steps || []
-      const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0)))
+      const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || (tel && (tel.byRole.planner.stepCount > 0 || tel.byRole.executor.stepCount > 0 || (tel.byRole.reviewer?.stepCount || 0) > 0)))
       const savings = steps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
       const cacheMetrics = steps.length > 0 ? analyzeCacheTelemetry(steps) : null
 
@@ -83,6 +84,7 @@ export function createOrchestratorRemote({
           totalActualUsd += savings.actualUsd
           totalActualPlannerUsd += savings.byRole?.planner || 0
           totalActualExecutorUsd += savings.byRole?.executor || 0
+          totalActualReviewerUsd += savings.byRole?.reviewer || 0
           totalSwitchTaxUsd += savings.switchTaxUsd || 0
           for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
           if (typeof savings.plannerOnlyUsd === 'number') {
@@ -116,6 +118,7 @@ export function createOrchestratorRemote({
     })
 
     const impactSummary = summarizeSteps(orchestratedSteps)
+    const impactCost = calculateStepsCost(orchestratedSteps, overrides)
     const firstPassRate = totalCompletedTurns > 0 ? totalFirstPassTurns / totalCompletedTurns : null
     const impact = {
       sessionCount: orchestratedCount,
@@ -135,7 +138,8 @@ export function createOrchestratorRemote({
       lowFirstPassWarning: totalCompletedTurns >= 3 && firstPassRate !== null && firstPassRate < 0.70,
       stepOffloadRate: impactSummary.stepCount > 0 ? impactSummary.byRole.executor.stepCount / impactSummary.stepCount : null,
       actualUsd: totalActualUsd,
-      actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd },
+      actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd, reviewer: totalActualReviewerUsd },
+      actualByRoleModel: impactCost.byRoleModel,
       plannerOnlyUsd: pricedSessionCount > 0 ? totalPlannerOnlyUsd : null,
       savedUsd: pricedSessionCount > 0 ? totalSavedUsd : null,
       savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
@@ -162,6 +166,7 @@ export function createOrchestratorRemote({
       routeStatus: {
         planner: statusFor(g.planner),
         executor: statusFor(g.executor),
+        reviewer: statusFor(g.reviewer),
       },
       catalogAvailable: Array.isArray(raw?.providers) && raw.providers.length > 0,
     }
@@ -183,11 +188,11 @@ export function createOrchestratorRemote({
 
   async function validateRoutePatch(patch, current) {
     if (!patch || typeof patch !== 'object') return { ok: true }
-    const needsCatalog = ['planner', 'executor'].some((role) => patch[role])
+    const needsCatalog = ['planner', 'executor', 'reviewer'].some((role) => patch[role])
     let catalog = null
     if (needsCatalog) catalog = (await getCatalog(false)) // fresh/TTL catalog for writes
     const normalized = {}
-    for (const role of ['planner', 'executor']) {
+    for (const role of ['planner', 'executor', 'reviewer']) {
       if (!patch[role]) continue
       const r = normalizeRoute(patch[role])
       if (!r) return { ok: false, error: `Invalid ${role} route.` }
@@ -238,7 +243,7 @@ export function createOrchestratorRemote({
     store.updateSession(sessionId, effectivePatch)
     await store.flush()
     const agent = getAgent(sessionId)
-    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor)) {
+    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'reviewer' in (effectivePatch || {}))) {
       syncAgentModelForPhase(agent)
     }
     return { ok: true, ...(await getState(sessionId)) }
@@ -264,9 +269,11 @@ export function createOrchestratorRemote({
     const sessionTel = sessionId ? telemetry.getSessionTelemetry(sessionId) : null
     if (sessionTel && sessionTel.steps.length > 0) {
       const eff = store.getEffective(sessionId)
+      const overrides = store.getPricingOverrides()
       sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
+      sessionTel.cost = calculateStepsCost(sessionTel.steps, overrides)
       sessionTel.savings = eff?.planner
-        ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, store.getPricingOverrides())
+        ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, overrides)
         : null
     }
     return { session: sessionTel, sessions: telemetry.listSessionSummaries() }

@@ -48,6 +48,9 @@ export const HOST_FIELDS = Object.freeze([
   { key: 'executorProvider', kind: 'string', doc: 'Host-config fallback Executor provider.' },
   { key: 'executorModel', kind: 'string', doc: 'Host-config fallback Executor model.' },
   { key: 'executorReasoningEffort', kind: 'string', doc: 'Host-config fallback Executor reasoning effort.' },
+  { key: 'reviewerProvider', kind: 'string', doc: 'Host-config fallback Reviewer provider.' },
+  { key: 'reviewerModel', kind: 'string', doc: 'Host-config fallback Reviewer model.' },
+  { key: 'reviewerReasoningEffort', kind: 'string', doc: 'Host-config fallback Reviewer reasoning effort.' },
   { key: 'overridePersisted', kind: 'boolean', defaultValue: false, doc: 'Let host config override persisted global settings.' },
   { key: 'storageDir', kind: 'string', doc: 'Override the JSON storage directory (defaults to $DSH_HOME/storages/dsh-orchestrator).' },
 ])
@@ -57,7 +60,7 @@ export const SESSION_OVERRIDABLE_KEYS = Object.freeze(POLICY_FIELDS.filter((f) =
 
 /** Default global policy object derived from POLICY_FIELDS. */
 export function defaultGlobalConfig() {
-  const out = { planner: null, executor: null }
+  const out = { planner: null, executor: null, reviewer: null }
   for (const field of POLICY_FIELDS) out[field.key] = field.defaultValue
   return Object.freeze(out)
 }

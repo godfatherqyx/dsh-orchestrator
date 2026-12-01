@@ -57,9 +57,10 @@ flowchart LR
   <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
 </p>
 
-- **Per-Role Models, Thinking Effort & Pair Economics**: Independently configure **Planner** and **Executor** models + **Thinking Efforts**, with live **price-gap ratio and 100K-context break-even step estimates** (warning automatically when `<3×` on metered APIs).
+- **Per-Role Models (incl. Optional Reviewer), Thinking Effort & Pair Economics**: Independently configure **Planner**, **Executor**, and an optional dedicated **Reviewer** (used only for Final Review; defaults to Planner when unset) with **Thinking Efforts**, plus live **price-gap ratio and 100K-context break-even step estimates** (warning automatically when `<3×` on metered APIs).
 - **Composer Quick Popover**: Toggle orchestration, swap models, or adjust thinking effort for the active conversation directly from the **Orchestrator** chip in the chat input bar.
 - **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), smart final review (`finalReview: smart / always / off`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApproval`).
+- **Per-Role × Per-Model Token & Cost Breakdown**: Both Impact and Sessions & Timeline (plus `/orchestrator usage`) break down steps, input composition (uncached / cache read / cache write), output, hit rate, and spend per model within each role (`Planner / Executor / Reviewer`).
 
 ---
 

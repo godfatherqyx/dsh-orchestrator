@@ -484,20 +484,23 @@ export function calculateStepCost(step, pricing) {
 export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}) {
   const list = Array.isArray(steps) ? steps : []
   let totalUsd = 0
-  const byRole = { planner: 0, executor: 0, single: 0 }
+  const byRole = { planner: 0, executor: 0, reviewer: 0, single: 0 }
   const byModel = {}
+  const byRoleModel = { planner: {}, executor: {}, reviewer: {}, single: {} }
   const unpricedSet = new Set()
+  const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
 
   for (const s of list) {
     const provider = String(s?.provider || '').trim()
     const model = String(s?.model || '').trim()
-    const key = provider && model ? `${provider}/${model}` : (model || provider || 'unknown')
+    const rawKey = provider && model ? `${provider}/${model}` : (model || provider || 'unknown')
+    const key = unsafe.has(rawKey) ? 'unknown' : rawKey
     const pricing = resolveModelPricing(provider, model, overrides, runtimeCostsByKey[key] || null)
     if (!pricing.matched && key !== 'unknown') unpricedSet.add(key)
 
     const usd = calculateStepCost(s, pricing)
     totalUsd += usd
-    const role = s?.role === 'planner' || s?.role === 'executor' ? s.role : 'single'
+    const role = s?.role === 'planner' || s?.role === 'executor' || s?.role === 'reviewer' ? s.role : 'single'
     byRole[role] += usd
 
     if (!byModel[key]) {
@@ -512,12 +515,26 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
     }
     byModel[key].usd += usd
     byModel[key].stepCount += 1
+
+    if (!byRoleModel[role][key]) {
+      byRoleModel[role][key] = {
+        key,
+        provider,
+        model,
+        usd: 0,
+        stepCount: 0,
+        pricing,
+      }
+    }
+    byRoleModel[role][key].usd += usd
+    byRoleModel[role][key].stepCount += 1
   }
 
   return {
     totalUsd,
     byRole,
     byModel,
+    byRoleModel,
     unpricedModels: [...unpricedSet],
   }
 }
@@ -557,6 +574,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
       steadyHitEstimated: null,
       byRole: actual.byRole,
       byModel: actual.byModel,
+      byRoleModel: actual.byRoleModel,
       unpricedModels: actual.unpricedModels,
     }
   }

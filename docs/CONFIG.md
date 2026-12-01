@@ -10,7 +10,7 @@ Every key can be overridden per session from the composer pill; the "Global defa
 |---|---|---|---|---|
 | `defaultEnabled` | `false` | boolean | no | Enable orchestration in new sessions by default. |
 | `reviewEverySteps` | `0` | 0–100 | yes | Periodic Planner checkpoint every N Executor steps; `0` = event-driven (recommended). |
-| `finalReview` | `'smart'` | `smart` / `always` / `off` (legacy booleans accepted) | yes | Final Planner review policy. `smart` triggers on handbacks, tool errors, or multi-handoff turns. |
+| `finalReview` | `'smart'` | `smart` / `always` / `off` (legacy booleans accepted) | yes | Final review policy. `smart` triggers on handbacks, tool errors, or multi-handoff turns; uses the dedicated `reviewer` route if set, otherwise Planner. |
 | `requireUserApproval` | `false` | boolean | yes | Ask for user approval before a handoff to the Executor. |
 | `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning. |
 | `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning, including read-only ones. |
@@ -26,6 +26,7 @@ These come from `cordis.patch.yml` / schemastery config and are not persisted po
 |---|---|
 | `plannerProvider`, `plannerModel`, `plannerReasoningEffort` | Fallback Planner route. |
 | `executorProvider`, `executorModel`, `executorReasoningEffort` | Fallback Executor route. |
+| `reviewerProvider`, `reviewerModel`, `reviewerReasoningEffort` | Optional fallback Reviewer route for Final Review (defaults to Planner when unset). |
 | `overridePersisted` | When true, host config overrides persisted global settings at startup. |
 | `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |
 

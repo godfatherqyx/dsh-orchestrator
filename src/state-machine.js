@@ -22,13 +22,14 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30 }) {
+  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.logger = logger || console
     this.planNudgeAfterSteps = planNudgeAfterSteps
     this.executorNudgeAfterSteps = executorNudgeAfterSteps
+    this.maxFinalReviewRounds = maxFinalReviewRounds
     this.runtime = new Map()
     this._agents = new Map()
   }
@@ -55,6 +56,8 @@ export class OrchestratorController {
         turnOutcomeRecorded: false,
         lastBilledInput: 0,
         compactedBeforeReturn: false,
+        compactedBeforeFinalReview: false,
+        reviewRoundsInTurn: 0,
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
         // Monotonic per-session user-turn counter. An approval obtained before a
@@ -80,14 +83,15 @@ export class OrchestratorController {
   reconcileColdRestart() {
     let reconciled = 0
     for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
-      if (!state || state.phase !== 'executing') continue
+      if (!state || (state.phase !== 'executing' && state.phase !== 'reviewing')) continue
+      const prevPhase = state.phase
       state.phase = 'planning'
       state.executorStepsSinceReview = 0
       state.handoffsInTurn = 0
       state.updatedAt = Date.now()
       this.store.pushHistory(sessionId, {
         type: 'cold_restart',
-        fromModel: '(executor)',
+        fromModel: prevPhase === 'reviewing' ? '(reviewer)' : '(executor)',
         toModel: '(planner)',
         summary: 'Cold restart: resumed in Planning phase (runtime counters were not persisted)',
       })
@@ -128,6 +132,7 @@ export class OrchestratorController {
         phase: s.phase,
         planner: effective.planner,
         executor: effective.executor,
+        reviewer: effective.reviewer || null,
         activePlanSummary: s.activePlanSummary,
         activePlan: s.activePlan,
         finalReview: effective.finalReview,
@@ -161,7 +166,9 @@ export class OrchestratorController {
     const effective = this.store.getEffective(agent.id)
     if (!this.isReady(effective)) return false
     const state = this.store.ensureSession(agent.id)
-    const target = state.phase === 'executing' ? effective.executor : effective.planner
+    const target = state.phase === 'executing'
+      ? effective.executor
+      : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)
     const sel = toModelSelection(target)
     if (!sel) return false
     const avail = validateRouteAvailable(this.llm, target)
@@ -225,6 +232,8 @@ export class OrchestratorController {
     rt.hadExecutedInTurn = false
     rt.turnOutcomeRecorded = false
     rt.compactedBeforeReturn = false
+    rt.compactedBeforeFinalReview = false
+    rt.reviewRoundsInTurn = 0
     // Evidence belongs to one execution attempt; a new user turn starts over.
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
 
@@ -304,6 +313,10 @@ export class OrchestratorController {
         })
         return { ...decision, messages: [...decision.messages, msg] }
       }
+      return decision
+    }
+
+    if (state.phase === 'reviewing') {
       return decision
     }
 
@@ -536,8 +549,54 @@ export class OrchestratorController {
     rt.scheduledReviewAfterStep = null
 
     const plannerSel = toModelSelection(effective.planner)
-    const plannerAvailable = plannerSel && validateRouteAvailable(this.llm, effective.planner).ok
+    const plannerAvailable = Boolean(plannerSel && validateRouteAvailable(this.llm, effective.planner).ok)
+    const reviewerRoute = effective.reviewer || null
+    const reviewerSel = reviewerRoute ? toModelSelection(reviewerRoute) : null
+    const reviewerAvail = reviewerRoute ? validateRouteAvailable(this.llm, reviewerRoute) : { ok: false }
+    const useDedicatedReviewer = Boolean(reviewerRoute && reviewerSel && reviewerAvail.ok)
+    if (reviewerRoute && !useDedicatedReviewer) {
+      this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer unavailable (%s), falling back to Planner', reviewerAvail.error || 'unknown')
+    }
     const shouldReview = this._shouldRunFinalReview(effective, state, rt)
+
+    const enterFinalReview = (wasCompacted) => {
+      const targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
+      const targetSel = useDedicatedReviewer ? reviewerSel : plannerSel
+      state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
+      if (useDedicatedReviewer) rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
+      rt.activeReviewKind = 'final_review'
+      rt.compactedBeforeFinalReview = false
+      this.store.pushHistory(sessionId, {
+        type: 'final_review',
+        fromModel: formatRoute(effective.executor),
+        toModel: formatRoute(targetRoute),
+        summary: state.activePlanSummary || 'Final review',
+      })
+      this.store.scheduleSave()
+      agent.model.select(targetSel)
+      agent.steer(buildReviewNotice('final_review', {
+        executor: formatRoute(effective.executor),
+        reviewer: useDedicatedReviewer ? formatRoute(reviewerRoute) : undefined,
+        dedicatedReviewer: useDedicatedReviewer,
+        compacted: Boolean(wasCompacted),
+        planSummary: state.activePlanSummary,
+        verification: rt.verifyEvidence,
+      }))
+    }
+
+    // Dedicated Reviewer finished reviewing without calling handoff -> return cleanly to Planning.
+    if (state.phase === 'reviewing') {
+      state.phase = 'planning'
+      state.updatedAt = Date.now()
+      rt.activeReviewKind = null
+      rt.reviewRoundsInTurn = 0
+      rt.compactedBeforeFinalReview = false
+      if (plannerAvailable) {
+        agent.model.select(plannerSel)
+      }
+      this.store.scheduleSave()
+      return
+    }
 
     // Edge case: if scheduled checkpoint flipped phase to 'planning' at the very end of the turn
     // (Executor's final text step hit reviewEverySteps), consume the stale scheduled pendingReview.
@@ -549,23 +608,13 @@ export class OrchestratorController {
         rt.toolErrorsInTurn = 0
         rt.consecutiveToolErrors = 0
         rt.hadAutoFailoverInTurn = false
-        if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
-          rt.activeReviewKind = 'final_review'
-          this.store.pushHistory(sessionId, {
-            type: 'final_review',
-            fromModel: formatRoute(effective.executor),
-            toModel: formatRoute(effective.planner),
-            summary: state.activePlanSummary || 'Final review',
-          })
-          this.store.scheduleSave()
-          agent.model.select(plannerSel)
-          agent.steer(buildReviewNotice('final_review', {
-            executor: formatRoute(effective.executor),
-            planSummary: state.activePlanSummary,
-            verification: rt.verifyEvidence,
-          }))
+        const withinReviewCap = !useDedicatedReviewer || (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
+        const targetOk = useDedicatedReviewer || plannerAvailable
+        if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
+          enterFinalReview(false)
         } else {
           rt.activeReviewKind = null
+          rt.reviewRoundsInTurn = 0
           this.store.scheduleSave()
         }
       } else {
@@ -578,21 +627,26 @@ export class OrchestratorController {
     const compactThreshold = effective.compactBeforePlannerTokens || 0
     if (compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold) {
       rt.compactedBeforeReturn = true
+      rt.compactedBeforeFinalReview = true
+      const compactTarget = (shouldReview && useDedicatedReviewer) ? reviewerRoute : effective.planner
+      const compactTargetLabel = formatRoute(compactTarget)
       this.store.pushHistory(sessionId, {
         type: 'pre_return_compact',
         fromModel: formatRoute(effective.executor),
         toModel: formatRoute(effective.executor),
-        summary: `Compact ~${Math.round(rt.lastBilledInput / 1000)}K before Planner`,
+        summary: `Compact ~${Math.round(rt.lastBilledInput / 1000)}K before ${compactTargetLabel}`,
       })
       this.store.scheduleSave()
       agent.steer(buildPreReturnCompactNotice({
         tokens: rt.lastBilledInput,
         executor: formatRoute(effective.executor),
         planner: formatRoute(effective.planner),
+        targetLabel: compactTargetLabel,
       }))
       return
     }
 
+    const wasCompacted = Boolean(rt.compactedBeforeFinalReview)
     this._recordTurnOutcome(state, rt)
     state.executorStepsSinceReview = 0
     state.phase = 'planning'
@@ -608,26 +662,17 @@ export class OrchestratorController {
     rt.consecutiveToolErrors = 0
     rt.hadAutoFailoverInTurn = false
     rt.compactedBeforeReturn = false
+    rt.compactedBeforeFinalReview = false
 
-    if (shouldReview && state.handoffsInTurn <= effective.maxHandoffsPerTurn && plannerAvailable) {
-      rt.activeReviewKind = 'final_review'
-      this.store.pushHistory(sessionId, {
-        type: 'final_review',
-        fromModel: formatRoute(effective.executor),
-        toModel: formatRoute(effective.planner),
-        summary: state.activePlanSummary || 'Final review',
-      })
-      this.store.scheduleSave()
-      agent.model.select(plannerSel)
-      agent.steer(buildReviewNotice('final_review', {
-        executor: formatRoute(effective.executor),
-        planSummary: state.activePlanSummary,
-        verification: rt.verifyEvidence,
-      }))
+    const withinReviewCap = !useDedicatedReviewer || (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
+    const targetOk = useDedicatedReviewer || plannerAvailable
+    if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
+      enterFinalReview(wasCompacted)
       return
     }
 
     rt.activeReviewKind = null
+    rt.reviewRoundsInTurn = 0
     if (plannerAvailable) {
       agent.model.select(plannerSel)
     }
@@ -643,12 +688,13 @@ export class OrchestratorController {
     if (!assembly || !agent) return assembly
     const effective = this.store.getEffective(agent.id)
     if (!this.isReady(effective)) return assembly
+    const revSuffix = effective.reviewer ? ` / ${effective.reviewer.model} (Reviewer)` : ''
     return {
       ...assembly,
       variables: {
         ...(assembly.variables || {}),
         provider: effective.planner.provider,
-        model: `${effective.planner.model} (Planner) / ${effective.executor.model} (Executor)`,
+        model: `${effective.planner.model} (Planner) / ${effective.executor.model} (Executor)${revSuffix}`,
       },
     }
   }
@@ -694,9 +740,10 @@ export class OrchestratorController {
       throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')
     }
     const state = this.store.ensureSession(sessionId)
-    if (state.phase !== 'planning') {
-      throw new Error(`${HANDOFF_TOOL} is only available during Planning phase (current phase: ${state.phase}).`)
+    if (state.phase !== 'planning' && state.phase !== 'reviewing') {
+      throw new Error(`${HANDOFF_TOOL} is only available during Planning or Final Review phase (current phase: ${state.phase}).`)
     }
+    const sourcePhase = state.phase
     const planText = typeof args?.plan === 'string' ? args.plan.trim() : ''
     if (!planText) {
       throw new Error(`${HANDOFF_TOOL} requires a non-empty plan string.`)
@@ -715,6 +762,7 @@ export class OrchestratorController {
     // replaced session record must invalidate any approval we receive later.
     const approvalToken = {
       state,
+      phase: sourcePhase,
       handoffsInTurn: state.handoffsInTurn,
       turnSeq: this._runtimeFor(sessionId).userTurnSeq || 0,
     }
@@ -770,7 +818,7 @@ export class OrchestratorController {
       if (exec.signal?.aborted) {
         throw new Error('Handoff was aborted while waiting for plan approval. No handoff occurred.')
       }
-      if (!this.isReady(currentEffective) || !currentState || currentState !== approvalToken.state || currentState.phase !== 'planning') {
+      if (!this.isReady(currentEffective) || !currentState || currentState !== approvalToken.state || currentState.phase !== approvalToken.phase) {
         throw new Error('State changed while waiting for plan approval. No handoff occurred; review current session state and call handoff again.')
       }
       if ((this._runtimeFor(sessionId).userTurnSeq || 0) !== approvalToken.turnSeq) {
@@ -831,11 +879,15 @@ export class OrchestratorController {
     state.entered = true
     state.updatedAt = Date.now()
 
+    const handoffFrom = sourcePhase === 'reviewing'
+      ? formatRoute(effective.reviewer || effective.planner)
+      : formatRoute(effective.planner)
     this.store.pushHistory(sessionId, {
       type: 'handoff',
-      fromModel: formatRoute(effective.planner),
+      fromModel: handoffFrom,
       toModel: formatRoute(effective.executor),
       summary,
+      ...(sourcePhase === 'reviewing' ? { reason: 'From final review' } : {}),
     })
 
     const executorSel = toModelSelection(effective.executor)
@@ -913,7 +965,8 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
-    const wasExecuting = state.phase === 'executing'
+    const prevPhase = state.phase
+    const wasActive = prevPhase === 'executing' || prevPhase === 'reviewing'
     state.phase = 'planning'
     state.executorStepsSinceReview = 0
     rt.scheduledReviewAfterStep = null
@@ -922,11 +975,13 @@ export class OrchestratorController {
     rt.pendingPlanningNudge = null
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
-    if (wasExecuting) {
+    rt.reviewRoundsInTurn = 0
+    rt.compactedBeforeFinalReview = false
+    if (wasActive) {
       rt.pendingReview = { kind: 'manual_handback', detail: 'Manually switched back to Planner.' }
       this.store.pushHistory(sessionId, {
         type: 'handback',
-        fromModel: formatRoute(effective.executor),
+        fromModel: formatRoute(prevPhase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.executor),
         toModel: formatRoute(effective.planner),
         summary: 'Manual handback',
         reason: 'Requested by user',

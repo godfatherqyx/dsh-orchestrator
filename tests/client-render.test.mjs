@@ -83,7 +83,8 @@ function makeState() {
     phase: 'executing',
     planner: { provider: 'openai', model: 'gpt-x' },
     executor: { provider: 'workbuddy', model: 'hy4flash' },
-    finalReview: 'smart',
+    reviewer: { provider: 'openai', model: 'gpt-rev' },
+    finalReview: 'off',
     reviewEverySteps: 0,
     enforceReadOnlyInPlan: true,
     compactBeforePlannerTokens: 120000,
@@ -99,8 +100,30 @@ function makeState() {
     activePlan: '- do the thing',
     activePlanSummary: 'do the thing',
     verification: { status: 'unconfirmed', command: 'npm test', callId: null, detail: null },
-    telemetry: { stepCount: 2, byRole: { planner: { stepCount: 1 }, executor: { stepCount: 1 } }, executorOffloadRate: 0.5, cacheHitRate: 0.9 },
-    savings: { actualUsd: 0.2, savedUsd: 0.1, savedPct: 0.3, switchTaxUsd: 0.01, unpricedModels: ['unknown-vendor/mystic-model'] },
+    telemetry: {
+      stepCount: 3,
+      byRole: { planner: { stepCount: 1 }, executor: { stepCount: 1 }, reviewer: { stepCount: 1 } },
+      byRoleModel: {
+        planner: { 'openai/gpt-x': { key: 'openai/gpt-x', stepCount: 1, uncachedInput: 1000, cacheRead: 9000, cacheWrite: 0, output: 300, total: 10300, cacheHitRate: 0.9, efforts: ['medium'] } },
+        executor: { 'workbuddy/hy4flash': { key: 'workbuddy/hy4flash', stepCount: 1, uncachedInput: 500, cacheRead: 9500, cacheWrite: 0, output: 400, total: 10400, cacheHitRate: 0.95, efforts: [] } },
+        reviewer: { 'openai/gpt-rev': { key: 'openai/gpt-rev', stepCount: 1, uncachedInput: 800, cacheRead: 4200, cacheWrite: 0, output: 200, total: 5200, cacheHitRate: 0.84, efforts: ['high'] } },
+      },
+      executorOffloadRate: 0.5,
+      cacheHitRate: 0.9,
+    },
+    savings: {
+      actualUsd: 0.2,
+      savedUsd: 0.1,
+      savedPct: 0.3,
+      switchTaxUsd: 0.01,
+      byRole: { planner: 0.1, executor: 0.05, reviewer: 0.05 },
+      byRoleModel: {
+        planner: { 'openai/gpt-x': { usd: 0.1 } },
+        executor: { 'workbuddy/hy4flash': { usd: 0.05 } },
+        reviewer: { 'openai/gpt-rev': { usd: 0.05 } },
+      },
+      unpricedModels: ['unknown-vendor/mystic-model'],
+    },
   }
   return {
     loading: false,
@@ -112,16 +135,17 @@ function makeState() {
       suggestedPair: { planner: { provider: 'openai', model: 'gpt-x' }, executor: { provider: 'workbuddy', model: 'hy4flash' } },
       pricingOverrides: {}, officialPricing: {}, providerModelPricing: {},
     },
-    global: { defaultEnabled: true, planner: session.planner, executor: session.executor, reviewEverySteps: 0, finalReview: 'smart', compactBeforePlannerTokens: 120000, failoverConsecutiveErrors: 3, requireUserApproval: false, enforceReadOnlyInPlan: true, blockShellInPlan: false, maxHandoffsPerTurn: 20 },
+    global: { defaultEnabled: true, planner: session.planner, executor: session.executor, reviewer: session.reviewer, reviewEverySteps: 0, finalReview: 'off', compactBeforePlannerTokens: 120000, failoverConsecutiveErrors: 3, requireUserApproval: false, enforceReadOnlyInPlan: true, blockShellInPlan: false, maxHandoffsPerTurn: 20 },
     sessions: [session],
     impact: {
       sessionCount: 1, pricedSessionCount: 1,
-      summary: { stepCount: 2, byRole: { planner: { stepCount: 1 }, executor: { stepCount: 1 } }, executorOffloadRate: 0.5, total: 100000, cacheHitRate: 0.9 },
+      summary: session.telemetry,
       overallHitRate: 0.9, sameModelSteadyHitRate: 0.95, executorSteadyHitRate: 0.96,
       switchCount: 1, switchHitRate: 0, switchUncachedTokens: 42000, switchTaxUsd: 0.01,
       completedTurns: 1, firstPassTurns: 1, firstPassRate: 1, autoFailoverCount: 0,
       lowFirstPassWarning: false, stepOffloadRate: 0.5,
-      actualUsd: 0.2, actualByRole: { planner: 0.1, executor: 0.1 },
+      actualUsd: 0.2, actualByRole: { planner: 0.1, executor: 0.05, reviewer: 0.05 },
+      actualByRoleModel: session.savings.byRoleModel,
       plannerOnlyUsd: 0.3, savedUsd: 0.1, savedPct: 0.33,
       unpricedModels: ['unknown-vendor/mystic-model'],
     },
@@ -155,11 +179,17 @@ test('client.js renders all four tabs with populated state without throwing', ()
     const text = []
     assert.doesNotThrow(() => renderElement(main.Component(), 0, text), `rendering tab "${tab}" must not throw`)
     const joined = text.join(' ')
-    if (tab === 'impact') assert.match(joined, /impact\.unpricedWarn/)
+    if (tab === 'overview') assert.match(joined, /reviewer\.offHint/)
+    if (tab === 'impact') {
+      assert.match(joined, /impact\.unpricedWarn/)
+      assert.match(joined, /openai\/gpt-x/)
+      assert.match(joined, /openai\/gpt-rev/)
+    }
     if (tab === 'sessions') {
       assert.match(joined, /sessions\.telemetryError/)
       assert.match(joined, /sessions\.verifyEvidence/)
       assert.match(joined, /sess-render-smoke/)
+      assert.match(joined, /workbuddy\/hy4flash/)
     }
     if (tab === 'models') assert.match(joined, /GPT X/)
   }

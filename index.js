@@ -20,6 +20,9 @@ export default class OrchestratorService extends Service {
     executorProvider: z.string(),
     executorModel: z.string(),
     executorReasoningEffort: z.string(),
+    reviewerProvider: z.string(),
+    reviewerModel: z.string(),
+    reviewerReasoningEffort: z.string(),
     reviewEverySteps: z.natural().min(0).max(100).default(0),
     finalReview: z.union([z.union([z.const('smart'), z.const('always'), z.const('off')]), z.boolean()]).default('smart'),
     requireUserApproval: z.boolean().default(false),
@@ -113,9 +116,11 @@ export default class OrchestratorService extends Service {
         const eff = this.store.getEffective(sid)
         const s = this.store.getSession(sid)
         const roleHint = eff.enabled && eff.planner && eff.executor
-          ? (s?.phase === 'executing' ? 'executor' : 'planner')
+          ? (s?.phase === 'executing' ? 'executor' : (s?.phase === 'reviewing' ? 'reviewer' : 'planner'))
           : 'single'
-        const routeHint = roleHint === 'executor' ? eff.executor : (roleHint === 'planner' ? eff.planner : null)
+        const routeHint = roleHint === 'executor'
+          ? eff.executor
+          : (roleHint === 'reviewer' ? (eff.reviewer || eff.planner) : (roleHint === 'planner' ? eff.planner : null))
         this.telemetry.recordSessionEvent(session, event, roleHint, routeHint)
       }
       this.controller.onSessionEvent(session, event)
@@ -147,7 +152,7 @@ export default class OrchestratorService extends Service {
     ctx.effect(() => ctx.tools.register(defineTool({
       name: HANDOFF_TOOL,
       description:
-        'Planning phase only. Submit a concise plan (short bullets for small tasks, or structured milestone spec with target files/contracts/verify cmds for large tasks; never paste full source files) and hand execution to the Executor.',
+        'Planning or Final Review phase only. Submit a concise plan or targeted fix instructions (short bullets for small tasks, or structured milestone spec with target files/contracts/verify cmds; never paste full source files) and hand execution to the Executor.',
       parameters: {
         summary: {
           type: 'string',
@@ -282,6 +287,7 @@ export default class OrchestratorService extends Service {
           controller: this.controller,
           store: this.store,
           llm: ctx.llm,
+          telemetry: this.telemetry,
         }),
       })
     })

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 
 import { fetchModelCatalog } from '../src/catalog.js'
 import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, evaluatePairEconomics, resolveModelPricing } from '../src/pricing.js'
-import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from '../src/telemetry.js'
+import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, extractStepUsage, summarizeSteps } from '../src/telemetry.js'
 
 test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, contextWindow, and modalities', async () => {
   const llm = {
@@ -231,4 +231,31 @@ test('package & RPC contract: index.js REMOTE_METHODS matches client.js and pack
       }
     }
   }
+})
+
+test('byRoleModel merges efforts per role/model, includes reviewer, and aggregates cost', () => {
+  const steps = [
+    extractStepUsage({ turn: 1, step: 1, role: 'planner', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'medium', usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 400 } }),
+    extractStepUsage({ turn: 1, step: 2, role: 'planner', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high', usage: { inputTokens: 500, cacheReadTokens: 9500, outputTokens: 300 } }),
+    extractStepUsage({ turn: 1, step: 3, role: 'planner', provider: 'anthropic', model: 'claude-opus-4-6', usage: { inputTokens: 2000, cacheReadTokens: 8000, outputTokens: 600 } }),
+    extractStepUsage({ turn: 1, step: 4, role: 'executor', provider: 'google', model: 'gemini-3.5-flash', usage: { inputTokens: 3000, cacheReadTokens: 27000, outputTokens: 1200 } }),
+    extractStepUsage({ turn: 1, step: 5, role: 'reviewer', provider: 'openai', model: 'gpt-6.2-sol', reasoningEffort: 'high', usage: { inputTokens: 1500, cacheReadTokens: 8500, outputTokens: 350 } }),
+  ]
+
+  const summary = summarizeSteps(steps)
+  assert.equal(summary.byRole.reviewer.stepCount, 1)
+  assert.equal(summary.byRoleModel.planner['openai/gpt-6.2-sol'].stepCount, 2)
+  assert.deepEqual(summary.byRoleModel.planner['openai/gpt-6.2-sol'].efforts, ['high', 'medium'])
+  assert.equal(summary.byRoleModel.planner['anthropic/claude-opus-4-6'].stepCount, 1)
+  assert.equal(summary.byRoleModel.executor['google/gemini-3.5-flash'].stepCount, 1)
+  assert.equal(summary.byRoleModel.reviewer['openai/gpt-6.2-sol'].stepCount, 1)
+
+  const cost = calculateStepsCost(steps)
+  assert.ok(cost.byRole.reviewer > 0)
+  assert.ok(cost.byRoleModel.planner['openai/gpt-6.2-sol'].usd > 0)
+  assert.ok(cost.byRoleModel.reviewer['openai/gpt-6.2-sol'].usd > 0)
+  assert.equal(
+    Number((cost.byRole.planner + cost.byRole.executor + cost.byRole.reviewer + cost.byRole.single).toFixed(8)),
+    Number(cost.totalUsd.toFixed(8)),
+  )
 })

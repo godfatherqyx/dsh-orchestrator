@@ -258,7 +258,7 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
       llm: live,
     })
     const initCat = await remote.getCatalog(false)
-    assert.deepEqual(initCat.routeStatus, { planner: 'unconfigured', executor: 'unconfigured' })
+    assert.deepEqual(initCat.routeStatus, { planner: 'unconfigured', executor: 'unconfigured', reviewer: 'unconfigured' })
 
     const setRes = await remote.updateGlobal({
       planner: { provider: 'p', model: 'my-custom', reasoningEffort: 'low' },
@@ -268,7 +268,7 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
     assert.equal(setRes.ok, true)
 
     const afterCat = await remote.getCatalog(false)
-    assert.deepEqual(afterCat.routeStatus, { planner: 'custom', executor: 'known' })
+    assert.deepEqual(afterCat.routeStatus, { planner: 'custom', executor: 'known', reviewer: 'unconfigured' })
 
     // Updating only reasoningEffort on an already-stored custom route succeeds without re-confirming
     const effortRes = await remote.updateGlobal({
@@ -276,5 +276,10 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
     })
     assert.equal(effortRes.ok, true)
     assert.equal(effortRes.global.planner.reasoningEffort, 'high')
+
+    store.updateSession('s-rev-reset', { reviewer: { provider: 'p', model: 'known' } })
+    assert.equal(store.getEffective('s-rev-reset').reviewer.model, 'known')
+    store.resetSessionOverrides('s-rev-reset')
+    assert.equal(store.getEffective('s-rev-reset').reviewer, null)
   } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
 })

@@ -2,6 +2,12 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.3.3 — Optional dedicated Reviewer & per-role-model token breakdown
+
+- **Optional dedicated Reviewer model**: added an optional `reviewer` route (Control Center, Composer popover, host fallback `reviewerProvider`/`reviewerModel`/`reviewerReasoningEffort`, and `/orchestrator reviewer`) that replaces only the Final Review step (`reviewing` phase with read-only guard, pragmatic diff/verification review prompt, direct fix handoff back to Executor capped at 2 review rounds, pre-return compaction support, and a UI linkage hint when `finalReview === 'off'`).
+- **Per-role × per-model token & cost breakdown**: `summarizeSteps` and `calculateStepsCost` now aggregate `byRoleModel` (merging multiple reasoning efforts of the same `provider/model` into one row with effort tags), surfaced in **Impact**, **Sessions & Timeline** (including purple Reviewer waterfall/legend), and `/orchestrator usage`.
+- **Follow-up hardening**: `DebouncedNumberInput` ignores empty drafts and unchanged blurs; host repair errors (`TOOL_OUTCOME_UNKNOWN` / `TOOL_NOT_STARTED`) do not increment error-failover streaks; `getCatalog().routeStatus` reflects saved global routes including `reviewer`.
+
 ## 0.3.2 — Correctness and consent hardening
 
 - **Client pricing**: removed the duplicated `resolveClientPricing` logic; the client now reads `mObj.pricing` computed by the server, eliminating the `Number(x)||0` / `!x` drift. Invalid pricing rates now show an inline error instead of silently returning.

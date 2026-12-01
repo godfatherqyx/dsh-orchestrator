@@ -158,11 +158,12 @@ export function buildProtocolSection({ effective }) {
 
   const plannerLabel = formatRoute(effective.planner)
   const executorLabel = formatRoute(effective.executor)
+  const reviewerLabel = effective.reviewer ? formatRoute(effective.reviewer) : null
   const execProv = effective.executor.provider
   const execModel = effective.executor.model
 
   const lines = [
-    `## DSH Orchestrator (${plannerLabel} ↔ ${executorLabel})`,
+    `## DSH Orchestrator (${plannerLabel} ↔ ${executorLabel}${reviewerLabel ? ` → ${reviewerLabel}` : ''})`,
     `Turns start in **Planning** (${plannerLabel}); switches use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
     '',
     '### Planning (Planner — Tech Lead, NOT Typist)',
@@ -186,6 +187,9 @@ export function buildProtocolSection({ effective }) {
     '',
     '### Review (`[plan review]` back on Planner)',
     '- Read existing outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
+    reviewerLabel
+      ? `- Final review runs on dedicated **Reviewer** (${reviewerLabel}): inspect diff/modified files & verification; approve concisely if clean or call \`${HANDOFF_TOOL}\` on concrete defects.`
+      : '',
   ].filter((l) => l !== '')
 
   if (effective.reviewEverySteps > 0) {
@@ -194,9 +198,9 @@ export function buildProtocolSection({ effective }) {
     lines.push('- Execution mode: event-driven (Executor completes milestone without step checkpoints).')
   }
   if (effective.finalReview === 'always' || effective.finalReview === true) {
-    lines.push('- Final Planner review: always.')
+    lines.push(`- Final review: always${reviewerLabel ? ` (${reviewerLabel})` : ''}.`)
   } else if (effective.finalReview === 'smart') {
-    lines.push('- Final Planner review: smart (triggers on handbacks, tool errors, or multi-handoff turns).')
+    lines.push(`- Final review: smart (triggers on handbacks, tool errors, or multi-handoff turns${reviewerLabel ? `; on ${reviewerLabel}` : ''}).`)
   }
 
   return lines.join('\n')
@@ -267,9 +271,10 @@ export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
 }
 
 /** Build a one-shot pre-return compact steer when Executor finishes a turn above the token threshold. */
-export function buildPreReturnCompactNotice({ tokens = 0, executor, planner } = {}) {
+export function buildPreReturnCompactNotice({ tokens = 0, executor, planner, targetLabel } = {}) {
   const kTokens = Math.round((tokens || 0) / 1000)
-  const text = `[orchestrator: pre-return compact] Context reached ~${kTokens}K tokens on ${executor || 'executor'}. Before returning to ${planner || 'planner'}, call \`compress\` ONCE to compact completed history (preserving changed files, key decisions, and final verification results), then give a brief 1–2 line closing confirmation.`
+  const target = targetLabel || planner || 'planner'
+  const text = `[orchestrator: pre-return compact] Context reached ~${kTokens}K tokens on ${executor || 'executor'}. Before returning to ${target}, call \`compress\` ONCE to compact completed history (preserving changed files, key decisions, and final verification results), then give a brief 1–2 line closing confirmation.`
   return freezeDeep({
     id: randomUUID(),
     role: 'user',
@@ -277,7 +282,7 @@ export function buildPreReturnCompactNotice({ tokens = 0, executor, planner } = 
     source: {
       kind: 'dsh-orchestrator',
       form: 'notice',
-      summary: `Pre-return compact (~${kTokens}K) before Planner`,
+      summary: `Pre-return compact (~${kTokens}K) before ${target}`,
     },
   })
 }
@@ -298,8 +303,16 @@ export function buildReviewNotice(kind, info = {}) {
     text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${verificationLine}`
   } else if (kind === 'final_review') {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
-    summary = 'Final plan review before closing turn'
-    text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${verificationLine}`
+    if (info.dedicatedReviewer) {
+      summary = `Final code review (${info.reviewer || 'reviewer'})`
+      const compactNote = info.compacted
+        ? '\nNote: Context was compacted before review; inspect workspace files or git diff directly rather than relying solely on the summary.'
+        : ''
+      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${verificationLine}`
+    } else {
+      summary = 'Final plan review before closing turn'
+      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${verificationLine}`
+    }
   } else if (kind === 'error_failover') {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
     const errCount = info.errors ?? 3
@@ -368,6 +381,36 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     if (toolName === HANDOFF_TOOL) {
       return {
         reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
+      }
+    }
+  } else if (sessionState.phase === 'reviewing') {
+    if (REVIEW_BLOCKED_TOOLS.has(toolName)) {
+      return {
+        reason: `Tool "${toolName}" is blocked during Final Review to preserve KV cache and latency. Inspect changes and either conclude or call ${HANDOFF_TOOL} with targeted fixes.`,
+      }
+    }
+    if (toolName === HANDBACK_TOOL) {
+      return {
+        reason: `${HANDBACK_TOOL} is only available during Execution phase. During Final Review, conclude directly if clean or call ${HANDOFF_TOOL} for fixes.`,
+      }
+    }
+    if (effective.enforceReadOnlyInPlan && MUTATING_TOOLS.has(toolName)) {
+      return {
+        reason: `Tool "${toolName}" is blocked during Final Review (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies fixes.`,
+      }
+    }
+    if (effective.blockShellInPlan && SHELL_TOOLS.has(toolName)) {
+      return {
+        reason: `Shell tool "${toolName}" is blocked during Final Review by orchestrator policy.`,
+      }
+    }
+    if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
+      const cmd = extractShellCommand(toolArgs)
+      const det = detectMutatingShellCommand(cmd)
+      if (det.mutating) {
+        return {
+          reason: `Shell command blocked during Final Review (read-only mode: ${det.pattern}). Inspect diff/tests read-only, or call ${HANDOFF_TOOL} for fixes.`,
+        }
       }
     }
   }

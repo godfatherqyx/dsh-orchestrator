@@ -23,7 +23,7 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
     ? usage.totalTokens
     : billedInput + output
   const cacheHitRate = billedInput > 0 ? cacheRead / billedInput : null
-  const normalizedRole = role === 'planner' || role === 'executor' ? role : 'single'
+  const normalizedRole = role === 'planner' || role === 'executor' || role === 'reviewer' ? role : 'single'
   const effort = String(reasoningEffort || '').trim()
   return {
     ts,
@@ -73,25 +73,65 @@ function addToBucket(bucket, step) {
   bucket.cacheHitRate = bucket.billedInput > 0 ? bucket.cacheRead / bucket.billedInput : null
 }
 
-/** Aggregate an ordered list of step usage records into summary, byRole, and byModel metrics. */
+const UNSAFE_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+function safeModelMapKey(provider, model) {
+  const raw = provider && model ? `${provider}/${model}` : (model || provider || 'unknown')
+  return UNSAFE_MAP_KEYS.has(raw) ? 'unknown' : raw
+}
+
+/** Aggregate an ordered list of step usage records into summary, byRole, byModel, and byRoleModel metrics. */
 export function summarizeSteps(steps) {
   const list = Array.isArray(steps) ? steps : []
   const overall = emptyBucket()
   const byRole = {
     planner: emptyBucket(),
     executor: emptyBucket(),
+    reviewer: emptyBucket(),
     single: emptyBucket(),
   }
-  const byModel = {}
+  const byModel = Object.create(null)
+  const byRoleModel = {
+    planner: Object.create(null),
+    executor: Object.create(null),
+    reviewer: Object.create(null),
+    single: Object.create(null),
+  }
 
   for (const raw of list) {
     const step = raw && typeof raw.billedInput === 'number' ? raw : extractStepUsage(raw || {})
     addToBucket(overall, step)
-    const roleKey = step.role === 'planner' || step.role === 'executor' ? step.role : 'single'
+    const roleKey = step.role === 'planner' || step.role === 'executor' || step.role === 'reviewer' ? step.role : 'single'
     addToBucket(byRole[roleKey], step)
-    const modelKey = step.provider && step.model ? `${step.provider}/${step.model}` : (step.model || step.provider || 'unknown')
+    const modelKey = safeModelMapKey(step.provider, step.model)
     if (!byModel[modelKey]) byModel[modelKey] = emptyBucket()
     addToBucket(byModel[modelKey], step)
+
+    let rm = byRoleModel[roleKey][modelKey]
+    if (!rm) {
+      rm = {
+        ...emptyBucket(),
+        key: modelKey,
+        provider: String(step.provider || ''),
+        model: String(step.model || ''),
+        efforts: [],
+        avgDurationMs: 0,
+      }
+      byRoleModel[roleKey][modelKey] = rm
+    }
+    addToBucket(rm, step)
+    const eff = String(step.reasoningEffort || '').trim()
+    if (eff && !rm.efforts.includes(eff)) rm.efforts.push(eff)
+    rm.avgDurationMs = rm.stepCount > 0 ? Math.round(rm.durationMs / rm.stepCount) : 0
+  }
+
+  const plainByModel = {}
+  for (const [k, v] of Object.entries(byModel)) plainByModel[k] = v
+  const plainByRoleModel = { planner: {}, executor: {}, reviewer: {}, single: {} }
+  for (const roleKey of ['planner', 'executor', 'reviewer', 'single']) {
+    for (const [k, v] of Object.entries(byRoleModel[roleKey])) {
+      v.efforts.sort()
+      plainByRoleModel[roleKey][k] = v
+    }
   }
 
   const plannerShare = overall.total > 0 ? byRole.planner.total / overall.total : null
@@ -100,7 +140,8 @@ export function summarizeSteps(steps) {
   return {
     ...overall,
     byRole,
-    byModel,
+    byModel: plainByModel,
+    byRoleModel: plainByRoleModel,
     plannerShare,
     executorOffloadRate,
   }
