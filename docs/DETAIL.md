@@ -13,7 +13,8 @@ DSH-Orchestrator brings **single-session Planner ↔ Executor** (and optional de
 
 ## Using in DSH
 
-- **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor ↔ optional Reviewer per session.
+- **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor ↔ optional Reviewer per session, or open the per-session Side Panel.
+- **Per-Session Right Sidebar Panel**: click the **Orchestrator** icon in the conversation top-right header (or open via the right sidebar `+` guide / composer popover) to monitor the active session's phase, toggle Direct Executor mode, hand back to Planner, and inspect its plan, verification evidence, cost breakdown, and timeline.
 - **Sidebar Control Center**: **Control Center**, **Impact**, **Sessions & Timeline**, **Models & Pricing** (including per-role × per-model token & cost breakdown tables).
 - **Slash commands**: `/orchestrator status | usage | on | off | exec [once] | plan | pair <planner> <executor> [--custom] | planner <model> | executor <model> | reviewer <model|planner|off> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | failover <N|off> | approve <on|off> | handback | reset`.
 - Full configuration reference: [CONFIG.md](CONFIG.md). Boundaries and honest limitations: [LIMITATIONS.md](LIMITATIONS.md).

@@ -60,7 +60,7 @@ flowchart LR
 </p>
 
 - **双模型 / 可选独立终审模型、思考强度与价差回本测算**：分别为 **Planner**、**Executor** 以及可选的 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
-- **底部输入框快捷弹窗**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可为当前会话快速切换开启状态、模型组合与思考强度。
+- **底部输入框快捷弹窗 & 会话右侧边栏**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可切换开启状态、模型组合与思考强度；点击会话右上角顶栏 **Orchestrator 图标**、右侧栏 `+` 引导页或弹窗底部「侧边面板」，还可在右侧停靠/浮窗中实时查看当前会话的编排阶段、直连切换、交接计划、单会话成本明细与时间线。
 - **同会话直连模式（Direct Executor）**：日常在同一会话里穿插简单修改或问答时，可通过 `/orchestrator exec`（常驻）或 `/orchestrator exec once`（仅下一轮）直接由 Executor 承接；**零提示词前缀改动、零上下文注入、不打断 KV Cache**，记入 `Single`（不计入编排节省），卡住时支持手动/自动升级回 Planner。
 - **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、升级版智能按需终审（`finalReview: smart / always / off`，覆盖报错、回交、多次交接、未跑/失败的 `verifyCommand`、未配验收命令时的 `>= 3` 次写入改动及 `review: "required"`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
 - **分角色 × 分模型 Token 与成本明细**：Impact 与 Sessions 详情页（以及 `/orchestrator usage`）均按 `Planner / Executor / Reviewer / Single` 展开每个实际使用模型的步数、输入构成（未命中/读缓存/写缓存）、输出、命中率与费用。

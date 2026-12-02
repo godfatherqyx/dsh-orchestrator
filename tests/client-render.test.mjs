@@ -224,3 +224,94 @@ test('client inject contract: factory services and manifest packages are both de
   assert.ok(/different layer than[\s\S]*?dsh\.client\.inject/.test(CLIENT),
     'client.js must explain why factory inject and package.json inject differ')
 })
+
+test('client.js registers and renders per-session right sidebar pane and header utility button', () => {
+  const factory = loadClientFactory()
+  const state = makeState()
+  const session = state.sessions[0]
+  state.sessionSnapshots[session.sessionId] = {
+    effective: { ...state.global, enabled: true },
+    session,
+  }
+  state.telemetryDetails[session.sessionId] = {
+    sessionId: session.sessionId,
+    summary: session.telemetry,
+    savings: { ...session.savings, plannerOnlyUsd: 0.3 },
+    steps: session.telemetry.steps || [
+      { turn: 1, step: 1, role: 'planner', provider: 'openai', model: 'gpt-x', billedInput: 1000, cacheRead: 900, cacheHitRate: 0.9, output: 100 },
+    ],
+  }
+  const { factoryArgs } = makeReact('overview', state)
+  const mod = factory(factoryArgs)
+
+  const tabDefs = []
+  const rightRegs = []
+  const opened = []
+  const ctx = {
+    effect: (fn) => (typeof fn === 'function' ? fn() : () => {}),
+    locale: { register() {}, bind: () => (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key) },
+    slots: {
+      inject(_name, fn) { fn() },
+      register() { return () => {} },
+    },
+    layout: { selectPanel() {} },
+    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    get: () => undefined,
+    inject(deps, fn) {
+      if (!Array.isArray(deps) || !deps.includes('sidebarRight')) return
+      fn({
+        effect: (ef) => (typeof ef === 'function' ? ef() : () => {}),
+        sidebarRight: {
+          openTabIn: (sid, kind) => opened.push({ sid, kind }),
+          openTab: (kind) => opened.push({ kind }),
+        },
+        sidebarRightTabs: {
+          register: (def) => { tabDefs.push(def); return () => {} },
+        },
+        slots: {
+          inject(_name, rfn) { rfn() },
+          register(opts, Component) { rightRegs.push({ opts, Component }); return () => {} },
+        },
+      })
+    },
+  }
+
+  assert.doesNotThrow(() => mod.apply(ctx))
+  assert.equal(tabDefs.length, 1)
+  assert.equal(tabDefs[0].id, 'dsh-orchestrator')
+  assert.equal(tabDefs[0].kind, 'orchestrator')
+  assert.equal(tabDefs[0].priority, 'extension')
+  assert.ok(Array.isArray(tabDefs[0].guide) && tabDefs[0].guide.length === 1)
+  assert.doesNotThrow(() => renderElement(tabDefs[0].guide[0].icon({ size: 22, className: 'x' }), 0, []))
+
+  const paneReg = rightRegs.find((r) => r.opts.name === 'sidebar.right.pane.tab' && r.opts.key === 'dsh-orchestrator')
+  const hdrReg = rightRegs.find((r) => r.opts.name === 'conversation.session.header.utilities' && r.opts.id === 'dsh-orchestrator')
+  assert.ok(paneReg, 'sidebar.right.pane.tab must be registered')
+  assert.ok(hdrReg, 'conversation.session.header.utilities must be registered')
+
+  const paneText = []
+  assert.doesNotThrow(() => renderElement(paneReg.Component({ sessionId: session.sessionId }), 0, paneText))
+  const paneJoined = paneText.join(' ')
+  assert.match(paneJoined, /mode\.direct/)
+  assert.match(paneJoined, /impact\.disclaimer/)
+  assert.match(paneJoined, /openai\/gpt-x/)
+  assert.match(paneJoined, /sessions\.verifyEvidence/)
+  assert.match(paneJoined, /sessions\.timelineTitle/)
+
+  function findFirstButton(el) {
+    if (!el || typeof el !== 'object') return null
+    if (el.type === 'button') return el
+    if (typeof el.type === 'function') return findFirstButton(el.type(el.props || {}))
+    if (Array.isArray(el)) {
+      for (const x of el) { const hit = findFirstButton(x); if (hit) return hit }
+      return null
+    }
+    return findFirstButton(el.props?.children)
+  }
+  const hdrTree = hdrReg.Component({ sessionId: session.sessionId })
+  assert.doesNotThrow(() => renderElement(hdrTree, 0, []))
+  const btn = findFirstButton(hdrTree)
+  assert.ok(btn && typeof btn.props.onClick === 'function')
+  btn.props.onClick()
+  assert.deepEqual(opened, [{ sid: session.sessionId, kind: 'orchestrator' }])
+})

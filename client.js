@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
 
     const NS = 'orchestrator'
     const PANEL_ID = 'dsh-orchestrator'
+    const RIGHT_TAB_KIND = 'orchestrator'
 
     const en = {
       panel: 'Orchestrator',
@@ -152,6 +153,12 @@ window.__ModuleLoader__.load({
       'models.invalidKey': 'Invalid model key.',
       'impact.unpricedWarn': 'Some models have no price data ({models}). They are counted as $0, so net savings may be overstated. Edit rates in Models & Pricing.',
       'sessions.telemetryError': 'Telemetry could not be loaded: {error}',
+      'sidepane.open': 'Side Panel',
+      'sidepane.guideDesc': 'Live session phase, mode switch, cost breakdown, and handoff timeline',
+      'sidepane.headerTooltip': 'Open session Orchestrator panel',
+      'sidepane.notEnabledTitle': 'Orchestrator is off in this session',
+      'sidepane.notEnabledBody': 'Enable it from the composer chip below or click below to activate with your global defaults.',
+      'sidepane.enableNow': 'Enable in Session',
     }
 
     const zh = {
@@ -285,6 +292,12 @@ window.__ModuleLoader__.load({
       'models.invalidKey': '模型键名无效。',
       'impact.unpricedWarn': '部分模型缺少价格数据（{models}），按 $0 计入，净节省可能被高估。请在「可用模型与价格」中补录费率。',
       'sessions.telemetryError': '遥测数据加载失败：{error}',
+      'sidepane.open': '侧边面板',
+      'sidepane.guideDesc': '查看当前会话编排阶段、直连切换、成本明细与交接时间线',
+      'sidepane.headerTooltip': '打开当前会话编排面板',
+      'sidepane.notEnabledTitle': '当前会话未开启编排器',
+      'sidepane.notEnabledBody': '可通过下方输入框编排胶囊开启，或点击下方按钮按全局默认路由启用。',
+      'sidepane.enableNow': '在此会话启用',
     }
 
     function routeKey(route) {
@@ -568,6 +581,7 @@ window.__ModuleLoader__.load({
         const patch = {
           enabled: eff.enabled,
           phase: s.phase,
+          directOnce: Boolean(s.directOnce),
           planner: eff.planner,
           executor: eff.executor,
           reviewer: eff.reviewer || null,
@@ -787,12 +801,20 @@ window.__ModuleLoader__.load({
 .dsho-price-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
 @container dsho-page (max-width:780px){.dsho-grid,.dsho-split{grid-template-columns:1fr}.dsho-strip{grid-template-columns:repeat(2,minmax(0,1fr))}.dsho-strip-item{border-bottom:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14))}.dsho-price-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @container dsho-page (max-width:480px){.dsho-strip{grid-template-columns:1fr}}
+.dsho-sidepane{height:100%;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;box-sizing:border-box;color:var(--dsw-alias-label-primary);font-size:12.5px}
+.dsho-sidepane .dsho-strip{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dsho-sidepane .dsho-strip-item{border-bottom:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.14))}
+.dsho-sidepane .dsho-card{padding:11px 12px}
+.dsho-hdr-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background .15s,color .15s}
+.dsho-hdr-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary)}
+.dsho-hdr-btn .dsho-hdr-dot{position:absolute;right:3px;bottom:3px;width:6px;height:6px;border-radius:50%;border:1.5px solid var(--dsw-alias-bg-base,#18181b)}
 `
 
-    function OrchestratorIcon({ size = 15 }) {
+    function OrchestratorIcon({ size = 15, className = '' }) {
       return h('svg', {
         width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
         strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
+        className: className || undefined,
         style: { flex: 'none', display: 'block' },
       },
       h('rect', { x: 2.5, y: 2.5, width: 8, height: 8, rx: 2.2 }),
@@ -1609,7 +1631,239 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function ComposerControl({ store, ctx, sessionId, t }) {
+    function openSessionSidePane(sidebarRight, sessionId) {
+      if (!sidebarRight) return false
+      try {
+        if (sessionId && typeof sidebarRight.openTabIn === 'function') {
+          sidebarRight.openTabIn(sessionId, RIGHT_TAB_KIND)
+          return true
+        }
+        if (typeof sidebarRight.openTab === 'function') {
+          sidebarRight.openTab(RIGHT_TAB_KIND)
+          return true
+        }
+      } catch { /* ignore */ }
+      return false
+    }
+
+    function SessionHeaderButton({ store, sidebarRight, sessionId, t }) {
+      const snap = useStore(store)
+      const sessSnap = sessionId ? snap.sessionSnapshots[sessionId] : null
+      const eff = sessSnap?.effective || snap.global || { enabled: false, planner: null, executor: null }
+      const sess = sessSnap?.session || null
+      const phase = sess?.phase || 'planning'
+      const ready = Boolean(eff.enabled && eff.planner && eff.executor)
+      const dotClass = phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan'))
+      const label = `${t('sidepane.headerTooltip')}${ready ? ` (${phase})` : ''}`
+
+      return h('button', {
+        type: 'button',
+        className: 'dsho-hdr-btn',
+        title: label,
+        'aria-label': label,
+        onClick: () => openSessionSidePane(sidebarRight, sessionId),
+      },
+      h(OrchestratorIcon, { size: 14 }),
+      ready && h('span', { className: `dsho-hdr-dot dsho-dot ${dotClass}` }))
+    }
+
+    function SessionSidePane({ store, ctx, sessionId, t }) {
+      const snap = useStore(store)
+
+      useEffect(() => {
+        if (!sessionId) return
+        void store.refresh(sessionId)
+        void store.loadSessionTelemetry(sessionId)
+        const timer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return
+          void store.refresh(sessionId)
+          void store.loadSessionTelemetry(sessionId)
+        }, 8000)
+        return () => clearInterval(timer)
+      }, [sessionId, store])
+
+      const sessSnap = sessionId ? snap.sessionSnapshots[sessionId] : null
+      const eff = sessSnap?.effective || snap.global || { enabled: false, planner: null, executor: null }
+      const sess = sessSnap?.session || null
+      const detail = sessionId ? snap.telemetryDetails[sessionId] : null
+      const tel = detail?.summary || null
+      const sv = detail?.savings || null
+      const phase = sess?.phase || 'planning'
+      const ready = Boolean(eff.enabled && eff.planner && eff.executor)
+      const history = Array.isArray(sess?.history) ? sess.history : []
+      const badgeClass = eff.enabled
+        ? (phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')))
+        : ''
+      const phaseLabel = eff.enabled
+        ? (phase === 'direct'
+          ? (sess?.directOnce ? t('directOnce') : t('direct'))
+          : (phase === 'executing' ? t('executing') : (phase === 'reviewing' ? t('reviewing') : t('planning'))))
+        : t('off')
+      const singleSteps = tel?.byRole?.single?.stepCount || 0
+
+      return h('div', { className: 'dsho-sidepane' },
+        snap.error && h('div', { className: 'dsho-err' }, snap.error),
+        snap.telemetryError && h('div', { className: 'dsho-err' },
+          t('sessions.telemetryError', { error: snap.telemetryError })),
+
+        h('section', { className: 'dsho-card' },
+          h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 } },
+            h('div', { className: 'dsho-row', style: { gap: 6, minWidth: 0 } },
+              h(OrchestratorIcon, { size: 15 }),
+              h('span', { style: { fontWeight: 700, fontSize: 13 } }, t('panel')),
+              h('span', { className: `dsho-badge ${badgeClass}` }, phaseLabel),
+            ),
+            h('div', { className: 'dsho-row', style: { gap: 4 } },
+              (phase === 'executing' || phase === 'reviewing') && sessionId && h('button', {
+                type: 'button',
+                className: 'dsho-btn sm',
+                onClick: () => void store.forceHandback(sessionId),
+              }, t('handbackNow')),
+              sessionId && h('button', {
+                type: 'button',
+                className: 'dsho-btn sm',
+                onClick: () => {
+                  void store.refresh(sessionId)
+                  void store.loadSessionTelemetry(sessionId)
+                },
+              }, t('refresh')),
+            ),
+          ),
+          h('div', { className: 'dsho-sub dsho-mono', style: { marginTop: 6 } },
+            `${routeKey(eff.planner) || t('unconfigured')}${eff.planner?.reasoningEffort ? `@${eff.planner.reasoningEffort}` : ''} → ${routeKey(eff.executor) || t('unconfigured')}${eff.executor?.reasoningEffort ? `@${eff.executor.reasoningEffort}` : ''}${eff.reviewer ? ` → R: ${routeKey(eff.reviewer)}${eff.reviewer.reasoningEffort ? `@${eff.reviewer.reasoningEffort}` : ''}` : ''}`),
+          !eff.enabled && sessionId && h('div', { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,128,.08)' } },
+            h('div', { style: { fontWeight: 600, fontSize: 12 } }, t('sidepane.notEnabledTitle')),
+            h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 2 } }, t('sidepane.notEnabledBody')),
+            h('button', {
+              type: 'button',
+              className: 'dsho-btn sm primary',
+              style: { marginTop: 6 },
+              onClick: () => void store.updateSession(sessionId, { enabled: true }),
+            }, t('sidepane.enableNow')),
+          ),
+          ready && sessionId && h('div', { style: { marginTop: 8 } },
+            h('div', { className: 'dsho-pill-group' },
+              [
+                { id: 'orch', label: t('mode.orchestrated'), active: phase !== 'direct', patch: { directExecutor: false } },
+                { id: 'direct', label: t('mode.direct'), active: phase === 'direct' && !sess?.directOnce, patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: phase === 'direct' && Boolean(sess?.directOnce), patch: { directExecutor: 'once' } },
+              ].map((m) => h('button', {
+                key: m.id,
+                type: 'button',
+                className: 'dsho-pill' + (m.active ? ' active' : ''),
+                onClick: () => void store.updateSession(sessionId, m.patch),
+              }, m.label)),
+            ),
+            phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
+          ),
+        ),
+
+        (sess?.activePlan || sess?.verification?.command) && h('section', { className: 'dsho-card' },
+          sess?.verification?.command && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: sess?.activePlan ? 6 : 0 } },
+            h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
+            h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, sess.verification.status),
+            h('span', { className: 'dsho-mono', style: { fontSize: 11, opacity: 0.8 } }, sess.verification.command),
+          ),
+          sess?.activePlan && h('details', { open: true },
+            h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
+              `${t('sessions.activePlan')}${sess.activePlanSummary ? `: ${sess.activePlanSummary}` : ''}`),
+            h('pre', { className: 'dsho-plan-pre' }, sess.activePlan),
+          ),
+        ),
+
+        tel && tel.stepCount > 0 && h('section', { className: 'dsho-card' },
+          h('div', { className: 'dsho-strip' },
+            h('div', { className: 'dsho-strip-item' },
+              h('span', { className: 'dsho-strip-label' }, t('impact.totalSaved')),
+              h('span', { className: 'dsho-strip-val', style: { color: (sv?.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)' } },
+                sv?.savedUsd != null ? `${fmtUsd(sv.savedUsd)} (${fmtPct(sv.savedPct)})` : '—'),
+              h('span', { className: 'dsho-strip-sub' }, sv
+                ? `Actual ${fmtUsd(sv.actualUsd)}${sv.switchTaxUsd != null ? ` · Tax ~${fmtUsd(sv.switchTaxUsd)}` : ''}${(sv.singleUsd > 0 || singleSteps > 0) ? ` · Single ${singleSteps}s (${fmtUsd(sv.singleUsd || 0)}) excl.` : ''}`
+                : '—'),
+            ),
+            h('div', { className: 'dsho-strip-item' },
+              h('span', { className: 'dsho-strip-label' }, t('impact.offload')),
+              h('span', { className: 'dsho-strip-val' }, fmtPct(tel.executorOffloadRate)),
+              h('span', { className: 'dsho-strip-sub' }, `${fmtNum(tel.total || 0)} tokens`),
+            ),
+            h('div', { className: 'dsho-strip-item' },
+              h('span', { className: 'dsho-strip-label' }, t('impact.cacheHit')),
+              h('span', { className: 'dsho-strip-val' }, fmtPct(tel.cacheHitRate)),
+              h('span', { className: 'dsho-strip-sub' }, `Steady ${fmtPct(tel.cacheMetrics?.sameModelSteadyHitRate ?? tel.executorSteadyHitRate)}`),
+            ),
+            h('div', { className: 'dsho-strip-item' },
+              h('span', { className: 'dsho-strip-label' }, t('sessions.steps')),
+              h('span', { className: 'dsho-strip-val' }, String(tel.stepCount || 0)),
+              h('span', { className: 'dsho-strip-sub' }, `${(tel.byRole?.reviewer?.stepCount || 0) > 0
+                ? `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0} / R ${tel.byRole.reviewer.stepCount}`
+                : `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0}`}${(sess?.completedTurns || 0) > 0 ? ` · FP ${sess.firstPassTurns || 0}/${sess.completedTurns}` : ''}`),
+            ),
+          ),
+          Array.isArray(sv?.unpricedModels) && sv.unpricedModels.length > 0 && h('div', {
+            className: 'dsho-err',
+            style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' },
+          }, t('impact.unpricedWarn', { models: sv.unpricedModels.join(', ') })),
+          sv?.plannerOnlyUsd != null && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 8, marginBottom: 0 } }, t('impact.disclaimer')),
+        ),
+
+        tel && tel.stepCount > 0 && h('section', { className: 'dsho-card' },
+          h('h3', null, t('breakdown.title')),
+          h(RoleModelBreakdownTable, {
+            summary: tel,
+            costByRoleModel: sv?.byRoleModel || detail?.cost?.byRoleModel,
+            costByRole: sv?.byRole || detail?.cost?.byRole,
+            t,
+          }),
+        ),
+
+        detail?.steps?.length > 0 && h('section', { className: 'dsho-card' },
+          h('h3', null,
+            t('sessions.waterfallTitle'),
+            h('div', { className: 'dsho-legend', style: { margin: 0 } },
+              h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#3b82f6' } }), 'Planner'),
+              h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#10b981' } }), 'Executor'),
+              (tel?.byRole?.reviewer?.stepCount || 0) > 0 && h('span', { className: 'dsho-leg-item' }, h('span', { className: 'dsho-leg-sw', style: { background: '#8b5cf6' } }), 'Reviewer'),
+            ),
+          ),
+          h(StepWaterfallSvg, { steps: detail.steps }),
+        ),
+
+        h('section', { className: 'dsho-card' },
+          h('h3', null, t('sessions.timelineTitle'), h('span', { className: 'dsho-badge dsho-mono' }, `${history.length} events`)),
+          history.length === 0
+            ? h('p', { className: 'dsho-sub' }, t('sessions.noHistory'))
+            : h('div', { className: 'dsho-tl' }, history.map((ev, idx) => {
+                const prevTs = idx > 0 ? history[idx - 1].ts : null
+                const delta = prevTs && ev.ts > prevTs ? ` (+${fmtMs(ev.ts - prevTs)})` : ''
+                const nodeKind = ev.type === 'handoff' ? 'handoff' : (ev.type === 'handback' || ev.type === 'user_interrupt' ? ev.type : 'review')
+                return h('div', { key: `${ev.ts}-${idx}`, className: 'dsho-tl-item' },
+                  h('span', { className: `dsho-tl-node ${nodeKind}` }, h(TimelineGlyph, { type: ev.type })),
+                  h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
+                    h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
+                      h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' || ev.type === 'error_failover' || ev.type === 'direct_escalate' ? 'warn' : (ev.type === 'direct_enter' || ev.type === 'direct_exit' ? 'direct' : 'plan'))}` }, ev.type),
+                      h('span', { className: 'dsho-mono' }, `${ev.fromModel || '?'} → ${ev.toModel || '?'}`),
+                    ),
+                    h('span', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } }, `${fmtTime(ev.ts)}${delta}`),
+                  ),
+                  (ev.summary || ev.reason) && h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+                    ev.reason ? `${ev.summary} — ${ev.reason}` : ev.summary),
+                )
+              })),
+        ),
+
+        h('div', { className: 'dsho-row', style: { justifyContent: 'flex-end' } },
+          h('button', {
+            type: 'button',
+            className: 'dsho-btn sm',
+            onClick: () => {
+              try { ctx.layout?.selectPanel?.(PANEL_ID) } catch { /* ignore */ }
+            },
+          }, t('openCenter')),
+        ),
+      )
+    }
+
+    function ComposerControl({ store, ctx, sessionId, getSidebarRight, t }) {
       const snap = useStore(store)
       const [open, setOpen] = useState(false)
       const [pos, setPos] = useState({ left: 16, bottom: 56 })
@@ -1793,12 +2047,20 @@ window.__ModuleLoader__.load({
               onChange: (e) => void store.updateSession(sessionId, { enforceReadOnlyInPlan: e.target.checked }),
             }),
           ),
-          h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 10 } },
+          h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 10, gap: 6, flexWrap: 'wrap' } },
             (phase === 'executing' || phase === 'reviewing') && h('button', {
               type: 'button',
               className: 'dsho-btn sm',
               onClick: () => void store.forceHandback(sessionId),
             }, t('handbackNow')),
+            sessionId && (getSidebarRight?.() || ctx.get?.('sidebarRight')) && h('button', {
+              type: 'button',
+              className: 'dsho-btn sm',
+              onClick: () => {
+                setOpen(false)
+                openSessionSidePane(getSidebarRight?.() || ctx.get?.('sidebarRight'), sessionId)
+              },
+            }, t('sidepane.open')),
             h('button', {
               type: 'button',
               className: 'dsho-btn sm',
@@ -2101,7 +2363,10 @@ window.__ModuleLoader__.load({
         const store = createStore(ctx)
         ctx.effect(() => () => store.dispose(), 'dsh-orchestrator store')
 
-        const ComposerSlot = ({ sessionId }) => h(ComposerControl, { store, ctx, sessionId, t })
+        let sidebarRightRef = null
+        const getSidebarRight = () => sidebarRightRef || ctx.get?.('sidebarRight') || null
+
+        const ComposerSlot = ({ sessionId }) => h(ComposerControl, { store, ctx, sessionId, getSidebarRight, t })
         ctx.slots.inject('conversation.input.left', () => ctx.slots.register({
           name: 'conversation.input.left',
           id: PANEL_ID,
@@ -2122,6 +2387,46 @@ window.__ModuleLoader__.load({
           key: PANEL_ID,
           locale: NS,
         }, () => h(ControlPanel, { store, t })))
+
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['sidebarRight', 'sidebarRightTabs'], (rightCtx) => {
+            sidebarRightRef = rightCtx.sidebarRight
+            rightCtx.effect(() => () => {
+              if (sidebarRightRef === rightCtx.sidebarRight) sidebarRightRef = null
+            }, 'dsh-orchestrator: clear sidebarRight ref')
+
+            rightCtx.effect(() => rightCtx.sidebarRightTabs.register({
+              id: PANEL_ID,
+              kind: RIGHT_TAB_KIND,
+              priority: 'extension',
+              title: () => t('panel'),
+              guide: [{
+                id: 'session',
+                order: 40,
+                title: () => t('panel'),
+                description: () => t('sidepane.guideDesc'),
+                icon: OrchestratorIcon,
+              }],
+            }), 'dsh-orchestrator: right sidebar tab type')
+
+            const SidePaneSlot = ({ sessionId }) => h(SessionSidePane, { store, ctx, sessionId, t })
+            rightCtx.effect(() => rightCtx.slots.inject('sidebar.right.pane.tab', () => rightCtx.slots.register({
+              name: 'sidebar.right.pane.tab',
+              key: PANEL_ID,
+              locale: NS,
+              inject: (sessionId) => ({ sessionId }),
+            }, SidePaneSlot)), 'dsh-orchestrator: right sidebar pane body')
+
+            const HeaderBtnSlot = ({ sessionId }) => h(SessionHeaderButton, { store, sidebarRight: rightCtx.sidebarRight, sessionId, t })
+            rightCtx.effect(() => rightCtx.slots.inject('conversation.session.header.utilities', () => rightCtx.slots.register({
+              name: 'conversation.session.header.utilities',
+              id: PANEL_ID,
+              order: 15,
+              locale: NS,
+              inject: (sessionId) => ({ sessionId }),
+            }, HeaderBtnSlot)), 'dsh-orchestrator: session header utility button')
+          })
+        }
       },
     }
   },
