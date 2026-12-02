@@ -178,8 +178,11 @@ test('client.js renders all four tabs with populated state without throwing', ()
     assert.ok(main && typeof main.Component === 'function', 'main panel component must be registered')
     const text = []
     assert.doesNotThrow(() => renderElement(main.Component(), 0, text), `rendering tab "${tab}" must not throw`)
-    const joined = text.join(' ')
-    if (tab === 'overview') assert.match(joined, /reviewer\.offHint/)
+  const joined = text.join(' ')
+  if (tab === 'overview') {
+    assert.match(joined, /reviewer\.offHint/)
+    assert.match(joined, /fallbackExecutor/)
+  }
     if (tab === 'impact') {
       assert.match(joined, /impact\.unpricedWarn/)
       assert.match(joined, /impact\.disclaimer/)
@@ -229,6 +232,9 @@ test('client.js registers and renders per-session right sidebar pane and header 
   const factory = loadClientFactory()
   const state = makeState()
   const session = state.sessions[0]
+  session.executor = { provider: 'workbuddy', model: 'hy4flash', reasoningEffort: 'high' }
+  session.lastExecutorError = { ts: Date.now(), model: 'workbuddy/hy4flash', message: '429 rate limited' }
+  state.global.executor = session.executor
   state.sessionSnapshots[session.sessionId] = {
     effective: { ...state.global, enabled: true },
     session,
@@ -293,6 +299,7 @@ test('client.js registers and renders per-session right sidebar pane and header 
   assert.doesNotThrow(() => renderElement(paneReg.Component({ sessionId: session.sessionId }), 0, paneText))
   const paneJoined = paneText.join(' ')
   assert.match(paneJoined, /mode\.direct/)
+  assert.match(paneJoined, /sidepane\.execError/)
   assert.match(paneJoined, /impact\.disclaimer/)
   assert.match(paneJoined, /openai\/gpt-x/)
   assert.match(paneJoined, /sessions\.verifyEvidence/)

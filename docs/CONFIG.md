@@ -15,7 +15,7 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning and Final Review (`reviewing`). |
 | `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning and Final Review (`reviewing`), including read-only ones. |
 | `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner/Reviewer → Executor handoffs per turn (dedicated Reviewer is also capped at 2 review rounds per turn). |
-| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Ask the Executor to compact once before returning to Planner (or dedicated Reviewer) at this context size. |
+| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
 
 ## Host-only config fields
@@ -26,6 +26,7 @@ These come from `cordis.patch.yml` / schemastery config and are not persisted po
 |---|---|
 | `plannerProvider`, `plannerModel`, `plannerReasoningEffort` | Fallback Planner route. |
 | `executorProvider`, `executorModel`, `executorReasoningEffort` | Fallback Executor route. |
+| `fallbackExecutorProvider`, `fallbackExecutorModel`, `fallbackExecutorReasoningEffort` | Optional secondary Executor route when primary Executor hits an upstream error (e.g. HTTP 429). |
 | `reviewerProvider`, `reviewerModel`, `reviewerReasoningEffort` | Optional fallback Reviewer route for Final Review (defaults to Planner when unset). |
 | `overridePersisted` | When true, host config overrides persisted global settings at startup. |
 | `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |

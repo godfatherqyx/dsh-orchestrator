@@ -209,6 +209,7 @@ export function createOrchestratorRemote({
       routeStatus: {
         planner: statusFor(g.planner),
         executor: statusFor(g.executor),
+        fallbackExecutor: statusFor(g.fallbackExecutor),
         reviewer: statusFor(g.reviewer),
       },
       catalogAvailable: Array.isArray(raw?.providers) && raw.providers.length > 0,
@@ -237,11 +238,12 @@ export function createOrchestratorRemote({
 
   async function validateRoutePatch(patch, current) {
     if (!patch || typeof patch !== 'object') return { ok: true }
-    const needsCatalog = ['planner', 'executor', 'reviewer'].some((role) => patch[role])
+    const routeFields = ['planner', 'executor', 'fallbackExecutor', 'reviewer']
+    const needsCatalog = routeFields.some((role) => patch[role])
     let catalog = null
     if (needsCatalog) catalog = (await getCatalog(false)) // fresh/TTL catalog for writes
     const normalized = {}
-    for (const role of ['planner', 'executor', 'reviewer']) {
+    for (const role of routeFields) {
       if (!patch[role]) continue
       const r = normalizeRoute(patch[role])
       if (!r) return { ok: false, error: `Invalid ${role} route.` }
@@ -302,6 +304,9 @@ export function createOrchestratorRemote({
       }
     }
     store.updateSession(sessionId, effectivePatch)
+    if (effectivePatch && 'executor' in effectivePatch && typeof controller.onExecutorRouteUpdated === 'function') {
+      controller.onExecutorRouteUpdated(sessionId)
+    }
     if (effectivePatch && 'directExecutor' in effectivePatch) {
       if (typeof controller.setDirectMode !== 'function') {
         restoreStoreSnapshot(snapshot)
@@ -319,7 +324,7 @@ export function createOrchestratorRemote({
       controller.clearRuntime(sessionId)
     }
     const agent = getAgent(sessionId)
-    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
+    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
       syncAgentModelForPhase(agent)
     }
     return { ok: true, ...controller.getSnapshot(sessionId) }

@@ -44,6 +44,10 @@ window.__ModuleLoader__.load({
       'mode.directHint': 'Simple tasks stay on Executor with zero prompt/cache overhead (tracked as Single; auto-escalates if stuck).',
       planner: 'Planner Model',
       executor: 'Executor Model',
+      fallbackExecutor: 'Fallback Executor (Optional, 429/error failover)',
+      'fallbackExecutor.none': 'None (manual recovery)',
+      'fallbackExecutor.hint': 'Auto-resumes active plan if primary Executor fails with 429 / upstream error.',
+      'executor.effortHint': 'Tip: High/max thinking effort on Executor slows each step ~3×; default or medium is usually faster for implementation.',
       reviewer: 'Reviewer Model (Optional Final Review)',
       'reviewer.sameAsPlanner': 'Same as Planner (default)',
       'reviewer.offHint': 'Final review is currently Off — switch it to Smart or Always for the Reviewer model to run.',
@@ -159,6 +163,7 @@ window.__ModuleLoader__.load({
       'sidepane.notEnabledTitle': 'Orchestrator is off in this session',
       'sidepane.notEnabledBody': 'Enable it from the composer chip below or click below to activate with your global defaults.',
       'sidepane.enableNow': 'Enable in Session',
+      'sidepane.execError': 'Executor upstream error ({model}): {message}',
     }
 
     const zh = {
@@ -183,6 +188,10 @@ window.__ModuleLoader__.load({
       'mode.directHint': '简单任务直连 Executor，零提示词/缓存开销（记入 Single，不计入编排节省；卡住自动升回 Planner）。',
       planner: '高阶规划模型 (Planner)',
       executor: '低阶执行模型 (Executor)',
+      fallbackExecutor: '备用执行模型 (Fallback，可选)',
+      'fallbackExecutor.none': '不配置（异常时手动处理）',
+      'fallbackExecutor.hint': '主 Executor 遇到 429 限流或上游报错中断时，自动切至备用模型续跑当前计划。',
+      'executor.effortHint': '提示：Executor 开启 high/max 思考强度会使单步耗时增加约 3 倍，日常实施建议默认或 medium 档位。',
       reviewer: '独立终审模型 (Reviewer，可选)',
       'reviewer.sameAsPlanner': '沿用 Planner（默认）',
       'reviewer.offHint': '当前终审策略为「关闭」— 切换为「智能按需」或「每轮必审」后，配置的 Reviewer 模型才会执行终审。',
@@ -298,6 +307,7 @@ window.__ModuleLoader__.load({
       'sidepane.notEnabledTitle': '当前会话未开启编排器',
       'sidepane.notEnabledBody': '可通过下方输入框编排胶囊开启，或点击下方按钮按全局默认路由启用。',
       'sidepane.enableNow': '在此会话启用',
+      'sidepane.execError': 'Executor 上游异常（{model}）：{message}',
     }
 
     function routeKey(route) {
@@ -584,6 +594,7 @@ window.__ModuleLoader__.load({
           directOnce: Boolean(s.directOnce),
           planner: eff.planner,
           executor: eff.executor,
+          fallbackExecutor: eff.fallbackExecutor || null,
           reviewer: eff.reviewer || null,
           activePlanSummary: s.activePlanSummary,
           activePlan: s.activePlan,
@@ -601,6 +612,7 @@ window.__ModuleLoader__.load({
           historyCount: Array.isArray(s.history) ? s.history.length : 0,
           history: Array.isArray(s.history) ? s.history : [],
           verification: s.verification ?? null,
+          lastExecutorError: s.lastExecutorError ?? null,
         }
         return list.map((item) => (item.sessionId === sessionId ? { ...item, ...patch } : item))
       }
@@ -1413,7 +1425,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: `dsho-tl-node ${nodeKind}` }, h(TimelineGlyph, { type: ev.type })),
                     h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap' } },
                       h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'handback' || ev.type === 'error_failover' || ev.type === 'direct_escalate' ? 'warn' : (ev.type === 'direct_enter' || ev.type === 'direct_exit' ? 'direct' : 'plan'))}` }, ev.type),
+                        h('span', { className: `dsho-badge ${ev.type === 'handoff' || ev.type === 'pre_return_compact' ? 'exec' : (ev.type === 'executor_error' ? 'bad' : (ev.type === 'handback' || ev.type === 'error_failover' || ev.type === 'direct_escalate' || ev.type === 'executor_fallback' ? 'warn' : (ev.type === 'direct_enter' || ev.type === 'direct_exit' ? 'direct' : 'plan')))}` }, ev.type),
                         h('span', { className: 'dsho-mono' }, `${ev.fromModel || '?'} → ${ev.toModel || '?'}`),
                       ),
                       h('span', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-tertiary)' } }, `${fmtTime(ev.ts)}${delta}`),
@@ -1669,6 +1681,7 @@ window.__ModuleLoader__.load({
 
     function SessionSidePane({ store, ctx, sessionId, t }) {
       const snap = useStore(store)
+      const [optimisticMode, setOptimisticMode] = useState(null)
 
       useEffect(() => {
         if (!sessionId) return
@@ -1691,6 +1704,8 @@ window.__ModuleLoader__.load({
       const phase = sess?.phase || 'planning'
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
       const history = Array.isArray(sess?.history) ? sess.history : []
+      useEffect(() => { setOptimisticMode(null) }, [phase, sess?.directOnce])
+      const activeModeId = optimisticMode || (phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch')
       const badgeClass = eff.enabled
         ? (phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')))
         : ''
@@ -1705,6 +1720,8 @@ window.__ModuleLoader__.load({
         snap.error && h('div', { className: 'dsho-err' }, snap.error),
         snap.telemetryError && h('div', { className: 'dsho-err' },
           t('sessions.telemetryError', { error: snap.telemetryError })),
+        sess?.lastExecutorError && h('div', { className: 'dsho-err' },
+          t('sidepane.execError', { model: sess.lastExecutorError.model || 'Executor', message: sess.lastExecutorError.message || '' })),
 
         h('section', { className: 'dsho-card' },
           h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 } },
@@ -1744,14 +1761,17 @@ window.__ModuleLoader__.load({
           ready && sessionId && h('div', { style: { marginTop: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'orch', label: t('mode.orchestrated'), active: phase !== 'direct', patch: { directExecutor: false } },
-                { id: 'direct', label: t('mode.direct'), active: phase === 'direct' && !sess?.directOnce, patch: { directExecutor: true } },
-                { id: 'once', label: t('mode.directOnce'), active: phase === 'direct' && Boolean(sess?.directOnce), patch: { directExecutor: 'once' } },
+                { id: 'orch', label: t('mode.orchestrated'), active: activeModeId === 'orch', patch: { directExecutor: false } },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
-                onClick: () => void store.updateSession(sessionId, m.patch),
+                onClick: () => {
+                  setOptimisticMode(m.id)
+                  void store.updateSession(sessionId, m.patch)
+                },
               }, m.label)),
             ),
             phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
@@ -1867,6 +1887,7 @@ window.__ModuleLoader__.load({
       const snap = useStore(store)
       const [open, setOpen] = useState(false)
       const [pos, setPos] = useState({ left: 16, bottom: 56 })
+      const [optimisticMode, setOptimisticMode] = useState(null)
       const btnRef = useRef(null)
       const popRef = useRef(null)
 
@@ -1902,6 +1923,8 @@ window.__ModuleLoader__.load({
       const sess = sessSnap?.session
       const phase = sess?.phase || 'planning'
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
+      useEffect(() => { setOptimisticMode(null) }, [phase, sess?.directOnce])
+      const activeModeId = optimisticMode || (phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch')
 
       const chipClass = ready
         ? `dsho-chip ${phase === 'direct' ? 'active-direct' : (phase === 'executing' ? 'active-exec' : (phase === 'reviewing' ? 'active-rev' : 'active-plan'))}`
@@ -1941,17 +1964,22 @@ window.__ModuleLoader__.load({
               onChange: (e) => void store.updateSession(sessionId, { enabled: e.target.checked }),
             }),
           ),
+          sess?.lastExecutorError && h('div', { className: 'dsho-err', style: { marginBottom: 8 } },
+            t('sidepane.execError', { model: sess.lastExecutorError.model || 'Executor', message: sess.lastExecutorError.message || '' })),
           ready && h('div', { style: { marginBottom: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'orch', label: t('mode.orchestrated'), active: phase !== 'direct', patch: { directExecutor: false } },
-                { id: 'direct', label: t('mode.direct'), active: phase === 'direct' && !sess?.directOnce, patch: { directExecutor: true } },
-                { id: 'once', label: t('mode.directOnce'), active: phase === 'direct' && Boolean(sess?.directOnce), patch: { directExecutor: 'once' } },
+                { id: 'orch', label: t('mode.orchestrated'), active: activeModeId === 'orch', patch: { directExecutor: false } },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
-                onClick: () => void store.updateSession(sessionId, m.patch),
+                onClick: () => {
+                  setOptimisticMode(m.id)
+                  void store.updateSession(sessionId, m.patch)
+                },
               }, m.label)),
             ),
             phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
@@ -1969,6 +1997,18 @@ window.__ModuleLoader__.load({
             catalog: snap.catalog,
             t,
             onChange: (route) => void store.updateSession(sessionId, { executor: route }),
+          }),
+          ['high', 'max', 'xhigh'].includes(eff.executor?.reasoningEffort) && h('p', {
+            className: 'dsho-sub',
+            style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' },
+          }, t('executor.effortHint')),
+          h(RouteSelector, {
+            label: t('fallbackExecutor'),
+            value: eff.fallbackExecutor || null,
+            catalog: snap.catalog,
+            emptyLabel: t('fallbackExecutor.none'),
+            t,
+            onChange: (route) => void store.updateSession(sessionId, { fallbackExecutor: route }),
           }),
           h(RouteSelector, {
             label: t('reviewer'),
@@ -1999,6 +2039,7 @@ window.__ModuleLoader__.load({
               onClick: () => void store.updateGlobal({
                 planner: eff.planner,
                 executor: eff.executor,
+                fallbackExecutor: eff.fallbackExecutor ?? null,
                 reviewer: eff.reviewer ?? null,
                 reviewEverySteps: eff.reviewEverySteps,
                 finalReview: eff.finalReview,
@@ -2200,6 +2241,19 @@ window.__ModuleLoader__.load({
                   t,
                   onChange: (route) => void store.updateGlobal({ executor: route }, t('saved.global')),
                 }),
+                ['high', 'max', 'xhigh'].includes(g.executor?.reasoningEffort) && h('p', {
+                  className: 'dsho-sub',
+                  style: { fontSize: 11, marginTop: -4, marginBottom: 10, color: 'var(--color-amber-500,#f59e0b)' },
+                }, t('executor.effortHint')),
+                h(RouteSelector, {
+                  label: t('fallbackExecutor'),
+                  value: g.fallbackExecutor || null,
+                  catalog: snap.catalog,
+                  emptyLabel: t('fallbackExecutor.none'),
+                  t,
+                  onChange: (route) => void store.updateGlobal({ fallbackExecutor: route }, t('saved.global')),
+                }),
+                h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 10 } }, t('fallbackExecutor.hint')),
                 h(RouteSelector, {
                   label: t('reviewer'),
                   value: g.reviewer || null,

@@ -58,6 +58,7 @@ function normalizeGlobal(raw) {
     defaultEnabled: typeof g.defaultEnabled === 'boolean' ? g.defaultEnabled : DEFAULT_GLOBAL_CONFIG.defaultEnabled,
     planner: normalizeRoute(g.planner),
     executor: normalizeRoute(g.executor),
+    fallbackExecutor: normalizeRoute(g.fallbackExecutor),
     reviewer: normalizeRoute(g.reviewer),
     reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
     finalReview: normalizeFinalReview(g.finalReview, DEFAULT_GLOBAL_CONFIG.finalReview),
@@ -107,6 +108,7 @@ function normalizeSession(raw) {
   if (typeof raw.enabled === 'boolean') base.enabled = raw.enabled
   if (raw.planner !== undefined) base.planner = raw.planner === null ? null : normalizeRoute(raw.planner)
   if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
+  if (raw.fallbackExecutor !== undefined) base.fallbackExecutor = raw.fallbackExecutor === null ? null : normalizeRoute(raw.fallbackExecutor)
   if (raw.reviewer !== undefined) base.reviewer = raw.reviewer === null ? null : normalizeRoute(raw.reviewer)
   if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
   if (raw.finalReview !== undefined && raw.finalReview !== null) {
@@ -144,6 +146,7 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     enabled: session && typeof session.enabled === 'boolean' ? session.enabled : globalCfg.defaultEnabled,
     planner: session && session.planner !== undefined ? session.planner : globalCfg.planner,
     executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
+    fallbackExecutor: session && session.fallbackExecutor !== undefined ? session.fallbackExecutor : globalCfg.fallbackExecutor,
     reviewer: session && session.reviewer !== undefined ? session.reviewer : globalCfg.reviewer,
     reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
     finalReview: session && session.finalReview !== undefined ? normalizeFinalReview(session.finalReview, globalCfg.finalReview) : globalCfg.finalReview,
@@ -280,6 +283,14 @@ export class OrchestratorStore {
       })
       if (executor) g.executor = executor
     }
+    if (force || g.fallbackExecutor === null) {
+      const fallbackExecutor = normalizeRoute({
+        provider: config.fallbackExecutorProvider,
+        model: config.fallbackExecutorModel,
+        reasoningEffort: config.fallbackExecutorReasoningEffort,
+      })
+      if (fallbackExecutor) g.fallbackExecutor = fallbackExecutor
+    }
     if (force || g.reviewer === null) {
       const reviewer = normalizeRoute({
         provider: config.reviewerProvider,
@@ -310,7 +321,7 @@ export class OrchestratorStore {
   }
 
   _hasExplicitPersistedGlobal() {
-    return this.data.global.planner !== null || this.data.global.executor !== null || this.data.global.reviewer !== null || this.data.global.defaultEnabled
+    return this.data.global.planner !== null || this.data.global.executor !== null || this.data.global.fallbackExecutor !== null || this.data.global.reviewer !== null || this.data.global.defaultEnabled
   }
 
   getGlobal() {
@@ -370,6 +381,7 @@ export class OrchestratorStore {
     if (typeof patch.defaultEnabled === 'boolean') g.defaultEnabled = patch.defaultEnabled
     if (patch.planner !== undefined) g.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
     if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    if (patch.fallbackExecutor !== undefined) g.fallbackExecutor = patch.fallbackExecutor === null ? null : normalizeRoute(patch.fallbackExecutor)
     if (patch.reviewer !== undefined) g.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
     if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
     if (patch.finalReview !== undefined) g.finalReview = normalizeFinalReview(patch.finalReview, g.finalReview)
@@ -397,6 +409,10 @@ export class OrchestratorStore {
     if ('executor' in patch) {
       if (patch.executor === undefined) delete s.executor
       else s.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
+    }
+    if ('fallbackExecutor' in patch) {
+      if (patch.fallbackExecutor === undefined) delete s.fallbackExecutor
+      else s.fallbackExecutor = patch.fallbackExecutor === null ? null : normalizeRoute(patch.fallbackExecutor)
     }
     if ('reviewer' in patch) {
       if (patch.reviewer === undefined) delete s.reviewer
@@ -447,6 +463,7 @@ export class OrchestratorStore {
     delete s.enabled
     delete s.planner
     delete s.executor
+    delete s.fallbackExecutor
     delete s.reviewer
     // Derived from SESSION_OVERRIDABLE_KEYS so newly added policy fields cannot
     // be forgotten here (compactBeforePlannerTokens/failover used to leak).

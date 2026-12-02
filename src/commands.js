@@ -21,6 +21,7 @@ function renderStatus(controller, sessionId) {
     `- Phase: ${s?.phase === 'direct' ? (s.directOnce ? 'direct (once)' : 'direct') : (s?.phase || 'planning')}`,
     `- Planner: ${formatRoute(eff.planner)}`,
     `- Executor: ${formatRoute(eff.executor)}`,
+    `- Fallback Executor: ${eff.fallbackExecutor ? formatRoute(eff.fallbackExecutor) : 'none'}`,
     `- Reviewer: ${eff.reviewer ? formatRoute(eff.reviewer) : 'same as Planner'}${eff.reviewer && eff.finalReview === 'off' ? ' (inactive while final-review is off)' : ''}`,
     `- Periodic review: ${eff.reviewEverySteps > 0 ? `every ${eff.reviewEverySteps} executor step(s)` : 'off'}`,
     `- Final review: ${eff.finalReview}`,
@@ -46,6 +47,7 @@ function renderHelp() {
     '  plan                               Return from Direct Executor to Orchestrated Planner mode',
     '  planner <provider/model|model> [effort] [--custom]  Set high-tier Planner model',
     '  executor <provider/model|model> [effort] [--custom] Set low-tier Executor model',
+    '  fallback <provider/model|off> [effort] [--custom]   Optional backup Executor on 429/upstream error',
     '  reviewer <provider/model|planner|off> [effort] [--custom] Optional dedicated Final Review model',
     '  pair <planner> <executor> [--custom] Set both for this session; --custom allows unknown IDs',
     '  usage                              Show per-role & per-model token/cost breakdown for this session',
@@ -197,20 +199,25 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return { kind: 'success', text: renderUsage(sessionTel, store.getPricingOverrides()) }
   }
 
-  if (sub === 'planner' || sub === 'executor' || sub === 'reviewer' || (sub === 'set' && (tokens[1] === 'planner' || tokens[1] === 'executor' || tokens[1] === 'reviewer'))) {
-    const role = sub === 'set' ? tokens[1].toLowerCase() : sub
+  if (sub === 'planner' || sub === 'executor' || sub === 'reviewer' || sub === 'fallback' || sub === 'fallback-executor' || (sub === 'set' && ['planner', 'executor', 'reviewer', 'fallback', 'fallback-executor'].includes(tokens[1]))) {
+    const rawRole = sub === 'set' ? tokens[1].toLowerCase() : sub
+    const role = (rawRole === 'fallback' || rawRole === 'fallback-executor') ? 'fallbackExecutor' : rawRole
     const argStart = sub === 'set' ? 2 : 1
     const filtered = tokens.filter((t) => t !== '--custom')
     const rawModel = filtered[argStart]
     const rawEffort = filtered[argStart + 1]
     const customOk = tokens.includes('--custom')
     if (!rawModel) {
-      return { kind: 'error', text: `Usage: /orchestrator ${role} <provider/model|model${role === 'reviewer' ? '|planner|off' : ''}> [reasoningEffort]` }
+      return { kind: 'error', text: `Usage: /orchestrator ${rawRole} <provider/model|model${role === 'reviewer' ? '|planner|off' : (role === 'fallbackExecutor' ? '|off' : '')}> [reasoningEffort]` }
     }
     if (role === 'reviewer' && ['planner', 'clear', 'off', 'none', 'same'].includes(rawModel.toLowerCase())) {
       store.updateSession(sessionId, { reviewer: null })
       controller.syncAgentModelForPhase(agent)
       return { kind: 'success', text: 'Reviewer cleared (final review will use Planner).' }
+    }
+    if (role === 'fallbackExecutor' && ['clear', 'off', 'none'].includes(rawModel.toLowerCase())) {
+      store.updateSession(sessionId, { fallbackExecutor: null })
+      return { kind: 'success', text: 'Fallback Executor cleared.' }
     }
     const catalog = await fetchModelCatalog(llm)
     const parsed = parseRouteInput(rawModel, catalog, rawEffort, { requireCustom: !customOk, allowLiveProvider: true })
@@ -218,7 +225,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     let avail = validateRouteAvailable(llm, parsed.route, catalog)
     if (!avail.ok) return { kind: 'error', text: avail.error }
     // Only a live-confirmed catalog model is used without explicit consent.
-    const roleTitle = role === 'planner' ? 'Planner' : (role === 'executor' ? 'Executor' : 'Reviewer')
+    const roleTitle = role === 'planner' ? 'Planner' : (role === 'executor' ? 'Executor' : (role === 'fallbackExecutor' ? 'Fallback Executor' : 'Reviewer'))
     if (!customOk && (avail.status === 'custom' || avail.status === 'unverified')) {
       const want = parsed.route.provider && parsed.route.model
         ? `${parsed.route.provider}/${parsed.route.model}`
@@ -233,6 +240,9 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       : ''
 
     store.updateSession(sessionId, { [role]: parsed.route })
+    if (role === 'executor' && typeof controller.onExecutorRouteUpdated === 'function') {
+      controller.onExecutorRouteUpdated(sessionId)
+    }
     controller.syncAgentModelForPhase(agent)
     const inactiveHint = role === 'reviewer' && store.getEffective(sessionId).finalReview === 'off'
       ? ' (Note: final-review is currently off; enable smart or always for Reviewer to run.)'

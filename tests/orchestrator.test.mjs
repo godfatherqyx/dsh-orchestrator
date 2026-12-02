@@ -39,12 +39,14 @@ function createMockLlm() {
 function createMockAgent(id = 'sess-1') {
   const selections = []
   const steered = []
+  const followups = []
   let current = { provider: 'openai', model: 'gpt-6.2-sol' }
   return {
     id,
     status: 'idle',
     selections,
     steered,
+    followups,
     model: {
       current: () => current,
       select: (sel) => {
@@ -53,6 +55,7 @@ function createMockAgent(id = 'sess-1') {
       },
     },
     steer: (msg) => steered.push(msg),
+    followup: (msg) => followups.push(msg),
     session: { id },
   }
 }
@@ -491,7 +494,7 @@ test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool
   }
 })
 
-test('pre-return compact & pacing: Executor compacts once when context >= threshold, stays silent below threshold', async () => {
+test('pre-return compact & pacing: idle host compaction runs on Executor before Planner/FinalReview, no fake compress steer', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-compact-'))
   let store
   try {
@@ -506,39 +509,51 @@ test('pre-return compact & pacing: Executor compacts once when context >= thresh
       compactBeforePlannerTokens: 120000,
     })
     const llm = createMockLlm()
-    const controller = new OrchestratorController({ store, llm })
+    const compactCalls = []
+    const compaction = {
+      compactNow: async (ag) => {
+        compactCalls.push({ model: ag.model.current().model })
+        return { shadowedTokenCount: 95000 }
+      },
+    }
+    const controller = new OrchestratorController({ store, llm, getCompaction: () => compaction })
     const agent = createMockAgent('sess-compact')
     controller.onAgentCreated(agent)
 
-    // 1. Below threshold (80K) -> no pre-return compact steer
+    // 1. Below threshold (80K) -> no idle compaction queued, switches straight to Planner
     controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Small', plan: '- Small task' }, { agent, callId: 'hc1', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 80000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } } })
     controller.onTurnStopping({ agent })
     assert.equal(agent.steered.length, 0)
     assert.equal(store.getSession('sess-compact').phase, 'planning')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(compactCalls.length, 0)
 
-    // 2. Above threshold (150K) -> steers pre_return_compact on Executor once, suppresses post-compress anchor, then exits cleanly
+    // 2. Above threshold (150K) -> keeps model on Executor, runs compactNow on idle, then switches to Planner
     controller.onInboxClaimed(agent, { source: { kind: 'user' } })
     await controller.executeHandoff({ summary: 'Large', plan: '- Large task' }, { agent, callId: 'hc2', signal: new AbortController().signal })
     controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 2000, cacheReadTokens: 148000, cacheWriteTokens: 0, outputTokens: 600 } } })
     controller.onTurnStopping({ agent })
-    assert.equal(agent.steered.length, 1)
-    assert.match(agent.steered[0].content[0].text, /\[orchestrator: pre-return compact\]/)
-    assert.equal(store.getSession('sess-compact').phase, 'executing')
+    assert.equal(agent.steered.length, 0, 'must NOT steer fake compress tool prompt')
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017', 'must stay on cheap Executor for idle compaction')
+    await controller.onAgentStatus(agent, 'idle')
+    assert.equal(compactCalls.length, 1)
+    assert.equal(compactCalls[0].model, 'deepseek-v4.1-flash-1017')
+    assert.equal(agent.model.current().model, 'gpt-6.2-sol')
+    assert.equal(store.getSession('sess-compact').history.some((h) => h.type === 'pre_return_compact' && /95K/.test(h.summary)), true)
 
-    // Simulate compress tool result during pre-return compact -> must NOT set pendingPhaseAnchor
-    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'compress', callId: 'cmp-ret' } })
-    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { message: { toolCallId: 'cmp-ret' } } })
-    const afterRetCmp = await controller.onPreStep({ agent, messages: [], step: 2, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
-    assert.equal(afterRetCmp.messages.length, 0)
-
-    // Second onTurnStopping finishes cleanly without looping
+    // 3. Above threshold + Final Review needed -> compacts on idle Executor, then wakes Final Review via followup
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
+    await controller.executeHandoff({ summary: 'Large review', plan: '- Risky', review: 'required' }, { agent, callId: 'hc3', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'assistant/message', data: { usage: { inputTokens: 160000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 500 } } })
     controller.onTurnStopping({ agent })
-    assert.equal(agent.steered.length, 1)
-    assert.equal(store.getSession('sess-compact').phase, 'planning')
+    await controller.onAgentStatus(agent, 'idle')
+    assert.equal(compactCalls.length, 2)
+    assert.equal(agent.followups.length, 1)
+    assert.match(agent.followups[0].content[0].text, /\[final review\]|\[plan review\]/)
 
-    // 3. /orchestrator compact 80k and off
+    // 4. /orchestrator compact 80k and off
     const cmd80 = await handleOrchestratorCommand({ agent, rawInput: 'compact 80k', controller, store, llm })
     assert.equal(cmd80.kind, 'success')
     assert.equal(store.getEffective('sess-compact').compactBeforePlannerTokens, 80000)
@@ -1266,6 +1281,79 @@ test('upgraded smart finalReview: triggers on unobserved verifyCommand, >=3 unve
     }
     controller.onTurnStopping({ agent })
     assert.equal(agent.steered.length, 3)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('real-usage fixes: fallbackExecutor 429 auto-resume, verifyCommand subcommands, direct dedup, nudge cap, refined firstPass', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-real-fixes-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'qwen-token-plan-cn', model: 'deepseek-v4.1-flash-1017' },
+      fallbackExecutor: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      finalReview: 'smart',
+    })
+    const llm = createMockLlm()
+    const controller = new OrchestratorController({ store, llm, planNudgeAfterSteps: 5, maxPlanNudgesPerPhase: 2 })
+    const agent = createMockAgent('sess-real-fixes')
+    controller.onAgentCreated(agent)
+
+    // 1. Planning nudges capped at 2
+    let nudgeCount = 0
+    for (let s = 1; s <= 15; s += 1) {
+      const dec = await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      if (dec.messages.length > 0) nudgeCount += 1
+    }
+    assert.equal(nudgeCount, 2)
+
+    // 2. verifyCommand subcommand coverage + refined firstPass (1 non-fatal tool error doesn't veto firstPass)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+    await controller.executeHandoff({
+      summary: 'Compound verify',
+      plan: '- Run',
+      verifyCommand: 'cd /tmp/app && python3 integrate.py && node --check dist/app.js && node test_labs.js',
+    }, { agent, callId: 'hf-sub', signal: new AbortController().signal })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { isError: true, error: 'grep miss', callId: 'g1' } })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: 'b1', arguments: JSON.stringify({ command: 'python3 integrate.py' }) } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: 'b1', isError: false } })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { name: 'bash', callId: 'b2', arguments: JSON.stringify({ command: 'node --check dist/app.js && node test_labs.js' }) } })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: 'b2', isError: false } })
+    assert.equal(controller._runtimeFor('sess-real-fixes').verifyEvidence.status, 'unconfirmed')
+    // Non-fatal tool error still triggers smart final review, and turn still counts as firstPass=1 once review concludes
+    controller.onTurnStopping({ agent })
+    controller.onTurnStopping({ agent })
+    assert.equal(store.getSession('sess-real-fixes').firstPassTurns, 1)
+
+    // 3. fallbackExecutor auto-switches on turn/end upstream error (e.g. 429) and resumes via followup
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    await controller.executeHandoff({ summary: '429 test', plan: '- Do work' }, { agent, callId: 'hf-429', signal: new AbortController().signal })
+    assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
+    controller.onSessionEvent(agent.session, { type: 'turn/end', data: { reason: { kind: 'error', error: { message: '429 rate limited' } } } })
+    assert.equal(agent.model.current().model, 'qwen4-max')
+    assert.equal(agent.followups.length, 1)
+    assert.match(agent.followups[0].content[0].text, /Fallback Executor/)
+    assert.equal(store.getSession('sess-real-fixes').phase, 'executing')
+
+    // 4. Manual executor swap mid-execution resumes cleanly on next user message without user_interrupt
+    const swapCmd = await handleOrchestratorCommand({ agent, rawInput: 'executor openai/gpt-6-luna', controller, store, llm })
+    assert.equal(swapCmd.kind, 'success')
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 3)
+    assert.equal(store.getSession('sess-real-fixes').phase, 'executing')
+    assert.equal(agent.model.current().model, 'gpt-6-luna')
+
+    // 5. setDirectMode idempotency: repeated identical calls do not append duplicate direct_enter entries
+    const beforeLen = store.getSession('sess-real-fixes').history.length
+    controller.setDirectMode('sess-real-fixes', true, agent)
+    controller.setDirectMode('sess-real-fixes', true, agent)
+    const directEntries = store.getSession('sess-real-fixes').history.slice(beforeLen).filter((h) => h.type === 'direct_enter')
+    assert.equal(directEntries.length, 1)
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })

@@ -20,6 +20,9 @@ export default class OrchestratorService extends Service {
     executorProvider: z.string(),
     executorModel: z.string(),
     executorReasoningEffort: z.string(),
+    fallbackExecutorProvider: z.string(),
+    fallbackExecutorModel: z.string(),
+    fallbackExecutorReasoningEffort: z.string(),
     reviewerProvider: z.string(),
     reviewerModel: z.string(),
     reviewerReasoningEffort: z.string(),
@@ -44,6 +47,7 @@ export default class OrchestratorService extends Service {
       store: this.store,
       llm: ctx.llm,
       getUserQuestions: () => ctx.get('userQuestions'),
+      getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined) ?? ctx.compaction,
       logger: ctx.logger,
     })
     this.remote = createOrchestratorRemote({
@@ -91,6 +95,9 @@ export default class OrchestratorService extends Service {
       disposers.push(agent.ctx.on('agent/turn-stopping', (payload) => {
         this.controller.onTurnStopping(payload)
       }))
+      disposers.push(agent.ctx.on('agent/status', ({ status }) => {
+        void this.controller.onAgentStatus(agent, status)
+      }))
       const disposeAll = () => {
         for (const off of disposers) {
           try { off() } catch { /* ignore */ }
@@ -127,10 +134,11 @@ export default class OrchestratorService extends Service {
             ? 'single'
             : (s?.phase === 'executing' ? 'executor' : (s?.phase === 'reviewing' ? 'reviewer' : 'planner')))
           : 'single'
+        const rt = this.controller.runtime.get(sid)
         const routeHint = s?.phase === 'direct'
           ? eff.executor
           : (roleHint === 'executor'
-            ? eff.executor
+            ? (rt?.activeExecutorRoute || eff.executor)
             : (roleHint === 'reviewer' ? (eff.reviewer || eff.planner) : (roleHint === 'planner' ? eff.planner : null)))
         this.telemetry.recordSessionEvent(session, event, roleHint, routeHint)
       }

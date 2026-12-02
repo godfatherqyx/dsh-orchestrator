@@ -258,7 +258,7 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
       llm: live,
     })
     const initCat = await remote.getCatalog(false)
-    assert.deepEqual(initCat.routeStatus, { planner: 'unconfigured', executor: 'unconfigured', reviewer: 'unconfigured' })
+    assert.deepEqual(initCat.routeStatus, { planner: 'unconfigured', executor: 'unconfigured', fallbackExecutor: 'unconfigured', reviewer: 'unconfigured' })
 
     const setRes = await remote.updateGlobal({
       planner: { provider: 'p', model: 'my-custom', reasoningEffort: 'low' },
@@ -268,7 +268,7 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
     assert.equal(setRes.ok, true)
 
     const afterCat = await remote.getCatalog(false)
-    assert.deepEqual(afterCat.routeStatus, { planner: 'custom', executor: 'known', reviewer: 'unconfigured' })
+    assert.deepEqual(afterCat.routeStatus, { planner: 'custom', executor: 'known', fallbackExecutor: 'unconfigured', reviewer: 'unconfigured' })
 
     // Updating only reasoningEffort on an already-stored custom route succeeds without re-confirming
     const effortRes = await remote.updateGlobal({

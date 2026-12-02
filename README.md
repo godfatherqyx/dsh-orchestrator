@@ -149,6 +149,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator pair <planner> <executor> [--custom]` | 一键设置当前会话的 Planner 与 Executor 模型 |
 | `/orchestrator planner <model> [effort] [--custom]` | 单独修改 Planner 模型与思考强度 |
 | `/orchestrator executor <model> [effort] [--custom]` | 单独修改 Executor 模型与思考强度 |
+| `/orchestrator fallback <model\|off> [effort] [--custom]` | 设置或清除备用 Executor（主 Executor 遇 429/报错时自动切入续跑） |
 | `/orchestrator reviewer <model\|planner\|off> [effort] [--custom]` | 设置或清除独立 Final Review 模型（传 `planner`/`off` 恢复沿用 Planner） |
 | `/orchestrator models` | 列出当前 DSH 已发现的所有可用模型 |
 | `/orchestrator review <N\|off>` | 设置每 N 步触发一次检查点复核（`0`/`off` 为事件驱动，推荐） |

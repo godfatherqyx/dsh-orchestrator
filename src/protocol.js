@@ -102,6 +102,63 @@ export function extractShellCommand(toolArgs) {
   return ''
 }
 
+/** Split a compound shell command on top-level `&&` / `;` into normalized subcommands (dropping leading `cd`). */
+export function extractVerifySubcommands(command) {
+  if (typeof command !== 'string' || !command.trim()) return []
+  const parts = []
+  let cur = ''
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && quote !== '\'') {
+      cur += ch
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      cur += ch
+      continue
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === ';') {
+      parts.push(cur)
+      cur = ''
+      continue
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      parts.push(cur)
+      cur = ''
+      i += 1
+      continue
+    }
+    cur += ch
+  }
+  if (cur) parts.push(cur)
+
+  const seen = new Set()
+  const out = []
+  for (const p of parts) {
+    const norm = p.trim().replace(/\s+/g, ' ')
+    if (!norm || /^cd(?:\s+.*)?$/.test(norm)) continue
+    if (!seen.has(norm)) {
+      seen.add(norm)
+      out.push(norm)
+    }
+  }
+  return out
+}
+
 const MUTATING_SHELL_RULES = [
   { label: 'file redirection (> / >>)', re: /(?:^|[^<])(?:>>?|&>|\|>)(?!\s*&\d)/ },
   {
@@ -111,7 +168,7 @@ const MUTATING_SHELL_RULES = [
   { label: 'in-place sed/perl/ruby/awk (-i)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl|ruby)\b[^\n;|&]*\s-[a-zA-Z]*i|(?:^|[;\n|&]{1,2})\s*awk\b[^\n;|&]*\bi\s+inplace\b/i },
   {
     label: 'archive/remote/deploy command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:(?:tar\b[^\n;|&]*(?:\s-[a-zA-Z]*[cxr]|\s--(?:create|extract)))|zip\b|unzip\b|scp\b|rsync\b|ssh\b|sftp\b|docker\s+(?:exec|cp|run|build|compose)\b)/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:(?:tar\b[^\n;|&]*(?:\s-[a-zA-Z]*[cxr]|\s--(?:create|extract)))|zip\b|unzip\b|scp\b|rsync\b|sftp\b|docker\s+(?:exec|cp|run|build|compose)\b)/,
   },
   {
     label: 'mutating curl/wget',
@@ -128,6 +185,84 @@ const INLINE_SCRIPT_WRITE_RULES = [
   { label: 'Node file/FS write', re: /\b(?:writeFile|appendFile|createWriteStream|rm|unlink|mkdir|copyFile|rename)(?:Sync)?\s*\(/ },
 ]
 
+const SSH_ARG_FLAGS = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'])
+const REMOTE_MUTATING_RE = /\b(?:systemctl\s+(?:restart|stop|start|reload|enable|disable|mask|unmask)|service\s+\S+\s+(?:restart|stop|start|reload)|killall?|pkill|reboot|shutdown|poweroff|halt|apt(?:-get)?\s+(?:install|remove|purge|upgrade)|yum\s+(?:install|remove)|dnf\s+(?:install|remove)|crontab\s+-[er]|useradd|userdel|usermod|passwd)\b/
+
+function tokenizeShellSegment(seg) {
+  const tokens = []
+  let cur = ''
+  let quote = null
+  let escaped = false
+  let hasToken = false
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      hasToken = true
+      continue
+    }
+    if (ch === '\\' && quote !== '\'') {
+      escaped = true
+      hasToken = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      else cur += ch
+      hasToken = true
+      continue
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+      hasToken = true
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur)
+        cur = ''
+        hasToken = false
+      }
+      continue
+    }
+    cur += ch
+    hasToken = true
+  }
+  if (hasToken) tokens.push(cur)
+  return tokens
+}
+
+function extractSshRemoteCommand(rawCommand) {
+  // Find ssh segment(s) in raw command, skipping ssh options & target host.
+  const segments = String(rawCommand || '').split(/(?:&&|\|\||[;\n|])+/)
+  const remotes = []
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg)
+    let idx = 0
+    if (tokens[0] === 'sudo') idx += 1
+    if (tokens[idx] !== 'ssh') continue
+    idx += 1
+    while (idx < tokens.length) {
+      const tok = tokens[idx]
+      if (tok === '--') { idx += 1; break }
+      if (tok.startsWith('-')) {
+        if (SSH_ARG_FLAGS.has(tok) && tok.length === 2) idx += 2
+        else idx += 1
+        continue
+      }
+      break
+    }
+    // tokens[idx] is destination host; remaining tokens form remote command
+    if (idx >= tokens.length) {
+      remotes.push('')
+    } else {
+      remotes.push(tokens.slice(idx + 1).join(' ').trim())
+    }
+  }
+  return remotes
+}
+
 /**
  * Detect whether a bash/shell command performs file writes, in-place edits, or remote deploys
  * so Planning phase read-only guard closes the `bash cat > file` / `python write` bypass.
@@ -135,11 +270,27 @@ const INLINE_SCRIPT_WRITE_RULES = [
 export function detectMutatingShellCommand(command) {
   if (typeof command !== 'string' || !command.trim()) return { mutating: false }
 
-  // Inspect stripped command after normalizing harmless fd/null redirections (`2>/dev/null`, `2>&1`).
-  const stripped = stripQuotedLiterals(command).replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
+  // Normalize harmless fd/null redirections (`2>/dev/null`, `2>&1`) and `curl -o /dev/null` status probes.
+  const stripped = stripQuotedLiterals(command)
+    .replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
+    .replace(/(\s-[a-zA-Z]*)o\s+\/dev\/null\b/g, '$1 ')
+    .replace(/\s--output(?:=|\s+)\/dev\/null\b/g, ' ')
   for (const rule of MUTATING_SHELL_RULES) {
     if (rule.re.test(stripped)) {
       return { mutating: true, pattern: rule.label }
+    }
+  }
+
+  // Allow read-only `ssh` diagnostics while blocking interactive or mutating remote commands.
+  if (/(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?ssh\b/.test(stripped)) {
+    const remoteCmds = extractSshRemoteCommand(command)
+    for (const remoteCmd of remoteCmds) {
+      if (!remoteCmd) {
+        return { mutating: true, pattern: 'interactive ssh command' }
+      }
+      if (REMOTE_MUTATING_RE.test(remoteCmd) || detectMutatingShellCommand(remoteCmd).mutating) {
+        return { mutating: true, pattern: 'mutating remote ssh command' }
+      }
     }
   }
 
@@ -177,16 +328,16 @@ export function buildProtocolSection({ effective }) {
     '### Planning (Planner — Tech Lead, NOT Typist)',
     '- **Clear scope**: hand off in 2–5 steps (1–2 after `ask_user_question`). **Root-cause-unknown bugs**: diagnose read-only until root cause & fix boundary are clear — no blind trial-and-error handoffs. Reply directly on pure Q&A / 1-line edits.',
     effective.enforceReadOnlyInPlan
-      ? '- **Read-Only Guard**: edits, mutating `bash`, and `compress` are blocked — leave coding/compress to Executor.'
-      : '- Leave coding, deploys, and `compress` to Executor.',
+      ? '- **Read-Only Guard**: edits, mutating `bash`, and `compress` are blocked — leave coding to Executor.'
+      : '- Leave coding and deploys to Executor.',
     effective.blockShellInPlan
       ? '- All shell tools blocked in Planning.'
       : '',
     `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`.`,
-    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review })\` (5–10 bullets or milestone spec, no full code; optional \`review: "required"|"skip"\`).`,
+    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review })\` (5–10 bullets or milestone spec, no full code; keep \`verifyCommand\` concise; optional \`review: "required"|"skip"\`).`,
     '',
     `### Execution (Executor: ${executorLabel})`,
-    '- Batch parallel `read`/`grep`/`edit`; chain shell checks with `&&`; avoid premature `compress`.',
+    '- Batch parallel `read`/`grep`/`edit`; chain shell checks with `&&`.',
     `- **Verify pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
     effective.failoverConsecutiveErrors > 0
       ? `- Call \`${HANDBACK_TOOL}({ reason, report })\` if blocked or \`Re-plan if:\` hits (auto-failover at ${effective.failoverConsecutiveErrors} errors).`
@@ -194,7 +345,7 @@ export function buildProtocolSection({ effective }) {
     `- **Direct (\`phase = direct\`)**: escalate via \`${HANDBACK_TOOL}\` if verify fails 2×, persistent errors, unclear root cause, or cross-module scope (>3–4 files).`,
     '',
     '### Review (`[plan review]` back on Planner)',
-    '- Check outputs; reply in **2–4 lines** if done. **No `compress`, `todo_write`, re-running green tests, or polish handoffs.**',
+    '- Check outputs; reply in **2–4 lines** if done. **No `todo_write`, re-running green tests, or polish handoffs.**',
     reviewerLabel
       ? `- Dedicated **Reviewer** (${reviewerLabel}): inspect diff/verify; approve concisely or call \`${HANDBACK_TOOL.replace('handback_to_planner', 'handoff_to_executor')}\` for concrete bugs.`
       : '',
@@ -278,7 +429,7 @@ export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
   })
 }
 
-/** Build a one-shot pre-return compact steer when Executor finishes a turn above the token threshold. */
+/** Build a one-shot pre-return compact steer (legacy helper kept for compatibility). */
 export function buildPreReturnCompactNotice({ tokens = 0, executor, planner, targetLabel } = {}) {
   const kTokens = Math.round((tokens || 0) / 1000)
   const target = targetLabel || planner || 'planner'
@@ -291,6 +442,22 @@ export function buildPreReturnCompactNotice({ tokens = 0, executor, planner, tar
       kind: 'dsh-orchestrator',
       form: 'notice',
       summary: `Pre-return compact (~${kTokens}K) before ${target}`,
+    },
+  })
+}
+
+/** Build a wakeup notice when primary Executor fails with an upstream API error and Fallback Executor takes over. */
+export function buildExecutorFallbackNotice({ from = 'Executor', to = 'Fallback Executor', error = 'upstream error', planSummary = '' } = {}) {
+  const planPart = planSummary ? ` for "${planSummary}"` : ''
+  const text = `[orchestrator: executor fallback] Primary Executor (${from}) failed with an upstream error (${error}). Switched to Fallback Executor (${to})${planPart}. Continue carrying out the active plan from where execution stopped and conclude directly once verified.`
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary: `Executor fallback (${from} -> ${to})`,
     },
   })
 }

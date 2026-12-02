@@ -5,13 +5,14 @@ import {
   MUTATING_TOOLS,
   buildExecutionAnchor,
   buildExecutionNudge,
+  buildExecutorFallbackNotice,
   buildPlanningNudge,
-  buildPreReturnCompactNotice,
   buildProtocolSection,
   buildReviewNotice,
   checkToolGuard,
   detectMutatingShellCommand,
   extractShellCommand,
+  extractVerifySubcommands,
   firstHeading,
   SHELL_TOOLS,
 } from './protocol.js'
@@ -25,16 +26,19 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, logger, planNudgeAfterSteps = 5, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3 }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
+    this.getCompaction = getCompaction || (() => undefined)
     this.logger = logger || console
     this.planNudgeAfterSteps = planNudgeAfterSteps
+    this.maxPlanNudgesPerPhase = maxPlanNudgesPerPhase
     this.executorNudgeAfterSteps = executorNudgeAfterSteps
     this.maxFinalReviewRounds = maxFinalReviewRounds
     this.smartUnverifiedWriteThreshold = smartUnverifiedWriteThreshold
     this.directRepeatFailThreshold = directRepeatFailThreshold
+    this.compactTimeoutMs = compactTimeoutMs
     this.runtime = new Map()
     this._agents = new Map()
   }
@@ -47,6 +51,7 @@ export class OrchestratorController {
         activeReviewKind: null,
         scheduledReviewAfterStep: null,
         planningStepsInPhase: 0,
+        planNudgesSentInPhase: 0,
         pendingPlanningNudge: null,
         askQuestionCallId: null,
         compressCallId: null,
@@ -65,11 +70,18 @@ export class OrchestratorController {
         lastBilledInput: 0,
         compactedBeforeReturn: false,
         compactedBeforeFinalReview: false,
+        pendingIdleCompact: null,
+        compactingNow: false,
         reviewRoundsInTurn: 0,
         directStepsInTurn: 0,
         directToolErrorsInTurn: 0,
         directCallSignatures: new Map(),
         directFailedSignatureCounts: new Map(),
+        verifyPendingCalls: new Map(),
+        lastExecutorError: null,
+        usedFallbackInTurn: false,
+        activeExecutorRoute: null,
+        awaitingExecutorResume: false,
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
         // Monotonic per-session user-turn counter. An approval obtained before a
@@ -139,6 +151,7 @@ export class OrchestratorController {
             pendingReviewKind: rt?.pendingReview?.kind || null,
             // Exposed for the UI: verification is only ever observed, never assumed.
             verification: rt?.verifyEvidence || null,
+            lastExecutorError: rt?.lastExecutorError || null,
           }
         : null,
     }
@@ -148,6 +161,7 @@ export class OrchestratorController {
     const out = []
     for (const [id, s] of Object.entries(this.store.data.sessions)) {
       const effective = this.store.getEffective(id)
+      const rt = this.runtime.get(id)
       out.push({
         sessionId: id,
         enabled: effective.enabled,
@@ -155,6 +169,7 @@ export class OrchestratorController {
         directOnce: Boolean(s.directOnce),
         planner: effective.planner,
         executor: effective.executor,
+        fallbackExecutor: effective.fallbackExecutor || null,
         reviewer: effective.reviewer || null,
         activePlanSummary: s.activePlanSummary,
         activePlan: s.activePlan,
@@ -172,7 +187,8 @@ export class OrchestratorController {
         historyCount: s.history.length,
         history: s.history.slice(),
         // Same source as the detail snapshot; only observed states, never inferred.
-        verification: this.runtime.get(id)?.verifyEvidence || null,
+        verification: rt?.verifyEvidence || null,
+        lastExecutorError: rt?.lastExecutorError || null,
       })
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -189,9 +205,12 @@ export class OrchestratorController {
     const effective = this.store.getEffective(agent.id)
     if (!this.isReady(effective)) return false
     const state = this.store.ensureSession(agent.id)
-    const target = state.phase === 'executing' || state.phase === 'direct'
-      ? effective.executor
-      : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)
+    const rt = this.runtime.get(agent.id)
+    const target = state.phase === 'executing'
+      ? (rt?.activeExecutorRoute || effective.executor)
+      : (state.phase === 'direct'
+        ? effective.executor
+        : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner))
     const sel = toModelSelection(target)
     if (!sel) return false
     const avail = validateRouteAvailable(this.llm, target)
@@ -237,6 +256,7 @@ export class OrchestratorController {
   /**
    * Toggle Direct Executor mode (`mode`: `true` sticky, `'once'` next turn only, `false` back to Orchestrated).
    * Keeps systemPrompt and tool admission untouched so KV cache is preserved across mode switches.
+   * Idempotent: repeated identical calls do not append duplicate timeline entries.
    */
   setDirectMode(sessionId, mode, agent) {
     if (!sessionId) return { ok: false, error: 'sessionId is required.' }
@@ -251,17 +271,27 @@ export class OrchestratorController {
     if (mode === true || mode === 'once') {
       const avail = validateRouteAvailable(this.llm, effective.executor)
       if (!avail.ok) return { ok: false, error: `Executor route unavailable: ${avail.error}` }
+      const nextOnce = mode === 'once'
+      const execSel = toModelSelection(effective.executor)
+      if (state.phase === 'direct' && Boolean(state.directOnce) === nextOnce) {
+        if (liveAgent?.model && execSel) liveAgent.model.select(execSel)
+        return { ok: true, mode, phase: state.phase, directOnce: state.directOnce, unchanged: true }
+      }
       const prevPhase = state.phase
       const prevRoute = prevPhase === 'executing' || prevPhase === 'direct'
-        ? effective.executor
+        ? (rt.activeExecutorRoute || effective.executor)
         : (prevPhase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)
-      const nextOnce = mode === 'once'
       rt.pendingReview = null
       rt.activeReviewKind = null
       rt.scheduledReviewAfterStep = null
       rt.planningStepsInPhase = 0
+      rt.planNudgesSentInPhase = 0
       rt.pendingPlanningNudge = null
       rt.pendingPhaseAnchor = false
+      rt.pendingIdleCompact = null
+      rt.lastExecutorError = null
+      rt.awaitingExecutorResume = false
+      rt.activeExecutorRoute = null
       rt.executorStepsInTurn = 0
       rt.executorWriteCallsInTurn = 0
       rt.handoffReviewHint = 'auto'
@@ -273,19 +303,32 @@ export class OrchestratorController {
       state.executorStepsSinceReview = 0
       state.entered = true
       state.updatedAt = Date.now()
-      this.store.pushHistory(sessionId, {
-        type: 'direct_enter',
-        fromModel: formatRoute(prevRoute),
-        toModel: formatRoute(effective.executor),
-        summary: nextOnce ? 'Direct Executor (next turn only)' : 'Direct Executor mode',
-      })
-      const execSel = toModelSelection(effective.executor)
+      const summary = nextOnce ? 'Direct Executor (next turn only)' : 'Direct Executor mode'
+      const lastHist = Array.isArray(state.history) && state.history.length > 0 ? state.history[state.history.length - 1] : null
+      if (prevPhase === 'direct' && lastHist && lastHist.type === 'direct_enter' && (Date.now() - (lastHist.ts || 0)) < 30_000) {
+        lastHist.summary = summary
+        lastHist.ts = Date.now()
+      } else {
+        this.store.pushHistory(sessionId, {
+          type: 'direct_enter',
+          fromModel: formatRoute(prevRoute),
+          toModel: formatRoute(effective.executor),
+          summary,
+        })
+      }
       if (liveAgent?.model && execSel) liveAgent.model.select(execSel)
       this.store.scheduleSave()
       return { ok: true, mode, phase: state.phase, directOnce: state.directOnce }
     }
 
     // Exit Direct mode cleanly back to Orchestrated Planning (no [plan review] injection).
+    const plannerSel = toModelSelection(effective.planner)
+    if (state.phase === 'planning' && !state.directOnce) {
+      if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
+        liveAgent.model.select(plannerSel)
+      }
+      return { ok: true, mode: false, phase: state.phase, directOnce: false, unchanged: true }
+    }
     const wasDirect = state.phase === 'direct'
     state.phase = 'planning'
     state.directOnce = false
@@ -295,8 +338,13 @@ export class OrchestratorController {
     rt.activeReviewKind = null
     rt.scheduledReviewAfterStep = null
     rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
     rt.pendingPlanningNudge = null
     rt.pendingPhaseAnchor = false
+    rt.pendingIdleCompact = null
+    rt.lastExecutorError = null
+    rt.awaitingExecutorResume = false
+    rt.activeExecutorRoute = null
     this._resetDirectRuntime(rt)
 
     if (wasDirect) {
@@ -307,12 +355,24 @@ export class OrchestratorController {
         summary: 'Returned to Orchestrated mode (Planning)',
       })
     }
-    const plannerSel = toModelSelection(effective.planner)
     if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
       liveAgent.model.select(plannerSel)
     }
     this.store.scheduleSave()
     return { ok: true, mode: false, phase: state.phase, directOnce: false }
+  }
+
+  /** Called when the user manually changes Executor route mid-execution so the next user message resumes cleanly. */
+  onExecutorRouteUpdated(sessionId) {
+    if (!sessionId) return
+    const state = this.store.getSession(sessionId)
+    const rt = this.runtime.get(sessionId)
+    if (!rt) return
+    rt.lastExecutorError = null
+    rt.activeExecutorRoute = null
+    if (state?.phase === 'executing') {
+      rt.awaitingExecutorResume = true
+    }
   }
 
   onAgentCreated(agent) {
@@ -389,11 +449,25 @@ export class OrchestratorController {
       return
     }
 
+    if (prevPhase === 'executing' && rt.awaitingExecutorResume) {
+      rt.awaitingExecutorResume = false
+      rt.lastExecutorError = null
+      rt.pendingIdleCompact = null
+      const resumeRoute = rt.activeExecutorRoute || effective.executor
+      const execSel = toModelSelection(resumeRoute)
+      if (execSel && validateRouteAvailable(this.llm, resumeRoute).ok) {
+        agent.model.select(execSel)
+      }
+      this.store.scheduleSave()
+      return
+    }
+
     const wasExecuting = prevPhase === 'executing'
     const wasReviewing = prevPhase === 'reviewing'
     rt.pendingReview = null
     rt.activeReviewKind = null
     rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
     rt.pendingPlanningNudge = null
     rt.askQuestionCallId = null
     rt.compressCallId = null
@@ -409,7 +483,13 @@ export class OrchestratorController {
     rt.turnOutcomeRecorded = false
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
+    rt.pendingIdleCompact = null
     rt.reviewRoundsInTurn = 0
+    rt.lastExecutorError = null
+    rt.usedFallbackInTurn = false
+    rt.activeExecutorRoute = null
+    rt.awaitingExecutorResume = false
+    rt.verifyPendingCalls.clear()
     this._resetDirectRuntime(rt)
     // Evidence belongs to one execution attempt; a new user turn starts over.
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
@@ -485,7 +565,13 @@ export class OrchestratorController {
         })
         return { ...decision, messages: [...decision.messages, msg] }
       }
-      if (this.planNudgeAfterSteps > 0 && rt.planningStepsInPhase > 0 && rt.planningStepsInPhase % this.planNudgeAfterSteps === 0) {
+      if (
+        this.planNudgeAfterSteps > 0
+        && rt.planningStepsInPhase > 0
+        && rt.planningStepsInPhase % this.planNudgeAfterSteps === 0
+        && (this.maxPlanNudgesPerPhase <= 0 || rt.planNudgesSentInPhase < this.maxPlanNudgesPerPhase)
+      ) {
+        rt.planNudgesSentInPhase += 1
         const msg = buildPlanningNudge('step_limit', {
           steps: rt.planningStepsInPhase,
           planner: formatRoute(effective.planner),
@@ -575,13 +661,25 @@ export class OrchestratorController {
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
-        if (rt.verifyEvidence?.command && rt.verifyEvidence.status !== 'observed-pending') {
-          // Conservative: only an explicit shell command equal to the planned
-          // verify command may be associated with this attempt.
-          if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string'
-              && cmd.trim() === rt.verifyEvidence.command.trim()) {
+        if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
+          const trimmedCmd = cmd.trim()
+          const plannedTrimmed = rt.verifyEvidence.command.trim()
+          const reqSubs = Array.isArray(rt.verifyEvidence.requiredSubcommands) ? rt.verifyEvidence.requiredSubcommands : []
+          if (trimmedCmd === plannedTrimmed) {
+            rt.verifyPendingCalls.set(callId, reqSubs.length > 0 ? reqSubs.slice() : [plannedTrimmed])
             rt.verifyEvidence.callId = callId
             rt.verifyEvidence.status = 'observed-pending'
+          } else if (reqSubs.length > 0) {
+            const execSubs = extractVerifySubcommands(trimmedCmd)
+            const reqSet = new Set(reqSubs)
+            // Safety invariant: every subcommand executed must belong to the planned verifyCommand.
+            if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
+              rt.verifyPendingCalls.set(callId, execSubs)
+              rt.verifyEvidence.callId = callId
+              if (rt.verifyEvidence.status !== 'unconfirmed') {
+                rt.verifyEvidence.status = 'observed-pending'
+              }
+            }
           }
         }
       } else if (state?.phase === 'direct' && callId) {
@@ -603,6 +701,57 @@ export class OrchestratorController {
       }
       return
     }
+    if (event.type === 'turn/end') {
+      const state = this.store.getSession(sessionId)
+      if (event.data?.reason?.kind === 'error') {
+        rt.pendingIdleCompact = null
+        const rawMsg = event.data?.reason?.error?.message || event.data?.reason?.message || 'Upstream model error'
+        const errMsg = String(rawMsg).trim().replace(/\s+/g, ' ').slice(0, 220)
+        if (state?.phase === 'executing') {
+          const failingRoute = rt.activeExecutorRoute || effective.executor
+          rt.lastExecutorError = { ts: Date.now(), model: formatRoute(failingRoute), message: errMsg }
+          const fb = effective.fallbackExecutor || null
+          const liveAgent = this._agents.get(sessionId)
+          const sameRoute = fb && failingRoute && fb.provider === failingRoute.provider && fb.model === failingRoute.model && (fb.reasoningEffort || '') === (failingRoute.reasoningEffort || '')
+          const fbSel = fb ? toModelSelection(fb) : null
+          const fbOk = Boolean(fb && !sameRoute && !rt.usedFallbackInTurn && fbSel && validateRouteAvailable(this.llm, fb).ok && liveAgent?.model && typeof liveAgent.followup === 'function')
+          if (fbOk) {
+            rt.usedFallbackInTurn = true
+            rt.activeExecutorRoute = fb
+            rt.awaitingExecutorResume = false
+            rt.consecutiveToolErrors = 0
+            state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
+            state.updatedAt = Date.now()
+            this.store.pushHistory(sessionId, {
+              type: 'executor_fallback',
+              fromModel: formatRoute(failingRoute),
+              toModel: formatRoute(fb),
+              summary: 'Auto-switched to Fallback Executor after upstream error',
+              reason: errMsg,
+            })
+            liveAgent.model.select(fbSel)
+            liveAgent.followup(buildExecutorFallbackNotice({
+              from: formatRoute(failingRoute),
+              to: formatRoute(fb),
+              error: errMsg,
+              planSummary: state.activePlanSummary,
+            }))
+            this.store.scheduleSave()
+          } else {
+            rt.awaitingExecutorResume = true
+            this.store.pushHistory(sessionId, {
+              type: 'executor_error',
+              fromModel: formatRoute(failingRoute),
+              toModel: formatRoute(failingRoute),
+              summary: 'Executor upstream error (awaiting switch or retry)',
+              reason: errMsg,
+            })
+            this.store.scheduleSave()
+          }
+        }
+      }
+      return
+    }
     if (event.type === 'tool/result') {
       const callId = event.data?.callId ?? event.data?.toolCallId ?? event.data?.message?.toolCallId
       const state = this.store.getSession(sessionId)
@@ -610,7 +759,35 @@ export class OrchestratorController {
       const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
       const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
       const ev = rt.verifyEvidence
-      if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
+      if (callId && rt.verifyPendingCalls.has(callId)) {
+        const subs = rt.verifyPendingCalls.get(callId)
+        rt.verifyPendingCalls.delete(callId)
+        if (unknown) {
+          ev.status = 'unconfirmed'
+          ev.callId = null
+        } else if (isErr) {
+          ev.status = 'failed'
+          ev.callId = null
+          if (Array.isArray(ev.matchedSubcommands)) {
+            const failedSet = new Set(subs)
+            ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !failedSet.has(s))
+          }
+        } else {
+          if (!Array.isArray(ev.matchedSubcommands)) ev.matchedSubcommands = []
+          for (const s of subs) {
+            if (!ev.matchedSubcommands.includes(s)) ev.matchedSubcommands.push(s)
+          }
+          const reqSubs = Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : []
+          const allCovered = reqSubs.length === 0 || reqSubs.every((r) => ev.matchedSubcommands.includes(r))
+          if (allCovered) {
+            ev.status = 'unconfirmed'
+            ev.callId = null
+          } else if (rt.verifyPendingCalls.size === 0) {
+            ev.status = 'not-observed'
+            ev.callId = null
+          }
+        }
+      } else if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
         // `dsh-session` synthesises repair results (ToolOutcomeUnknownError /
         // ToolNotStartedError) when an outcome was never observed. Those mean
         // "unknown", not "the command failed".
@@ -801,7 +978,7 @@ export class OrchestratorController {
       && !rt.hadAutoFailoverInTurn
       && !rt.hadReviewReworkInTurn
       && state.handoffsInTurn === 1
-      && rt.toolErrorsInTurn === 0
+      && rt.verifyEvidence?.status !== 'failed'
     if (cleanFirstPass) {
       state.firstPassTurns = (state.firstPassTurns || 0) + 1
     }
@@ -823,6 +1000,10 @@ export class OrchestratorController {
     rt.executorStepsInTurn = 0
     rt.executorWriteCallsInTurn = 0
     rt.handoffReviewHint = 'auto'
+    rt.usedFallbackInTurn = false
+    rt.activeExecutorRoute = null
+    rt.awaitingExecutorResume = false
+    rt.verifyPendingCalls.clear()
   }
 
   /**
@@ -929,25 +1110,35 @@ export class OrchestratorController {
       return
     }
 
+    const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
+    const canHostCompact = Boolean(compaction && typeof compaction.compactNow === 'function')
     const compactThreshold = effective.compactBeforePlannerTokens || 0
-    if (compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold) {
+    const shouldCompact = Boolean(canHostCompact && compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold)
+    const withinReviewCap = !useDedicatedReviewer || (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
+    const targetOk = useDedicatedReviewer || plannerAvailable
+    const willReview = Boolean(shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk)
+
+    if (shouldCompact) {
       rt.compactedBeforeReturn = true
-      rt.compactedBeforeFinalReview = true
-      const compactTarget = (shouldReview && useDedicatedReviewer) ? reviewerRoute : effective.planner
-      const compactTargetLabel = formatRoute(compactTarget)
-      this.store.pushHistory(sessionId, {
-        type: 'pre_return_compact',
-        fromModel: formatRoute(effective.executor),
-        toModel: formatRoute(effective.executor),
-        summary: `Compact ~${Math.round(rt.lastBilledInput / 1000)}K before ${compactTargetLabel}`,
-      })
-      this.store.scheduleSave()
-      agent.steer(buildPreReturnCompactNotice({
+      const currentExec = rt.activeExecutorRoute || effective.executor
+      const targetRoute = willReview ? (useDedicatedReviewer ? reviewerRoute : effective.planner) : effective.planner
+      rt.pendingIdleCompact = {
         tokens: rt.lastBilledInput,
-        executor: formatRoute(effective.executor),
-        planner: formatRoute(effective.planner),
-        targetLabel: compactTargetLabel,
-      }))
+        enterFinalReview: willReview,
+        useDedicatedReviewer,
+        executorRoute: currentExec,
+        targetRoute,
+        planSummary: state.activePlanSummary,
+        verification: { ...rt.verifyEvidence },
+      }
+      if (!willReview) {
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this.store.scheduleSave()
+      }
+      // Keep agent.model on cheap Executor until idle compaction finishes in onAgentStatus('idle').
       return
     }
 
@@ -957,6 +1148,7 @@ export class OrchestratorController {
     state.updatedAt = Date.now()
     rt.pendingReview = null
     rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
     rt.pendingPlanningNudge = null
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
@@ -964,9 +1156,7 @@ export class OrchestratorController {
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
 
-    const withinReviewCap = !useDedicatedReviewer || (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
-    const targetOk = useDedicatedReviewer || plannerAvailable
-    if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
+    if (willReview) {
       enterFinalReview(wasCompacted)
       return
     }
@@ -974,6 +1164,104 @@ export class OrchestratorController {
     this._finalizeTurn(state, rt)
     if (plannerAvailable) {
       agent.model.select(plannerSel)
+    }
+    this.store.scheduleSave()
+  }
+
+  /**
+   * Fires when an agent transitions status (`idle` / `running` / etc.).
+   * Executes queued host compaction (`ctx.compaction.compactNow`) while the agent
+   * is idle and still on the cheap Executor model, then switches to Planner or triggers Final Review.
+   */
+  async onAgentStatus(agent, status) {
+    if (status !== 'idle' || !agent?.id) return
+    const sessionId = agent.id
+    const rt = this.runtime.get(sessionId)
+    if (!rt?.pendingIdleCompact || rt.compactingNow) return
+
+    const job = rt.pendingIdleCompact
+    rt.pendingIdleCompact = null
+    rt.compactingNow = true
+
+    const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
+    let compactResult = null
+    if (compaction && typeof compaction.compactNow === 'function') {
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), this.compactTimeoutMs)
+      try {
+        compactResult = await compaction.compactNow(agent, ac.signal)
+      } catch (err) {
+        this.logger?.warn?.('[dsh-orchestrator] Idle pre-return compaction failed: %s', err instanceof Error ? err.message : String(err))
+      } finally {
+        clearTimeout(timer)
+        rt.compactingNow = false
+      }
+    } else {
+      rt.compactingNow = false
+    }
+
+    const effective = this.store.getEffective(sessionId)
+    if (!this.isReady(effective)) return
+    const state = this.store.getSession(sessionId)
+    if (!state) return
+
+    if (compactResult) {
+      const savedK = compactResult.shadowedTokenCount
+        ? Math.round(compactResult.shadowedTokenCount / 1000)
+        : Math.round((job.tokens || 0) / 1000)
+      this.store.pushHistory(sessionId, {
+        type: 'pre_return_compact',
+        fromModel: formatRoute(job.executorRoute),
+        toModel: formatRoute(job.executorRoute),
+        summary: `Compacted ~${savedK}K via host compaction before ${formatRoute(job.targetRoute)}`,
+      })
+      rt.lastBilledInput = 0
+    }
+
+    if (job.enterFinalReview) {
+      const reviewerRoute = effective.reviewer || null
+      const reviewerSel = reviewerRoute ? toModelSelection(reviewerRoute) : null
+      const useDedicatedReviewer = Boolean(job.useDedicatedReviewer && reviewerRoute && reviewerSel && validateRouteAvailable(this.llm, reviewerRoute).ok)
+      const targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
+      const targetSel = useDedicatedReviewer ? reviewerSel : toModelSelection(effective.planner)
+      state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
+      state.executorStepsSinceReview = 0
+      state.updatedAt = Date.now()
+      if (useDedicatedReviewer) rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
+      rt.activeReviewKind = 'final_review'
+      rt.compactedBeforeReturn = false
+      rt.compactedBeforeFinalReview = false
+      this.store.pushHistory(sessionId, {
+        type: 'final_review',
+        fromModel: formatRoute(job.executorRoute),
+        toModel: formatRoute(targetRoute),
+        summary: job.planSummary || state.activePlanSummary || 'Final review',
+      })
+      this.store.scheduleSave()
+      if (targetSel && validateRouteAvailable(this.llm, targetRoute).ok) {
+        agent.model.select(targetSel)
+      }
+      const notice = buildReviewNotice('final_review', {
+        executor: formatRoute(job.executorRoute),
+        reviewer: useDedicatedReviewer ? formatRoute(reviewerRoute) : undefined,
+        dedicatedReviewer: useDedicatedReviewer,
+        compacted: Boolean(compactResult),
+        planSummary: job.planSummary || state.activePlanSummary,
+        verification: job.verification || rt.verifyEvidence,
+      })
+      if (typeof agent.followup === 'function') {
+        agent.followup(notice)
+      } else {
+        agent.steer(notice)
+      }
+      return
+    }
+
+    if (state.phase === 'planning') {
+      const plannerSel = toModelSelection(effective.planner)
+      if (plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
+        agent.model.select(plannerSel)
+      }
     }
     this.store.scheduleSave()
   }
@@ -1163,17 +1451,25 @@ export class OrchestratorController {
     rt.activeReviewKind = null
     rt.scheduledReviewAfterStep = null
     rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
     rt.pendingPlanningNudge = null
     rt.askQuestionCallId = null
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
     rt.compactedBeforeReturn = false
+    rt.pendingIdleCompact = null
     rt.consecutiveToolErrors = 0
     rt.lastToolErrorSnippet = ''
+    rt.lastExecutorError = null
+    rt.usedFallbackInTurn = false
+    rt.activeExecutorRoute = null
+    rt.awaitingExecutorResume = false
+    rt.verifyPendingCalls.clear()
     rt.executorWriteCallsInTurn = 0
     rt.handoffReviewHint = normReview
+    const reqSubs = normVerify ? extractVerifySubcommands(normVerify) : []
     rt.verifyEvidence = normVerify
-      ? { status: 'not-observed', command: normVerify, callId: null, detail: null }
+      ? { status: 'not-observed', command: normVerify, requiredSubcommands: reqSubs, matchedSubcommands: [], callId: null, detail: null }
       : { status: 'not-requested', command: null, callId: null, detail: null }
     rt.hadExecutedInTurn = true
 

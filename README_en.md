@@ -149,6 +149,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator pair <planner> <executor> [--custom]` | Set both Planner and Executor models for the session |
 | `/orchestrator planner <model> [effort] [--custom]` | Update Planner model and optional reasoning effort |
 | `/orchestrator executor <model> [effort] [--custom]` | Update Executor model and optional reasoning effort |
+| `/orchestrator fallback <model\|off> [effort] [--custom]` | Set or clear optional Fallback Executor for 429/upstream errors |
 | `/orchestrator reviewer <model\|planner\|off> [effort] [--custom]` | Set or clear dedicated Final Review model (`planner`/`off` reverts to Planner) |
 | `/orchestrator models` | List all auto-discovered models across DSH providers |
 | `/orchestrator review <N\|off>` | Set periodic checkpoint interval in steps (`0`/`off` = event-driven, recommended) |

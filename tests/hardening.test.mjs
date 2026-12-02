@@ -121,12 +121,13 @@ test('validateRouteAvailable rejects unsupported reasoning effort when catalog i
   assert.equal(validateRouteAvailable(llm, { provider: 'p', model: 'custom-new-model' }, catalog).ok, true)
 })
 
-test('planning shell guard detects additional mutating commands', () => {
-  for (const cmd of ['ed file', 'ex file', 'ruby -i -pe "s/a/b/" f', 'awk -i inplace "{print}" f', 'git config --global user.name x']) {
+test('planning shell guard detects additional mutating commands and allows read-only curl/ssh probes', () => {
+  for (const cmd of ['ed file', 'ex file', 'ruby -i -pe "s/a/b/" f', 'awk -i inplace "{print}" f', 'git config --global user.name x', 'curl -o out.txt https://example.com', 'curl -X POST https://example.com', 'ssh host', 'ssh host "rm -rf /tmp/x"', 'ssh host "systemctl restart nginx"', 'scp a host:/b']) {
     assert.equal(detectMutatingShellCommand(cmd).mutating, true, `expected mutating: ${cmd}`)
   }
-  assert.equal(detectMutatingShellCommand('ls -la').mutating, false)
-  assert.equal(detectMutatingShellCommand('git status').mutating, false)
+  for (const cmd of ['ls -la', 'git status', "curl -sL -o /dev/null -w '%{http_code}' https://example.com", "ssh -o BatchMode=yes lighthouse 'date && ls -la /tmp'"]) {
+    assert.equal(detectMutatingShellCommand(cmd).mutating, false, `expected read-only: ${cmd}`)
+  }
 })
 
 test('createOrchestratorRemote: all 8 RPC methods execute with real effect', async () => {
