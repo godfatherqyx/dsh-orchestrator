@@ -1,6 +1,6 @@
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { calculateStepsCost } from './pricing.js'
 import { defaultStorageDir } from './storage.js'
 
@@ -474,7 +474,7 @@ export class TelemetryStore {
   }
 
   async _atomicWrite(payload) {
-    await mkdir(join(this.filePath, '..'), { recursive: true })
+    await mkdir(dirname(this.filePath), { recursive: true })
     const tmp = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
     try {
       await writeFile(tmp, payload, 'utf8')

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.3.3-f59e0b?style=flat-square" alt="Version 0.3.3" />
+  <img src="https://img.shields.io/badge/Version-0.4.0-f59e0b?style=flat-square" alt="Version 0.4.0" />
 </p>
 
 ---
@@ -177,11 +177,12 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.3.3`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增可选独立 Reviewer 终审闭环与分角色 × 分模型 Token/成本明细，含 v0.3.2 加固修复 |
+| `v0.4.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct 模式、原生宿主空闲压缩、`fallbackExecutor` 故障切换、会话右侧边栏、原子切模与只读守卫加固 |
+| `v0.3.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增可选独立 Reviewer 终审闭环与分角色 × 分模型 Token/成本明细，含 v0.3.2 加固修复 |
 | `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 统一配置 SSOT、冷重启保守回落、审批与路由同意门、诚实成本口径 |
 | `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18`（历史声明，现已更正） | 固定版本 peer 锁定过 typert，建议升到最新版 |
 
-> **npm 包名提示**：推荐用 `dsh plugin add github:godfatherqyx/dsh-orchestrator` 安装。非 scope 包名 `dsh-orchestrator` 在 npm 上有更早的发布历史（2026-08/09），若从 npm 安装请先核对发布者与版本，避免装到同名旧包；本仓库的发布权与版本历史尚未在 README 中给出正式承诺，如有疑问以 GitHub 仓库为准。
+> **安装建议**：推荐通过 `dsh plugin add github:godfatherqyx/dsh-orchestrator` 从本仓库安装，本地开发安装与 npm 同名旧包说明见 [docs/INSTALL.md](docs/INSTALL.md)。
 
 ## 常见问题（FAQ）
 

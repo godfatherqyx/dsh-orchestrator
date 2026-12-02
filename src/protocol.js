@@ -176,14 +176,54 @@ const MUTATING_SHELL_RULES = [
   },
   {
     label: 'mutating git/package command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|stash\s+(?:push|pop|drop|apply)|config\s+--(?:global|local|system))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|pull|clone|stash(?!\s+(?:list|show)\b)|config\s+--(?:global|local|system))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
+  },
+  {
+    label: 'mutating find (-delete)',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?find\b[^\n;|&]*\s-delete\b/,
   },
 ]
 
-const INLINE_SCRIPT_WRITE_RULES = [
-  { label: 'Python file/FS write', re: /(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]|\bshutil\.(?:copy|move|rmtree)|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir)|\.unlink\s*\()/ },
-  { label: 'Node file/FS write', re: /\b(?:writeFile|appendFile|createWriteStream|rm|unlink|mkdir|copyFile|rename)(?:Sync)?\s*\(/ },
+const POWERSHELL_CMDLET_WRITE_RULES = [
+  {
+    label: 'PowerShell mutating cmdlet',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:Remove-Item|Set-Content|Add-Content|Out-File|Move-Item|Copy-Item|New-Item|Clear-Content|Rename-Item|Set-ItemProperty|Remove-ItemProperty|New-ItemProperty|Start-Process|Invoke-Expression)\b/i,
+  },
+  {
+    label: 'PowerShell web download (-OutFile)',
+    re: /(?:^|[;\n|&]{1,2})\s*(?:Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b[^\n;|&]*\s-OutFile\b/i,
+  },
 ]
+
+const POWERSHELL_ALIAS_WRITE_RULE = {
+  label: 'PowerShell mutating alias',
+  re: /(?:^|[;\n|&]{1,2})\s*(?:ri|rd|del|erase|sc|ac|ni|mi|ci|clc|rni|iex|saps|start)\b/i,
+}
+
+const INTERPRETER_WRITE_RULES = [
+  {
+    guard: /\bpython3?\b/,
+    label: 'Python file/FS or subprocess write',
+    re: /(?:\.write_text\s*\(|\.write_bytes\s*\(|\bopen\s*\([^)]*,\s*['"][^'"]*[wax+]|\bshutil\.(?:copy|move|rmtree)|\bos\.(?:remove|unlink|rename|replace|makedirs|mkdir|system|popen)\b|\bsubprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput)\s*\(|\.unlink\s*\()/,
+  },
+  {
+    guard: /\bnode\b/,
+    label: 'Node file/FS or child_process write',
+    re: /(?:\b(?:writeFile|appendFile|createWriteStream|rm|unlink|mkdir|copyFile|rename)(?:Sync)?\s*\(|\bchild_process\b|\b(?:exec|execFile|spawn)(?:Sync)?\s*\()/,
+  },
+  {
+    guard: /\bruby\b/,
+    label: 'Ruby file/FS or system write',
+    re: /(?:\b(?:File|IO)\.(?:write|binwrite|delete|unlink|rename|chmod|chown|truncate)\b|\b(?:File|IO)\.open\s*\([^)]*,\s*['"][^'"]*[wa+]|\bFileUtils\.|\b(?:system|exec)\s*\(|`[^`]+`)/,
+  },
+  {
+    guard: /\bperl\b/,
+    label: 'Perl file/FS or system write',
+    re: /(?:\bopen\s*\([^)]*,\s*['"]\s*>>?|\bunlink\b|\brename\b|\b(?:system|exec)\s*\()/,
+  },
+]
+
+const XARGS_VALUE_FLAGS = new Set(['-I', '-L', '-n', '-P', '-d', '-E', '-s', '-a', '-J', '-R', '--replace', '--max-args', '--max-procs', '--delimiter', '--arg-file'])
 
 const SSH_ARG_FLAGS = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'])
 const REMOTE_MUTATING_RE = /\b(?:systemctl\s+(?:restart|stop|start|reload|enable|disable|mask|unmask)|service\s+\S+\s+(?:restart|stop|start|reload)|killall?|pkill|reboot|shutdown|poweroff|halt|apt(?:-get)?\s+(?:install|remove|purge|upgrade)|yum\s+(?:install|remove)|dnf\s+(?:install|remove)|crontab\s+-[er]|useradd|userdel|usermod|passwd)\b/
@@ -233,9 +273,95 @@ function tokenizeShellSegment(seg) {
   return tokens
 }
 
+/** Split raw command into top-level segments on `;`, `\n`, `|`, `&&`, `||` while respecting quotes. */
+function splitShellSegments(rawCommand) {
+  const segments = []
+  let cur = ''
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i]
+    if (escaped) { cur += ch; escaped = false; continue }
+    if (ch === '\\' && quote !== '\'') { cur += ch; escaped = true; continue }
+    if (quote) {
+      if (ch === quote) quote = null
+      cur += ch
+      continue
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; cur += ch; continue }
+    if (ch === ';' || ch === '\n') {
+      if (cur.trim()) segments.push(cur)
+      cur = ''
+      continue
+    }
+    if (ch === '|' || (ch === '&' && rawCommand[i + 1] === '&')) {
+      if (cur.trim()) segments.push(cur)
+      cur = ''
+      if ((ch === '|' && rawCommand[i + 1] === '|') || ch === '&') i += 1
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) segments.push(cur)
+  return segments
+}
+
+/** Extract `$(...)` and backtick command substitutions, ignoring single-quoted literals. */
+function extractCommandSubstitutions(cmd) {
+  const out = []
+  let inDouble = false
+  let i = 0
+  while (i < cmd.length) {
+    const ch = cmd[i]
+    if (ch === '\\' && i + 1 < cmd.length) { i += 2; continue }
+    if (!inDouble && ch === '\'') {
+      i += 1
+      while (i < cmd.length && cmd[i] !== '\'') i += 1
+      i += 1
+      continue
+    }
+    if (ch === '"') { inDouble = !inDouble; i += 1; continue }
+    if (ch === '$' && cmd[i + 1] === '(') {
+      let depth = 1
+      let j = i + 2
+      let q = null
+      while (j < cmd.length && depth > 0) {
+        const c = cmd[j]
+        if (c === '\\' && q !== '\'' && j + 1 < cmd.length) { j += 2; continue }
+        if (q) { if (c === q) q = null; j += 1; continue }
+        if (c === '\'' || c === '"') { q = c; j += 1; continue }
+        if (c === '(') depth += 1
+        else if (c === ')') depth -= 1
+        j += 1
+      }
+      if (depth === 0) {
+        const inner = cmd.slice(i + 2, j - 1).trim()
+        if (inner) out.push(inner)
+        i = j
+        continue
+      }
+    }
+    if (ch === '`') {
+      let j = i + 1
+      while (j < cmd.length && cmd[j] !== '`') {
+        if (cmd[j] === '\\' && j + 1 < cmd.length) { j += 2; continue }
+        j += 1
+      }
+      if (j < cmd.length) {
+        const inner = cmd.slice(i + 1, j).trim()
+        if (inner) out.push(inner)
+        i = j + 1
+        continue
+      }
+    }
+    i += 1
+  }
+  return out
+}
+
 function extractSshRemoteCommand(rawCommand) {
   // Find ssh segment(s) in raw command, skipping ssh options & target host.
-  const segments = String(rawCommand || '').split(/(?:&&|\|\||[;\n|])+/)
+  const segments = splitShellSegments(String(rawCommand || ''))
   const remotes = []
   for (const seg of segments) {
     const tokens = tokenizeShellSegment(seg)
@@ -263,12 +389,95 @@ function extractSshRemoteCommand(rawCommand) {
   return remotes
 }
 
+/** Unwrap shell wrappers (`bash -c`, `eval`, `xargs`, `find -exec`, `pwsh -c`) into inner commands. */
+function extractWrappedShellCommands(rawCommand) {
+  const out = []
+  for (const seg of splitShellSegments(String(rawCommand || ''))) {
+    const tokens = tokenizeShellSegment(seg)
+    if (tokens.length === 0) continue
+    let idx = 0
+    if (tokens[0] === 'sudo') idx += 1
+    if (idx >= tokens.length) continue
+    const head = tokens[idx]
+    const headLower = head.toLowerCase()
+
+    if (head === 'bash' || head === 'sh' || head === 'zsh' || head === 'dash' || head === 'ksh') {
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]
+        if (tok === '--') break
+        if (/^-[a-zA-Z]*c$/.test(tok) && i + 1 < tokens.length) {
+          out.push({ cmd: tokens[i + 1], shell: 'bash' })
+          break
+        }
+      }
+      continue
+    }
+
+    if (head === 'eval') {
+      let start = idx + 1
+      if (tokens[start] === '--') start += 1
+      const inner = tokens.slice(start).join(' ').trim()
+      if (inner) out.push({ cmd: inner, shell: null })
+      continue
+    }
+
+    if (head === 'xargs') {
+      let i = idx + 1
+      while (i < tokens.length) {
+        const tok = tokens[i]
+        if (tok === '--') { i += 1; break }
+        if (tok.startsWith('-')) {
+          if (XARGS_VALUE_FLAGS.has(tok)) i += 2
+          else i += 1
+          continue
+        }
+        break
+      }
+      const inner = tokens.slice(i).join(' ').trim()
+      if (inner) out.push({ cmd: inner, shell: null })
+      continue
+    }
+
+    if (head === 'find') {
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        if (tokens[i] === '-exec' || tokens[i] === '-execdir' || tokens[i] === '-ok' || tokens[i] === '-okdir') {
+          const collected = []
+          for (let j = i + 1; j < tokens.length; j += 1) {
+            if (tokens[j] === ';' || tokens[j] === '+') { i = j; break }
+            if (tokens[j] !== '{}') collected.push(tokens[j])
+          }
+          const inner = collected.join(' ').trim()
+          if (inner) out.push({ cmd: inner, shell: null })
+        }
+      }
+      continue
+    }
+
+    if (headLower === 'pwsh' || headLower === 'powershell' || headLower === 'powershell.exe') {
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const low = tokens[i].toLowerCase()
+        if (low === '-encodedcommand' || low === '-enc' || low === '-ec') {
+          out.push({ encodedPwsh: true })
+          break
+        }
+        if ((low === '-c' || low === '-command') && i + 1 < tokens.length) {
+          const inner = tokens.slice(i + 1).join(' ').trim()
+          if (inner) out.push({ cmd: inner, shell: 'pwsh' })
+          break
+        }
+      }
+    }
+  }
+  return out
+}
+
 /**
- * Detect whether a bash/shell command performs file writes, in-place edits, or remote deploys
- * so Planning phase read-only guard closes the `bash cat > file` / `python write` bypass.
+ * Detect whether a shell/PowerShell command performs file writes, in-place edits, or remote deploys
+ * so Planning/Review read-only guard closes common wrapper and inline-script bypasses.
  */
-export function detectMutatingShellCommand(command) {
+export function detectMutatingShellCommand(command, { shell = null, _depth = 0 } = {}) {
   if (typeof command !== 'string' || !command.trim()) return { mutating: false }
+  if (_depth > 4) return { mutating: true, pattern: 'deeply nested shell evaluation' }
 
   // Normalize harmless fd/null redirections (`2>/dev/null`, `2>&1`) and `curl -o /dev/null` status probes.
   const stripped = stripQuotedLiterals(command)
@@ -281,6 +490,32 @@ export function detectMutatingShellCommand(command) {
     }
   }
 
+  for (const rule of POWERSHELL_CMDLET_WRITE_RULES) {
+    if (rule.re.test(stripped)) {
+      return { mutating: true, pattern: rule.label }
+    }
+  }
+  if (shell === 'pwsh' && POWERSHELL_ALIAS_WRITE_RULE.re.test(stripped)) {
+    return { mutating: true, pattern: POWERSHELL_ALIAS_WRITE_RULE.label }
+  }
+
+  for (const inner of extractCommandSubstitutions(command)) {
+    const sub = detectMutatingShellCommand(inner, { shell, _depth: _depth + 1 })
+    if (sub.mutating) {
+      return { mutating: true, pattern: `command substitution (${sub.pattern})` }
+    }
+  }
+
+  for (const wrapped of extractWrappedShellCommands(command)) {
+    if (wrapped.encodedPwsh) {
+      return { mutating: true, pattern: 'encoded PowerShell command' }
+    }
+    const sub = detectMutatingShellCommand(wrapped.cmd, { shell: wrapped.shell ?? shell, _depth: _depth + 1 })
+    if (sub.mutating) {
+      return { mutating: true, pattern: `wrapped command (${sub.pattern})` }
+    }
+  }
+
   // Allow read-only `ssh` diagnostics while blocking interactive or mutating remote commands.
   if (/(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?ssh\b/.test(stripped)) {
     const remoteCmds = extractSshRemoteCommand(command)
@@ -288,18 +523,16 @@ export function detectMutatingShellCommand(command) {
       if (!remoteCmd) {
         return { mutating: true, pattern: 'interactive ssh command' }
       }
-      if (REMOTE_MUTATING_RE.test(remoteCmd) || detectMutatingShellCommand(remoteCmd).mutating) {
+      if (REMOTE_MUTATING_RE.test(remoteCmd) || detectMutatingShellCommand(remoteCmd, { _depth: _depth + 1 }).mutating) {
         return { mutating: true, pattern: 'mutating remote ssh command' }
       }
     }
   }
 
-  // Inspect raw command when running inline python/node/ruby/perl scripts for FS write calls.
-  if (/\b(?:python3?|node|ruby|perl)\b/.test(command)) {
-    for (const rule of INLINE_SCRIPT_WRITE_RULES) {
-      if (rule.re.test(command)) {
-        return { mutating: true, pattern: rule.label }
-      }
+  // Inspect raw command when running inline python/node/ruby/perl scripts for FS write or subprocess calls.
+  for (const rule of INTERPRETER_WRITE_RULES) {
+    if (rule.guard.test(command) && rule.re.test(command)) {
+      return { mutating: true, pattern: rule.label }
     }
   }
 
@@ -315,9 +548,10 @@ export function detectMutatingShellCommand(command) {
 export function buildProtocolSection({ effective }) {
   if (!effective?.enabled || !effective.planner || !effective.executor) return ''
 
-  const plannerLabel = formatRoute(effective.planner)
-  const executorLabel = formatRoute(effective.executor)
-  const reviewerLabel = effective.reviewer ? formatRoute(effective.reviewer) : null
+  const routeModelLabel = (r) => (r ? `${r.provider}/${r.model}` : 'unconfigured')
+  const plannerLabel = routeModelLabel(effective.planner)
+  const executorLabel = routeModelLabel(effective.executor)
+  const reviewerLabel = effective.reviewer ? routeModelLabel(effective.reviewer) : null
   const execProv = effective.executor.provider
   const execModel = effective.executor.model
 
@@ -555,7 +789,7 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     }
     if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
       const cmd = extractShellCommand(toolArgs)
-      const det = detectMutatingShellCommand(cmd)
+      const det = detectMutatingShellCommand(cmd, { shell: toolName })
       if (det.mutating) {
         return {
           reason: `Shell command blocked during Planning phase (read-only mode: ${det.pattern}). Do NOT write files, edit code, or deploy via bash during Planning — finish your plan and call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
@@ -591,7 +825,7 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     }
     if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
       const cmd = extractShellCommand(toolArgs)
-      const det = detectMutatingShellCommand(cmd)
+      const det = detectMutatingShellCommand(cmd, { shell: toolName })
       if (det.mutating) {
         return {
           reason: `Shell command blocked during Final Review (read-only mode: ${det.pattern}). Inspect diff/tests read-only, or call ${HANDOFF_TOOL} for fixes.`,

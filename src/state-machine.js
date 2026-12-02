@@ -172,7 +172,6 @@ export class OrchestratorController {
         fallbackExecutor: effective.fallbackExecutor || null,
         reviewer: effective.reviewer || null,
         activePlanSummary: s.activePlanSummary,
-        activePlan: s.activePlan,
         finalReview: effective.finalReview,
         reviewEverySteps: effective.reviewEverySteps,
         enforceReadOnlyInPlan: effective.enforceReadOnlyInPlan,
@@ -185,7 +184,6 @@ export class OrchestratorController {
         autoFailoverCount: s.autoFailoverCount || 0,
         updatedAt: s.updatedAt,
         historyCount: s.history.length,
-        history: s.history.slice(),
         // Same source as the detail snapshot; only observed states, never inferred.
         verification: rt?.verifyEvidence || null,
         lastExecutorError: rt?.lastExecutorError || null,
@@ -197,6 +195,33 @@ export class OrchestratorController {
 
   isReady(effective) {
     return Boolean(effective && effective.enabled && effective.planner && effective.executor)
+  }
+
+  /**
+   * Atomically validate and switch `agent.model` to `route` without throwing.
+   * All state-transition callers invoke this BEFORE mutating phase/counters/history.
+   */
+  _trySelectModel(agent, route) {
+    if (!agent?.model || typeof agent.model.select !== 'function') {
+      return { ok: false, error: 'Agent model controller unavailable.' }
+    }
+    const sel = toModelSelection(route)
+    if (!sel) {
+      return { ok: false, error: 'Invalid model route.' }
+    }
+    const avail = validateRouteAvailable(this.llm, route)
+    if (!avail.ok) {
+      this.logger?.warn?.('[dsh-orchestrator] %s', avail.error)
+      return { ok: false, error: avail.error }
+    }
+    try {
+      agent.model.select(sel)
+      return { ok: true }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      this.logger?.warn?.('[dsh-orchestrator] model.select failed: %s', msg)
+      return { ok: false, error: msg }
+    }
   }
 
   /** Sync an idle/live agent's model selection to match its current phase when enabled. */
@@ -211,15 +236,7 @@ export class OrchestratorController {
       : (state.phase === 'direct'
         ? effective.executor
         : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner))
-    const sel = toModelSelection(target)
-    if (!sel) return false
-    const avail = validateRouteAvailable(this.llm, target)
-    if (!avail.ok) {
-      this.logger?.warn?.('[dsh-orchestrator] %s', avail.error)
-      return false
-    }
-    agent.model.select(sel)
-    return true
+    return this._trySelectModel(agent, target).ok
   }
 
   _toolSignature(toolName, rawArgs) {
@@ -272,10 +289,16 @@ export class OrchestratorController {
       const avail = validateRouteAvailable(this.llm, effective.executor)
       if (!avail.ok) return { ok: false, error: `Executor route unavailable: ${avail.error}` }
       const nextOnce = mode === 'once'
-      const execSel = toModelSelection(effective.executor)
       if (state.phase === 'direct' && Boolean(state.directOnce) === nextOnce) {
-        if (liveAgent?.model && execSel) liveAgent.model.select(execSel)
+        if (liveAgent?.model) {
+          const selRes = this._trySelectModel(liveAgent, effective.executor)
+          if (!selRes.ok) return { ok: false, error: selRes.error }
+        }
         return { ok: true, mode, phase: state.phase, directOnce: state.directOnce, unchanged: true }
+      }
+      if (liveAgent?.model) {
+        const selRes = this._trySelectModel(liveAgent, effective.executor)
+        if (!selRes.ok) return { ok: false, error: selRes.error }
       }
       const prevPhase = state.phase
       const prevRoute = prevPhase === 'executing' || prevPhase === 'direct'
@@ -316,18 +339,21 @@ export class OrchestratorController {
           summary,
         })
       }
-      if (liveAgent?.model && execSel) liveAgent.model.select(execSel)
       this.store.scheduleSave()
       return { ok: true, mode, phase: state.phase, directOnce: state.directOnce }
     }
 
     // Exit Direct mode cleanly back to Orchestrated Planning (no [plan review] injection).
-    const plannerSel = toModelSelection(effective.planner)
     if (state.phase === 'planning' && !state.directOnce) {
-      if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
-        liveAgent.model.select(plannerSel)
+      if (liveAgent?.model) {
+        const selRes = this._trySelectModel(liveAgent, effective.planner)
+        if (!selRes.ok) return { ok: false, error: selRes.error }
       }
       return { ok: true, mode: false, phase: state.phase, directOnce: false, unchanged: true }
+    }
+    if (liveAgent?.model) {
+      const selRes = this._trySelectModel(liveAgent, effective.planner)
+      if (!selRes.ok) return { ok: false, error: selRes.error }
     }
     const wasDirect = state.phase === 'direct'
     state.phase = 'planning'
@@ -355,9 +381,6 @@ export class OrchestratorController {
         summary: 'Returned to Orchestrated mode (Planning)',
       })
     }
-    if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
-      liveAgent.model.select(plannerSel)
-    }
     this.store.scheduleSave()
     return { ok: true, mode: false, phase: state.phase, directOnce: false }
   }
@@ -379,10 +402,10 @@ export class OrchestratorController {
     if (!agent) return
     const sessionId = agent.id
     this._agents.set(sessionId, agent)
-    const state = this.store.ensureSession(sessionId)
     this._runtimeFor(sessionId)
     const effective = this.store.getEffective(sessionId)
     if (this.isReady(effective)) {
+      const state = this.store.ensureSession(sessionId)
       state.entered = true
       this.syncAgentModelForPhase(agent)
       this.store.scheduleSave()
@@ -393,6 +416,10 @@ export class OrchestratorController {
     if (!agent) return
     this._agents.delete(agent.id)
     this.clearRuntime(agent.id)
+    const s = this.store.getSession(agent.id)
+    if (s && this.store.isEmptyUnusedSession(s)) {
+      delete this.store.data.sessions[agent.id]
+    }
   }
 
   /**
@@ -441,10 +468,7 @@ export class OrchestratorController {
       state.handoffsInTurn = 0
       state.entered = true
       state.updatedAt = Date.now()
-      const execSel = toModelSelection(effective.executor)
-      if (execSel && validateRouteAvailable(this.llm, effective.executor).ok) {
-        agent.model.select(execSel)
-      }
+      this._trySelectModel(agent, effective.executor)
       this.store.scheduleSave()
       return
     }
@@ -454,10 +478,7 @@ export class OrchestratorController {
       rt.lastExecutorError = null
       rt.pendingIdleCompact = null
       const resumeRoute = rt.activeExecutorRoute || effective.executor
-      const execSel = toModelSelection(resumeRoute)
-      if (execSel && validateRouteAvailable(this.llm, resumeRoute).ok) {
-        agent.model.select(execSel)
-      }
+      this._trySelectModel(agent, resumeRoute)
       this.store.scheduleSave()
       return
     }
@@ -511,10 +532,7 @@ export class OrchestratorController {
     state.updatedAt = Date.now()
     rt.scheduledReviewAfterStep = null
 
-    const sel = toModelSelection(effective.planner)
-    if (sel && validateRouteAvailable(this.llm, effective.planner).ok) {
-      agent.model.select(sel)
-    }
+    this._trySelectModel(agent, effective.planner)
     this.store.scheduleSave()
   }
 
@@ -601,12 +619,10 @@ export class OrchestratorController {
       && state.executorStepsSinceReview >= effective.reviewEverySteps
       && state.handoffsInTurn < effective.maxHandoffsPerTurn
     ) {
-      const sel = toModelSelection(effective.planner)
-      if (sel && validateRouteAvailable(this.llm, effective.planner).ok) {
-        // Safe to call agent.model.select() here because this step's `selection`
-        // was already captured at the top of preStep(), so the current step still
-        // runs on Executor while the next step will see Planner.
-        agent.model.select(sel)
+      // Safe to call _trySelectModel() here because this step's `selection`
+      // was already captured at the top of preStep(), so the current step still
+      // runs on Executor while the next step will see Planner.
+      if (this._trySelectModel(agent, effective.planner).ok) {
         rt.scheduledReviewAfterStep = step
       }
     }
@@ -658,7 +674,7 @@ export class OrchestratorController {
         rt.compressCallId = callId || null
       } else if (state?.phase === 'executing') {
         const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
-        if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd).mutating)) {
+        if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
         if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
@@ -713,9 +729,12 @@ export class OrchestratorController {
           const fb = effective.fallbackExecutor || null
           const liveAgent = this._agents.get(sessionId)
           const sameRoute = fb && failingRoute && fb.provider === failingRoute.provider && fb.model === failingRoute.model && (fb.reasoningEffort || '') === (failingRoute.reasoningEffort || '')
-          const fbSel = fb ? toModelSelection(fb) : null
-          const fbOk = Boolean(fb && !sameRoute && !rt.usedFallbackInTurn && fbSel && validateRouteAvailable(this.llm, fb).ok && liveAgent?.model && typeof liveAgent.followup === 'function')
-          if (fbOk) {
+          const fbCanSwitch = Boolean(
+            fb && !sameRoute && !rt.usedFallbackInTurn
+            && liveAgent?.model && typeof liveAgent.followup === 'function',
+          )
+          const fbSelRes = fbCanSwitch ? this._trySelectModel(liveAgent, fb) : { ok: false }
+          if (fbSelRes.ok) {
             rt.usedFallbackInTurn = true
             rt.activeExecutorRoute = fb
             rt.awaitingExecutorResume = false
@@ -729,7 +748,6 @@ export class OrchestratorController {
               summary: 'Auto-switched to Fallback Executor after upstream error',
               reason: errMsg,
             })
-            liveAgent.model.select(fbSel)
             liveAgent.followup(buildExecutorFallbackNotice({
               from: formatRoute(failingRoute),
               to: formatRoute(fb),
@@ -816,6 +834,10 @@ export class OrchestratorController {
               const trigger = hitConsecutive ? 'consecutive_errors' : 'repeated_failure_loop'
               const errCount = hitConsecutive ? maxErr : (hitRepeatLoop ? sigCount : rt.directToolErrorsInTurn)
               const detailSnippet = rt.lastToolErrorSnippet
+              const liveAgent = this._agents.get(sessionId)
+              if (liveAgent?.model && !this._trySelectModel(liveAgent, effective.planner).ok) {
+                return
+              }
               state.phase = 'planning'
               state.directOnce = false
               state.executorStepsSinceReview = 0
@@ -841,11 +863,6 @@ export class OrchestratorController {
                   : `Auto-escalated from Direct after repeated failures (${sig})`,
                 ...(detailSnippet ? { reason: detailSnippet } : {}),
               })
-              const liveAgent = this._agents.get(sessionId)
-              const plannerSel = toModelSelection(effective.planner)
-              if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
-                liveAgent.model.select(plannerSel)
-              }
               this.store.scheduleSave()
               return
             }
@@ -867,6 +884,10 @@ export class OrchestratorController {
           const effective = this.store.getEffective(sessionId)
           const maxErr = effective.failoverConsecutiveErrors || 0
           if (maxErr > 0 && rt.consecutiveToolErrors >= maxErr) {
+            const liveAgent = this._agents.get(sessionId)
+            if (liveAgent?.model && !this._trySelectModel(liveAgent, effective.planner).ok) {
+              return
+            }
             state.phase = 'planning'
             state.executorStepsSinceReview = 0
             state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
@@ -888,11 +909,6 @@ export class OrchestratorController {
               summary: `Auto-failover after ${maxErr} consecutive tool errors`,
               ...(rt.lastToolErrorSnippet ? { reason: rt.lastToolErrorSnippet } : {}),
             })
-            const liveAgent = this._agents.get(sessionId)
-            const plannerSel = toModelSelection(effective.planner)
-            if (liveAgent?.model && plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
-              liveAgent.model.select(plannerSel)
-            }
             this.store.scheduleSave()
             return
           }
@@ -1033,10 +1049,27 @@ export class OrchestratorController {
     const shouldReview = this._shouldRunFinalReview(effective, state, rt)
 
     const enterFinalReview = (wasCompacted) => {
-      const targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
-      const targetSel = useDedicatedReviewer ? reviewerSel : plannerSel
-      state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
-      if (useDedicatedReviewer) rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
+      let dedicated = useDedicatedReviewer
+      let targetRoute = dedicated ? reviewerRoute : effective.planner
+      let selRes = this._trySelectModel(agent, targetRoute)
+      if (!selRes.ok && dedicated) {
+        this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer switch failed (%s), falling back to Planner', selRes.error || 'unknown')
+        dedicated = false
+        targetRoute = effective.planner
+        selRes = this._trySelectModel(agent, targetRoute)
+      }
+      if (!selRes.ok) {
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this.store.scheduleSave()
+        return false
+      }
+      state.phase = dedicated ? 'reviewing' : 'planning'
+      state.executorStepsSinceReview = 0
+      state.updatedAt = Date.now()
+      if (dedicated) rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
       rt.activeReviewKind = 'final_review'
       rt.compactedBeforeFinalReview = false
       this.store.pushHistory(sessionId, {
@@ -1046,15 +1079,15 @@ export class OrchestratorController {
         summary: state.activePlanSummary || 'Final review',
       })
       this.store.scheduleSave()
-      agent.model.select(targetSel)
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(effective.executor),
-        reviewer: useDedicatedReviewer ? formatRoute(reviewerRoute) : undefined,
-        dedicatedReviewer: useDedicatedReviewer,
+        reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
+        dedicatedReviewer: dedicated,
         compacted: Boolean(wasCompacted),
         planSummary: state.activePlanSummary,
         verification: rt.verifyEvidence,
       }))
+      return true
     }
 
     // Direct Executor mode: zero finalReview, zero pre-return compact, zero orchestrated outcome recording.
@@ -1070,9 +1103,7 @@ export class OrchestratorController {
           toModel: formatRoute(effective.planner),
           summary: 'Direct Executor (once) finished; restored Orchestrated mode',
         })
-        if (plannerAvailable) {
-          agent.model.select(plannerSel)
-        }
+        this._trySelectModel(agent, effective.planner)
         this.store.scheduleSave()
       }
       return
@@ -1083,9 +1114,7 @@ export class OrchestratorController {
       this._finalizeTurn(state, rt)
       state.phase = 'planning'
       state.updatedAt = Date.now()
-      if (plannerAvailable) {
-        agent.model.select(plannerSel)
-      }
+      this._trySelectModel(agent, effective.planner)
       this.store.scheduleSave()
       return
     }
@@ -1143,9 +1172,6 @@ export class OrchestratorController {
     }
 
     const wasCompacted = Boolean(rt.compactedBeforeFinalReview)
-    state.executorStepsSinceReview = 0
-    state.phase = 'planning'
-    state.updatedAt = Date.now()
     rt.pendingReview = null
     rt.planningStepsInPhase = 0
     rt.planNudgesSentInPhase = 0
@@ -1162,9 +1188,10 @@ export class OrchestratorController {
     }
 
     this._finalizeTurn(state, rt)
-    if (plannerAvailable) {
-      agent.model.select(plannerSel)
-    }
+    state.executorStepsSinceReview = 0
+    state.phase = 'planning'
+    state.updatedAt = Date.now()
+    this._trySelectModel(agent, effective.planner)
     this.store.scheduleSave()
   }
 
@@ -1221,9 +1248,23 @@ export class OrchestratorController {
     if (job.enterFinalReview) {
       const reviewerRoute = effective.reviewer || null
       const reviewerSel = reviewerRoute ? toModelSelection(reviewerRoute) : null
-      const useDedicatedReviewer = Boolean(job.useDedicatedReviewer && reviewerRoute && reviewerSel && validateRouteAvailable(this.llm, reviewerRoute).ok)
-      const targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
-      const targetSel = useDedicatedReviewer ? reviewerSel : toModelSelection(effective.planner)
+      let useDedicatedReviewer = Boolean(job.useDedicatedReviewer && reviewerRoute && reviewerSel && validateRouteAvailable(this.llm, reviewerRoute).ok)
+      let targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
+      let selRes = this._trySelectModel(agent, targetRoute)
+      if (!selRes.ok && useDedicatedReviewer) {
+        this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer switch failed (%s), falling back to Planner', selRes.error || 'unknown')
+        useDedicatedReviewer = false
+        targetRoute = effective.planner
+        selRes = this._trySelectModel(agent, targetRoute)
+      }
+      if (!selRes.ok) {
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this.store.scheduleSave()
+        return
+      }
       state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
       state.executorStepsSinceReview = 0
       state.updatedAt = Date.now()
@@ -1238,9 +1279,6 @@ export class OrchestratorController {
         summary: job.planSummary || state.activePlanSummary || 'Final review',
       })
       this.store.scheduleSave()
-      if (targetSel && validateRouteAvailable(this.llm, targetRoute).ok) {
-        agent.model.select(targetSel)
-      }
       const notice = buildReviewNotice('final_review', {
         executor: formatRoute(job.executorRoute),
         reviewer: useDedicatedReviewer ? formatRoute(reviewerRoute) : undefined,
@@ -1258,10 +1296,7 @@ export class OrchestratorController {
     }
 
     if (state.phase === 'planning') {
-      const plannerSel = toModelSelection(effective.planner)
-      if (plannerSel && validateRouteAvailable(this.llm, effective.planner).ok) {
-        agent.model.select(plannerSel)
-      }
+      this._trySelectModel(agent, effective.planner)
     }
     this.store.scheduleSave()
   }
@@ -1442,6 +1477,15 @@ export class OrchestratorController {
     const rawReview = typeof args?.review === 'string' ? args.review.trim().toLowerCase() : 'auto'
     const normReview = rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto'
 
+    // Atomic model switch: select Executor BEFORE mutating phase/handoffs/history.
+    const selRes = this._trySelectModel(agent, effective.executor)
+    if (!selRes.ok) {
+      return {
+        handedOff: false,
+        error: `Failed to switch model to Executor: ${selRes.error}`,
+      }
+    }
+
     const rt = this._runtimeFor(sessionId)
     const isReviewRework = sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review'
     if (isReviewRework) {
@@ -1493,8 +1537,6 @@ export class OrchestratorController {
       ...(sourcePhase === 'reviewing' ? { reason: 'From final review' } : {}),
     })
 
-    const executorSel = toModelSelection(effective.executor)
-    agent.model.select(executorSel)
     this.store.scheduleSave()
 
     return {
@@ -1526,9 +1568,13 @@ export class OrchestratorController {
     if (!reason || !report) {
       throw new Error(`${HANDBACK_TOOL} requires both \`reason\` and \`report\`.`)
     }
-    const avail = validateRouteAvailable(this.llm, effective.planner)
-    if (!avail.ok) {
-      throw new Error(`Cannot hand back to Planner: ${avail.error}`)
+    // Atomic model switch: select Planner BEFORE mutating phase/history.
+    const selRes = this._trySelectModel(agent, effective.planner)
+    if (!selRes.ok) {
+      return {
+        handedBack: false,
+        error: `Failed to switch model to Planner: ${selRes.error}`,
+      }
     }
 
     const rt = this._runtimeFor(sessionId)
@@ -1565,8 +1611,6 @@ export class OrchestratorController {
       })
     }
 
-    const plannerSel = toModelSelection(effective.planner)
-    agent.model.select(plannerSel)
     this.store.scheduleSave()
 
     return {
@@ -1616,8 +1660,8 @@ export class OrchestratorController {
         reason: 'Requested by user',
       })
     }
-    if (agent && effective.planner && validateRouteAvailable(this.llm, effective.planner).ok) {
-      agent.model.select(toModelSelection(effective.planner))
+    if (agent?.model && effective.planner) {
+      this._trySelectModel(agent, effective.planner)
     }
     this.store.scheduleSave()
     return this.getSnapshot(sessionId)

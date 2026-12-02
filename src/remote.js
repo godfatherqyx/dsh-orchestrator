@@ -23,26 +23,34 @@ export function createOrchestratorRemote({
 } = {}) {
   let catalogCache = null
 
-  function cloneStoreSnapshot() {
-    const raw = JSON.parse(JSON.stringify(store.data))
-    const overrides = Object.create(null)
-    if (raw.pricingOverrides && typeof raw.pricingOverrides === 'object') {
-      for (const [k, v] of Object.entries(raw.pricingOverrides)) overrides[k] = v
+  function snapshotGlobal() {
+    const prev = structuredClone(store.data.global)
+    return () => { store.data.global = prev }
+  }
+
+  function snapshotSession(sessionId) {
+    const existed = Object.prototype.hasOwnProperty.call(store.data.sessions, sessionId)
+    const prev = existed ? structuredClone(store.data.sessions[sessionId]) : undefined
+    return () => {
+      if (existed) store.data.sessions[sessionId] = prev
+      else delete store.data.sessions[sessionId]
     }
-    raw.pricingOverrides = overrides
-    return raw
   }
 
-  function restoreStoreSnapshot(snapshot) {
-    store.data = snapshot
+  function snapshotPricing() {
+    const overrides = Object.create(null)
+    if (store.data.pricingOverrides && typeof store.data.pricingOverrides === 'object') {
+      for (const [k, v] of Object.entries(store.data.pricingOverrides)) overrides[k] = structuredClone(v)
+    }
+    return () => { store.data.pricingOverrides = overrides }
   }
 
-  async function flushOrRollback(snapshot, errPrefix) {
+  async function flushOrRollback(restore, errPrefix) {
     try {
       await store.flush()
       return null
     } catch (err) {
-      restoreStoreSnapshot(snapshot)
+      restore()
       return { ok: false, error: `${errPrefix}: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
@@ -271,9 +279,9 @@ export function createOrchestratorRemote({
     const checked = await validateRoutePatch(patch, store.getGlobal())
     if (!checked.ok) return { ok: false, error: checked.error }
     const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
-    const snapshot = cloneStoreSnapshot()
+    const restore = snapshotGlobal()
     const next = store.updateGlobal(effectivePatch)
-    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist global settings')
+    const rollbackErr = await flushOrRollback(restore, 'Failed to persist global settings')
     if (rollbackErr) return rollbackErr
     for (const agent of getAgents()) {
       if (agent.status === 'idle') syncAgentModelForPhase(agent)
@@ -288,7 +296,7 @@ export function createOrchestratorRemote({
     const checked = await validateRoutePatch(patch, current)
     if (!checked.ok) return { ok: false, error: checked.error }
     const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
-    const snapshot = cloneStoreSnapshot()
+    const restore = snapshotSession(sessionId)
     if (effectivePatch?.enabled === true) {
       const state = store.ensureSession(sessionId)
       state.entered = true
@@ -309,16 +317,16 @@ export function createOrchestratorRemote({
     }
     if (effectivePatch && 'directExecutor' in effectivePatch) {
       if (typeof controller.setDirectMode !== 'function') {
-        restoreStoreSnapshot(snapshot)
+        restore()
         return { ok: false, error: 'Direct mode is not supported by controller.' }
       }
       const dm = controller.setDirectMode(sessionId, effectivePatch.directExecutor, getAgent(sessionId))
       if (!dm?.ok) {
-        restoreStoreSnapshot(snapshot)
+        restore()
         return { ok: false, error: dm?.error || 'Failed to update Direct Executor mode.' }
       }
     }
-    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist session settings')
+    const rollbackErr = await flushOrRollback(restore, 'Failed to persist session settings')
     if (rollbackErr) return rollbackErr
     if (effectivePatch?.enabled === false && typeof controller.clearRuntime === 'function') {
       controller.clearRuntime(sessionId)
@@ -333,9 +341,9 @@ export function createOrchestratorRemote({
   async function resetSession(sessionId) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
     if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    const snapshot = cloneStoreSnapshot()
+    const restore = snapshotSession(sessionId)
     store.resetSessionOverrides(sessionId)
-    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist session reset')
+    const rollbackErr = await flushOrRollback(restore, 'Failed to persist session reset')
     if (rollbackErr) return rollbackErr
     const agent = getAgent(sessionId)
     if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
@@ -345,9 +353,9 @@ export function createOrchestratorRemote({
   async function forceHandback(sessionId) {
     if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
     if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    const snapshot = cloneStoreSnapshot()
+    const restore = snapshotSession(sessionId)
     const snap = controller.forceHandback(sessionId, getAgent(sessionId))
-    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist handback')
+    const rollbackErr = await flushOrRollback(restore, 'Failed to persist handback')
     if (rollbackErr) return rollbackErr
     return { ok: true, ...snap }
   }
@@ -377,9 +385,9 @@ export function createOrchestratorRemote({
 
   async function updatePricingOverride(modelKey, pricing) {
     if (!modelKey || typeof modelKey !== 'string') return { ok: false, error: 'modelKey is required.' }
-    const snapshot = cloneStoreSnapshot()
+    const restore = snapshotPricing()
     const overrides = store.setPricingOverride(modelKey, pricing)
-    const rollbackErr = await flushOrRollback(snapshot, 'Failed to persist pricing override')
+    const rollbackErr = await flushOrRollback(restore, 'Failed to persist pricing override')
     if (rollbackErr) return rollbackErr
     return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
   }

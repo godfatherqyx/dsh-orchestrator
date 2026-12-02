@@ -484,10 +484,29 @@ export class OrchestratorStore {
     s.updatedAt = Date.now()
   }
 
+  isEmptyUnusedSession(s) {
+    if (!s || typeof s !== 'object') return false
+    if (s.entered) return false
+    if (Array.isArray(s.history) && s.history.length > 0) return false
+    if (s.activePlan || s.activePlanSummary) return false
+    if ((s.totalHandoffs || 0) > 0 || (s.completedTurns || 0) > 0) return false
+    if (s.enabled !== undefined || s.planner !== undefined || s.executor !== undefined) return false
+    if (s.fallbackExecutor !== undefined || s.reviewer !== undefined) return false
+    return SESSION_OVERRIDABLE_KEYS.every((k) => s[k] === undefined)
+  }
+
   _pruneSessions() {
     const keys = Object.keys(this.data.sessions)
     if (keys.length <= this.maxSessions) return
-    keys.sort((a, b) => (this.data.sessions[a]?.updatedAt || 0) - (this.data.sessions[b]?.updatedAt || 0))
+    // Evict unused empty sessions first so real orchestrated history is preserved.
+    keys.sort((a, b) => {
+      const sa = this.data.sessions[a]
+      const sb = this.data.sessions[b]
+      const ea = this.isEmptyUnusedSession(sa) ? 0 : 1
+      const eb = this.isEmptyUnusedSession(sb) ? 0 : 1
+      if (ea !== eb) return ea - eb
+      return (sa?.updatedAt || 0) - (sb?.updatedAt || 0)
+    })
     const removeCount = keys.length - this.maxSessions
     for (let i = 0; i < removeCount; i += 1) {
       delete this.data.sessions[keys[i]]

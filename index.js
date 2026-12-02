@@ -47,7 +47,7 @@ export default class OrchestratorService extends Service {
       store: this.store,
       llm: ctx.llm,
       getUserQuestions: () => ctx.get('userQuestions'),
-      getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined) ?? ctx.compaction,
+      getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
       logger: ctx.logger,
     })
     this.remote = createOrchestratorRemote({
@@ -59,7 +59,7 @@ export default class OrchestratorService extends Service {
       getAgent: (id) => (typeof ctx.agents.get === 'function' ? ctx.agents.get(id) : undefined),
       syncAgentModelForPhase: (agent) => this.controller.syncAgentModelForPhase(agent),
       canAccessSession: (sessionId) => {
-        const ra = (typeof ctx.get === 'function' ? ctx.get('remoteAccess') : undefined) ?? ctx.remoteAccess
+        const ra = typeof ctx.get === 'function' ? ctx.get('remoteAccess') : undefined
         if (ra && typeof ra.allows === 'function') {
           return Boolean(ra.allows({ kind: 'session', id: sessionId }))
         }

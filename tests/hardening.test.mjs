@@ -297,3 +297,206 @@ test('review #7 & #8: first-start honors explicit host policies, and write failu
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.4.0: atomic model.select() throws do not half-commit phase, handoffs, or history', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-atomic-select-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'p1', model: 'm1' },
+      executor: { provider: 'p2', model: 'm2' },
+      fallbackExecutor: { provider: 'p3', model: 'm3' },
+      reviewer: { provider: 'p4', model: 'm4' },
+      finalReview: 'always',
+      failoverConsecutiveErrors: 2,
+    })
+    const llm = {
+      listProviders: () => [{ id: 'p1' }, { id: 'p2' }, { id: 'p3' }, { id: 'p4' }],
+      listModels: async () => [],
+    }
+    const controller = new OrchestratorController({ store, llm })
+
+    let throwOnSelect = true
+    const agent = {
+      id: 'sess-atomic',
+      status: 'idle',
+      model: {
+        select() {
+          if (throwOnSelect) throw new Error('provider rejected selection')
+        },
+      },
+      steer() {},
+      followup() {},
+    }
+    controller.onAgentCreated(agent)
+    const st = store.getSession('sess-atomic')
+    assert.equal(st.phase, 'planning')
+
+    // 1. executeHandoff fails cleanly without mutating phase/handoffsInTurn/history
+    const hRes = await controller.executeHandoff({ summary: 'Plan', plan: '- Step 1' }, { agent, callId: 'c1', signal: new AbortController().signal })
+    assert.equal(hRes.handedOff, false)
+    assert.match(hRes.error, /provider rejected selection/)
+    assert.equal(st.phase, 'planning')
+    assert.equal(st.handoffsInTurn, 0)
+    assert.equal(st.history.length, 0)
+
+    // 2. setDirectMode fails cleanly when model.select throws
+    const dmRes = controller.setDirectMode('sess-atomic', true, agent)
+    assert.equal(dmRes.ok, false)
+    assert.equal(st.phase, 'planning')
+    assert.equal(st.history.length, 0)
+
+    // Allow handoff into executing, then re-enable select failure for handback / failover / finalReview
+    throwOnSelect = false
+    const okHandoff = await controller.executeHandoff({ summary: 'Plan', plan: '- Step 1' }, { agent, callId: 'c2', signal: new AbortController().signal })
+    assert.equal(okHandoff.handedOff, true)
+    assert.equal(st.phase, 'executing')
+    const histBefore = st.history.length
+
+    throwOnSelect = true
+    // 3. executeHandback fails cleanly without flipping back to planning
+    const hbRes = await controller.executeHandback({ reason: 'blocked', report: 'need help' }, { agent })
+    assert.equal(hbRes.handedBack, false)
+    assert.equal(st.phase, 'executing')
+    assert.equal(st.history.length, histBefore)
+
+    // 4. turn/end fallback select failure falls through to executor_error + awaitingExecutorResume
+    controller.onSessionEvent({ id: 'sess-atomic' }, { type: 'turn/end', data: { reason: { kind: 'error', message: 'HTTP 429' } } })
+    assert.equal(st.autoFailoverCount, 0)
+    assert.equal(st.history.at(-1).type, 'executor_error')
+    assert.equal(controller.runtime.get('sess-atomic').awaitingExecutorResume, true)
+
+    // 5. tool/result consecutive error failover does not commit planning if select fails
+    controller.onSessionEvent({ id: 'sess-atomic' }, { type: 'tool/result', data: { isError: true, error: 'e1' } })
+    controller.onSessionEvent({ id: 'sess-atomic' }, { type: 'tool/result', data: { isError: true, error: 'e2' } })
+    assert.equal(st.phase, 'executing')
+
+    // 6. onTurnStopping enterFinalReview falls back safely if both reviewer and planner select throw
+    controller.onTurnStopping({ agent })
+    assert.equal(st.phase, 'planning')
+    assert.notEqual(st.history.at(-1).type, 'final_review')
+    await store.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4.0: 45+ read-only shell guard probes (POSIX wrappers, substitutions, PowerShell, anti-false-positives)', async () => {
+  const { detectMutatingShellCommand } = await import('../src/protocol.js')
+  const mustBlock = [
+    ['bash -c "rm x"'],
+    ['sh -c "touch a"'],
+    ['zsh -lc "mv a b"'],
+    ['eval "rm x"'],
+    ['echo $(rm x)'],
+    ['echo "$(rm x)"'],
+    ['echo `rm x`'],
+    ['python3 -c "import os; os.system(\'touch /tmp/x\')"'],
+    ['python3 -c "import subprocess; subprocess.run([\'rm\',\'x\'])"'],
+    ['ruby -e "File.write(\'x\',\'y\')"'],
+    ['node -e "require(\'child_process\').execSync(\'rm x\')"'],
+    ['git ls-files | xargs rm'],
+    ['find . -delete'],
+    ['find . -exec rm {} \\;'],
+    ['git stash'],
+    ['git stash pop'],
+    ['git pull'],
+    ['git clone https://example.com/repo'],
+    ['Remove-Item x'],
+    ['Set-Content a.txt hi'],
+    ['Out-File x.txt'],
+    ['Invoke-WebRequest https://example.com -OutFile y'],
+    ['Invoke-Expression "rm x"'],
+    ['del foo.txt', { shell: 'pwsh' }],
+    ['ri foo', { shell: 'pwsh' }],
+    ['sc a.txt hi', { shell: 'pwsh' }],
+    ['iex "Remove-Item x"', { shell: 'pwsh' }],
+    ['pwsh -c "Remove-Item x"'],
+    ['pwsh -EncodedCommand AAAA'],
+  ]
+  for (const [cmd, opts] of mustBlock) {
+    assert.equal(detectMutatingShellCommand(cmd, opts).mutating, true, `expected BLOCK for: ${cmd}`)
+  }
+
+  const mustAllow = [
+    ['echo \'$(rm x)\''],
+    ['git stash list'],
+    ['git stash show'],
+    ['git fetch'],
+    ['git ls-files | xargs wc -l'],
+    ['find . -name "*.js" -exec wc -l {} +'],
+    ['curl -sS -o /dev/null -w "%{http_code}" https://example.com'],
+    ['ssh host "git status"'],
+    ['Get-Content foo.txt', { shell: 'pwsh' }],
+    ['Get-ChildItem .', { shell: 'pwsh' }],
+    ['del foo.txt', { shell: 'bash' }],
+  ]
+  for (const [cmd, opts] of mustAllow) {
+    assert.equal(detectMutatingShellCommand(cmd, opts).mutating, false, `expected ALLOW for: ${cmd}`)
+  }
+})
+
+test('v0.4.0: empty session hygiene, listSessionsSummary omits history, and buildProtocolSection ignores reasoningEffort', async () => {
+  const { buildProtocolSection } = await import('../src/protocol.js')
+  const low = buildProtocolSection({
+    effective: {
+      enabled: true,
+      planner: { provider: 'p1', model: 'm1', reasoningEffort: 'low' },
+      executor: { provider: 'p2', model: 'm2', reasoningEffort: 'minimal' },
+      enforceReadOnlyInPlan: true,
+      blockShellInPlan: false,
+      failoverConsecutiveErrors: 3,
+    },
+  })
+  const high = buildProtocolSection({
+    effective: {
+      enabled: true,
+      planner: { provider: 'p1', model: 'm1', reasoningEffort: 'high' },
+      executor: { provider: 'p2', model: 'm2', reasoningEffort: 'xhigh' },
+      enforceReadOnlyInPlan: true,
+      blockShellInPlan: false,
+      failoverConsecutiveErrors: 3,
+    },
+  })
+  assert.equal(low, high)
+  assert.ok(low.length < 1800)
+
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-empty-sess-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir, maxSessions: 2 })
+    await store.load()
+    const llm = { listProviders: () => [{ id: 'p1' }], listModels: async () => [] }
+    const controller = new OrchestratorController({ store, llm })
+
+    // Unused session when orchestrator is disabled must NOT pollute store.data.sessions
+    controller.onAgentCreated({ id: 'unused-1', status: 'idle', model: { select() {} } })
+    assert.equal(store.getSession('unused-1'), undefined)
+
+    // Real session + empty shell pruning order
+    const real = store.ensureSession('real-1')
+    real.entered = true
+    real.activePlanSummary = 'Important plan'
+    real.updatedAt = 100
+    const real2 = store.ensureSession('real-2')
+    real2.entered = true
+    real2.updatedAt = 200
+    const shell = store.ensureSession('shell-1')
+    shell.updatedAt = 9999999999999
+    store._pruneSessions()
+    assert.equal(store.getSession('shell-1'), undefined)
+    assert.ok(store.getSession('real-1'))
+
+    // listSessionsSummary omits history & activePlan while keeping historyCount & activePlanSummary
+    store.pushHistory('real-1', { type: 'handoff', summary: 'x' })
+    const row = controller.listSessionsSummary().find((r) => r.sessionId === 'real-1')
+    assert.equal(row.historyCount, 1)
+    assert.equal(row.activePlanSummary, 'Important plan')
+    assert.equal('history' in row, false)
+    assert.equal('activePlan' in row, false)
+    await store.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

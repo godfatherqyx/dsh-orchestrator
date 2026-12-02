@@ -597,7 +597,6 @@ window.__ModuleLoader__.load({
           fallbackExecutor: eff.fallbackExecutor || null,
           reviewer: eff.reviewer || null,
           activePlanSummary: s.activePlanSummary,
-          activePlan: s.activePlan,
           finalReview: eff.finalReview,
           reviewEverySteps: eff.reviewEverySteps,
           enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
@@ -610,7 +609,6 @@ window.__ModuleLoader__.load({
           autoFailoverCount: s.autoFailoverCount || 0,
           updatedAt: s.updatedAt,
           historyCount: Array.isArray(s.history) ? s.history.length : 0,
-          history: Array.isArray(s.history) ? s.history : [],
           verification: s.verification ?? null,
           lastExecutorError: s.lastExecutorError ?? null,
         }
@@ -1265,6 +1263,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (activeSession?.sessionId) {
+          void store.refresh(activeSession.sessionId)
           void store.loadSessionTelemetry(activeSession.sessionId)
         }
       }, [activeSession?.sessionId, store])
@@ -1278,9 +1277,11 @@ window.__ModuleLoader__.load({
       }
 
       const detail = activeSession ? snap.telemetryDetails[activeSession.sessionId] : null
+      const sessDetail = activeSession ? snap.sessionSnapshots[activeSession.sessionId]?.session : null
       const tel = detail?.summary || activeSession?.telemetry
       const sv = detail?.savings || activeSession?.savings
-      const history = activeSession?.history || []
+      const history = sessDetail?.history || activeSession?.history || []
+      const activePlanText = sessDetail?.activePlan ?? activeSession?.activePlan ?? null
 
       return h('div', { className: 'dsho-split' },
         h('aside', { className: 'dsho-rail' },
@@ -1438,10 +1439,10 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
               h('span', { className: `dsho-badge ${activeSession.verification.status === 'failed' ? 'warn' : 'plan'}` }, activeSession.verification.status),
             ),
-            activeSession.activePlan && h('details', { style: { marginTop: 12 } },
+            activePlanText && h('details', { style: { marginTop: 12 } },
               h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
                 `${t('sessions.activePlan')}${activeSession.activePlanSummary ? `: ${activeSession.activePlanSummary}` : ''}`),
-              h('pre', { className: 'dsho-plan-pre' }, activeSession.activePlan),
+              h('pre', { className: 'dsho-plan-pre' }, activePlanText),
             ),
           ),
         ),

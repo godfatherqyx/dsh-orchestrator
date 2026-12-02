@@ -2,6 +2,19 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.4.0 — Direct Executor, native compaction, fallback routing, right sidebar & atomic hardening
+
+- **Direct Executor mode**: added sticky and single-turn (`direct` / `once`) mode in the same session with zero system-prompt/cache mutation, two-layer stuck escalation (`orchestrator_handback_to_planner` + automatic failure-loop circuit breaker), and honest `single` accounting excluded from counterfactual savings.
+- **Native host idle compaction & `fallbackExecutor`**: replaced model-callable `compress` steering with DSH `ctx.compaction.compactNow()` on `idle` before switching back to Planner, and added `fallbackExecutor` auto-failover on upstream turn errors plus seamless mid-execution manual Executor swap resume.
+- **Per-session right sidebar & header utility button**: registered native `sidebarRightTabs` (`dsh-orchestrator`), `sidebar.right.pane.tab`, conversation top-right utility icon button, and Composer popover shortcut for live phase/mode/cost/timeline control.
+- **Upgraded `smart` review & verification matching**: triggers on unobserved/failed `verifyCommand`, `>= 3` unverified writes, or `handoff.review: "required"|"skip"`; `verifyCommand` now supports safe subcommand-subset coverage (splitting top-level `&&`/`;`, ignoring `cd`).
+- **Atomic model switching & KV-cache/storage hygiene**:
+  - Unified all `agent.model.select()` transitions through `_trySelectModel` with strict select-before-commit semantics so failed model switches never leave `executing`/`reviewing`/`direct` half-committed.
+  - Hardened read-only shell guard with recursive unwrapping (`bash -c`/`sh -c`/`eval`/`xargs`/`find -exec`), command substitution (`$(...)` / backticks), expanded Python/Node/Ruby/Perl rules, `git stash`/`pull`/`clone`, `find -delete`, and PowerShell cmdlet/alias rules.
+  - Removed `reasoningEffort` from `buildProtocolSection` so effort tweaks no longer invalidate prompt prefixes.
+  - Avoided creating empty unused session records on `agent/created`, pruned unused shells first, stripped `history`/`activePlan` from `listSessionsSummary()` (with on-demand fetch in `SessionsTab`), and scoped store rollback snapshots in `src/remote.js`.
+  - Fixed RPC session isolation, JSON `tool/call.arguments` parsing, `agent/inbox/claimed` turn-boundary resets, Reviewer counterfactual pricing, single-turn `firstPassTurns` settlement, persistence error rollback, and documentation alignment (`docs/INSTALL.md`, `docs/LIMITATIONS.md`).
+
 ## 0.3.3 — Optional dedicated Reviewer & per-role-model token breakdown
 
 - **Optional dedicated Reviewer model**: added an optional `reviewer` route (Control Center, Composer popover, host fallback `reviewerProvider`/`reviewerModel`/`reviewerReasoningEffort`, and `/orchestrator reviewer`) that replaces only the Final Review step (`reviewing` phase with read-only guard, pragmatic diff/verification review prompt, direct fix handoff back to Executor capped at 2 review rounds, pre-return compaction support, and a UI linkage hint when `finalReview === 'off'`).
