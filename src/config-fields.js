@@ -24,12 +24,23 @@ export function normalizeFinalReview(value, fallback = 'smart') {
   return fallback
 }
 
+/** Normalize executionMode ('auto' | 'inline' | 'isolated'). */
+export function normalizeExecutionMode(value, fallback = 'auto') {
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase()
+    if (v === 'auto' || v === 'inline' || v === 'isolated') return v
+  }
+  return fallback
+}
+
 /**
  * Policy fields persisted in global config and overridable per session.
  * `kind` drives normalization in storage.js; `min`/`max` drive both schema and UI.
  */
 export const POLICY_FIELDS = Object.freeze([
   { key: 'defaultEnabled', kind: 'boolean', defaultValue: false, sessionOverridable: false, doc: 'Enable orchestration by default in new sessions.' },
+  { key: 'executionMode', kind: 'executionMode', defaultValue: 'auto', sessionOverridable: true, doc: 'Execution mode: auto (Planner picks inline or isolated), inline (same session), or isolated (clean spawn subagent worker).' },
+  { key: 'maxParallelWorkers', kind: 'int', defaultValue: 3, min: 1, max: 5, sessionOverridable: true, doc: 'Maximum concurrent Isolated Workers per session (1–5).' },
   { key: 'reviewEverySteps', kind: 'int', defaultValue: 0, min: 0, max: 100, sessionOverridable: true, doc: 'Periodic Planner checkpoint every N Executor steps; 0 = event-driven.' },
   { key: 'finalReview', kind: 'finalReview', defaultValue: 'smart', sessionOverridable: true, doc: 'Final Planner review: smart / always / off (legacy booleans accepted).' },
   { key: 'requireUserApproval', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Ask for user approval before handing off to Executor.' },

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.4.0-f59e0b?style=flat-square" alt="Version 0.4.0" />
+  <img src="https://img.shields.io/badge/Version-0.5.0-f59e0b?style=flat-square" alt="Version 0.5.0" />
 </p>
 
 ---
@@ -177,7 +177,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.4.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct mode, native host idle compaction, `fallbackExecutor` failover, per-session right sidebar, atomic model switches & hardened guards |
+| `v0.5.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Isolated Worker execution (`spawn` + `sendMessage` resume + parallel overlap guard), parent-child telemetry merging, out-of-bounds review, `optional inject` fix & simplified UI |
+| `v0.4.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct mode, native host idle compaction, `fallbackExecutor` failover, per-session right sidebar, atomic model switches & hardened guards |
 | `v0.3.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Optional dedicated Reviewer loop + per-role-model token/cost breakdown & v0.3.2 follow-up hardening |
 | `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Unified config SSOT, conservative cold restart, approval/route consent, honest cost model |
 | `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18` (historical declaration, now corrected) | Pinned an exact typert peer; upgrade to latest is recommended |

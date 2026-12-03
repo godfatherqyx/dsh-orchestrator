@@ -334,6 +334,8 @@ export class TelemetryStore {
             sessions[sid] = {
               updatedAt: num(val.updatedAt) || Date.now(),
               steps: val.steps.slice(-this.maxStepsPerSession),
+              ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
+              ...(typeof val.workerKind === 'string' && val.workerKind ? { workerKind: val.workerKind } : {}),
             }
           }
         }
@@ -346,7 +348,7 @@ export class TelemetryStore {
     return this.data
   }
 
-  recordSessionEvent(session, event, roleHint = 'single', routeHint = null) {
+  recordSessionEvent(session, event, roleHint = 'single', routeHint = null, meta = null) {
     if (!session || !event) return null
     const sessionId = session.id
     if (!sessionId) return null
@@ -389,6 +391,12 @@ export class TelemetryStore {
       this.data.sessions[sessionId] = { updatedAt: entry.ts, steps: [] }
     }
     const rec = this.data.sessions[sessionId]
+    if (meta && typeof meta.parentSessionId === 'string' && meta.parentSessionId) {
+      rec.parentSessionId = meta.parentSessionId
+    }
+    if (meta && typeof meta.workerKind === 'string' && meta.workerKind) {
+      rec.workerKind = meta.workerKind
+    }
     rec.steps.push(entry)
     if (rec.steps.length > this.maxStepsPerSession) {
       rec.steps.splice(0, rec.steps.length - this.maxStepsPerSession)
@@ -427,6 +435,19 @@ export class TelemetryStore {
       })
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    return out
+  }
+
+  getParentSessionId(sessionId) {
+    return this.data.sessions[sessionId]?.parentSessionId || null
+  }
+
+  getChildSessionIds(parentSessionId) {
+    if (!parentSessionId) return []
+    const out = []
+    for (const [sid, rec] of Object.entries(this.data.sessions)) {
+      if (rec?.parentSessionId === parentSessionId) out.push(sid)
+    }
     return out
   }
 

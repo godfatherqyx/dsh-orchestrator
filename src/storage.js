@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { normalizePricingOverride } from './pricing.js'
-import { defaultGlobalConfig, normalizeFinalReview as normalizeFinalReviewValue, SESSION_OVERRIDABLE_KEYS } from './config-fields.js'
+import { defaultGlobalConfig, normalizeExecutionMode as normalizeExecutionModeValue, normalizeFinalReview as normalizeFinalReviewValue, SESSION_OVERRIDABLE_KEYS } from './config-fields.js'
 
 export const DEFAULT_MAX_SESSIONS = 200
 export const DEFAULT_MAX_HISTORY = 50
@@ -16,6 +16,11 @@ export const DEFAULT_GLOBAL_CONFIG = defaultGlobalConfig()
 /** Normalize finalReview policy ('smart' | 'always' | 'off'), tolerating legacy booleans. */
 export function normalizeFinalReview(value, fallback = DEFAULT_GLOBAL_CONFIG.finalReview) {
   return normalizeFinalReviewValue(value, fallback)
+}
+
+/** Normalize executionMode ('auto' | 'inline' | 'isolated'). */
+export function normalizeExecutionMode(value, fallback = DEFAULT_GLOBAL_CONFIG.executionMode) {
+  return normalizeExecutionModeValue(value, fallback)
 }
 
 /** Keys that must never be used as plain-object map keys (prototype pollution surface). */
@@ -60,6 +65,8 @@ function normalizeGlobal(raw) {
     executor: normalizeRoute(g.executor),
     fallbackExecutor: normalizeRoute(g.fallbackExecutor),
     reviewer: normalizeRoute(g.reviewer),
+    executionMode: normalizeExecutionMode(g.executionMode, DEFAULT_GLOBAL_CONFIG.executionMode),
+    maxParallelWorkers: normalizePositiveInt(g.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5),
     reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
     finalReview: normalizeFinalReview(g.finalReview, DEFAULT_GLOBAL_CONFIG.finalReview),
     requireUserApproval: typeof g.requireUserApproval === 'boolean' ? g.requireUserApproval : DEFAULT_GLOBAL_CONFIG.requireUserApproval,
@@ -110,6 +117,11 @@ function normalizeSession(raw) {
   if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
   if (raw.fallbackExecutor !== undefined) base.fallbackExecutor = raw.fallbackExecutor === null ? null : normalizeRoute(raw.fallbackExecutor)
   if (raw.reviewer !== undefined) base.reviewer = raw.reviewer === null ? null : normalizeRoute(raw.reviewer)
+  if (raw.executionMode !== undefined && raw.executionMode !== null) {
+    const em = normalizeExecutionMode(raw.executionMode, null)
+    if (em) base.executionMode = em
+  }
+  if (raw.maxParallelWorkers !== undefined) base.maxParallelWorkers = normalizePositiveInt(raw.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5)
   if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
   if (raw.finalReview !== undefined && raw.finalReview !== null) {
     const fr = normalizeFinalReview(raw.finalReview, null)
@@ -148,6 +160,8 @@ export function resolveEffectiveConfig(storeData, sessionId) {
     executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
     fallbackExecutor: session && session.fallbackExecutor !== undefined ? session.fallbackExecutor : globalCfg.fallbackExecutor,
     reviewer: session && session.reviewer !== undefined ? session.reviewer : globalCfg.reviewer,
+    executionMode: session && session.executionMode !== undefined ? normalizeExecutionMode(session.executionMode, globalCfg.executionMode) : globalCfg.executionMode,
+    maxParallelWorkers: session && typeof session.maxParallelWorkers === 'number' ? session.maxParallelWorkers : globalCfg.maxParallelWorkers,
     reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
     finalReview: session && session.finalReview !== undefined ? normalizeFinalReview(session.finalReview, globalCfg.finalReview) : globalCfg.finalReview,
     requireUserApproval: session && typeof session.requireUserApproval === 'boolean' ? session.requireUserApproval : globalCfg.requireUserApproval,
@@ -302,6 +316,12 @@ export class OrchestratorStore {
     if (typeof config.defaultEnabled === 'boolean' && canApplyPolicy) {
       g.defaultEnabled = config.defaultEnabled
     }
+    if (config.executionMode !== undefined && canApplyPolicy) {
+      g.executionMode = normalizeExecutionMode(config.executionMode, g.executionMode)
+    }
+    if (typeof config.maxParallelWorkers === 'number' && canApplyPolicy) {
+      g.maxParallelWorkers = normalizePositiveInt(config.maxParallelWorkers, g.maxParallelWorkers, 1, 5)
+    }
     if (typeof config.reviewEverySteps === 'number' && canApplyPolicy) {
       g.reviewEverySteps = normalizePositiveInt(config.reviewEverySteps, g.reviewEverySteps, 0, 100)
     }
@@ -383,6 +403,8 @@ export class OrchestratorStore {
     if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
     if (patch.fallbackExecutor !== undefined) g.fallbackExecutor = patch.fallbackExecutor === null ? null : normalizeRoute(patch.fallbackExecutor)
     if (patch.reviewer !== undefined) g.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
+    if (patch.executionMode !== undefined) g.executionMode = normalizeExecutionMode(patch.executionMode, g.executionMode)
+    if (patch.maxParallelWorkers !== undefined) g.maxParallelWorkers = normalizePositiveInt(patch.maxParallelWorkers, g.maxParallelWorkers, 1, 5)
     if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
     if (patch.finalReview !== undefined) g.finalReview = normalizeFinalReview(patch.finalReview, g.finalReview)
     if (typeof patch.requireUserApproval === 'boolean') g.requireUserApproval = patch.requireUserApproval
@@ -417,6 +439,17 @@ export class OrchestratorStore {
     if ('reviewer' in patch) {
       if (patch.reviewer === undefined) delete s.reviewer
       else s.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
+    }
+    if ('executionMode' in patch) {
+      if (patch.executionMode === undefined || patch.executionMode === null) delete s.executionMode
+      else {
+        const em = normalizeExecutionMode(patch.executionMode, null)
+        if (em) s.executionMode = em
+      }
+    }
+    if ('maxParallelWorkers' in patch) {
+      if (patch.maxParallelWorkers === undefined || patch.maxParallelWorkers === null) delete s.maxParallelWorkers
+      else s.maxParallelWorkers = normalizePositiveInt(patch.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5)
     }
     if ('reviewEverySteps' in patch) {
       if (patch.reviewEverySteps === undefined || patch.reviewEverySteps === null) delete s.reviewEverySteps

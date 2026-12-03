@@ -234,9 +234,24 @@ test('client.js registers and renders per-session right sidebar pane and header 
   const session = state.sessions[0]
   session.executor = { provider: 'workbuddy', model: 'hy4flash', reasoningEffort: 'high' }
   session.lastExecutorError = { ts: Date.now(), model: 'workbuddy/hy4flash', message: '429 rate limited' }
+  session.lastBilledInput = 240000
+  session.modifiedFiles = ['src/app.js']
+  session.outOfBoundsFiles = ['src/app.js']
+  session.workers = [{
+    workerId: 'w-1',
+    summary: 'Wave 1 UI',
+    executor: 'workbuddy/hy4flash',
+    status: 'running',
+    steps: 3,
+    toolCalls: 4,
+    modifiedFiles: ['src/app.js'],
+    outOfBoundsFiles: ['src/app.js'],
+    verifyStatus: 'not-observed',
+  }]
+  state.hostCapabilities = { compaction: false, subagents: true, spawnProvider: true }
   state.global.executor = session.executor
   state.sessionSnapshots[session.sessionId] = {
-    effective: { ...state.global, enabled: true },
+    effective: { ...state.global, enabled: true, executionMode: 'auto' },
     session,
   }
   state.telemetryDetails[session.sessionId] = {
@@ -300,6 +315,10 @@ test('client.js registers and renders per-session right sidebar pane and header 
   const paneJoined = paneText.join(' ')
   assert.match(paneJoined, /mode\.direct/)
   assert.match(paneJoined, /sidepane\.execError/)
+  assert.match(paneJoined, /sidepane\.switchTaxWarn/)
+  assert.match(paneJoined, /workers\.title/)
+  assert.match(paneJoined, /workers\.stop/)
+  assert.match(paneJoined, /workers\.outOfBounds/)
   assert.match(paneJoined, /impact\.disclaimer/)
   assert.match(paneJoined, /openai\/gpt-x/)
   assert.match(paneJoined, /sessions\.verifyEvidence/)

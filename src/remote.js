@@ -59,6 +59,18 @@ export function createOrchestratorRemote({
     const overrides = store.getPricingOverrides()
     const telMap = new Map(telemetry.listSessionSummaries().map((t) => [t.sessionId, t.summary]))
     const rawSessions = controller.listSessionsSummary().filter((s) => canAccessSession(s.sessionId))
+    const rawSessionIds = new Set(rawSessions.map((s) => s.sessionId))
+
+    // Group child worker telemetry under their parent session when the parent exists.
+    const childrenByParent = new Map()
+    const hiddenChildIds = new Set()
+    for (const [cid, rec] of Object.entries(telemetry.data.sessions || {})) {
+      const pid = rec?.parentSessionId
+      if (!pid || !canAccessSession(cid) || !rawSessionIds.has(pid)) continue
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, [])
+      childrenByParent.get(pid).push(cid)
+      hiddenChildIds.add(cid)
+    }
 
     const orchestratedSteps = []
     let orchestratedCount = 0
@@ -87,9 +99,14 @@ export function createOrchestratorRemote({
     let totalSingleSteps = 0
     const unpricedModelSet = new Set()
 
-    const sessions = rawSessions.map((s) => {
-      const tel = telMap.get(s.sessionId) || null
-      const steps = telemetry.data.sessions?.[s.sessionId]?.steps || []
+    const sessions = rawSessions.filter((s) => !hiddenChildIds.has(s.sessionId)).map((s) => {
+      const childIds = childrenByParent.get(s.sessionId) || []
+      const baseSteps = telemetry.data.sessions?.[s.sessionId]?.steps || []
+      const childStepsList = childIds.flatMap((cid) => telemetry.data.sessions?.[cid]?.steps || [])
+      const steps = childStepsList.length > 0
+        ? [...baseSteps, ...childStepsList].sort((a, b) => (a.ts || 0) - (b.ts || 0))
+        : baseSteps
+      const tel = childStepsList.length > 0 ? summarizeSteps(steps) : (telMap.get(s.sessionId) || null)
       const orchSteps = steps.filter((st) => st?.role !== 'single')
       const singleSteps = steps.filter((st) => st?.role === 'single')
       const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || orchSteps.length > 0)
@@ -139,6 +156,8 @@ export function createOrchestratorRemote({
 
       return {
         ...s,
+        childCount: childIds.length,
+        childSteps: childStepsList.length,
         telemetry: tel
           ? {
               ...tel,
@@ -233,7 +252,12 @@ export function createOrchestratorRemote({
     }
     const snap = controller.getSnapshot(undefined)
     const { sessions, impact } = buildImpactAndSessions()
-    return { ...snap, sessions, impact }
+    return {
+      ...snap,
+      hostCapabilities: typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null,
+      sessions,
+      impact,
+    }
   }
 
   function routeKey(r) {
@@ -366,16 +390,41 @@ export function createOrchestratorRemote({
         throw new Error('Forbidden: caller does not have access to this session.')
       }
       const sessionTel = telemetry.getSessionTelemetry(sessionId)
+      const overrides = store.getPricingOverrides()
+      const childIds = typeof telemetry.getChildSessionIds === 'function'
+        ? telemetry.getChildSessionIds(sessionId).filter((cid) => canAccessSession(cid))
+        : []
+      const childSessions = []
+      if (childIds.length > 0) {
+        const mergedSteps = sessionTel.steps.slice()
+        for (const cid of childIds) {
+          const cTel = telemetry.getSessionTelemetry(cid)
+          if (cTel.steps.length > 0) {
+            mergedSteps.push(...cTel.steps)
+            const cCost = calculateStepsCost(cTel.steps, overrides)
+            childSessions.push({
+              sessionId: cid,
+              workerKind: telemetry.data.sessions?.[cid]?.workerKind || 'subagent',
+              stepCount: cTel.summary.stepCount,
+              total: cTel.summary.total,
+              cacheHitRate: cTel.summary.cacheHitRate,
+              costUsd: cCost.totalUsd,
+            })
+          }
+        }
+        mergedSteps.sort((a, b) => (a.ts || 0) - (b.ts || 0))
+        sessionTel.steps = mergedSteps
+        sessionTel.summary = summarizeSteps(mergedSteps)
+      }
       if (sessionTel && sessionTel.steps.length > 0) {
         const eff = store.getEffective(sessionId)
-        const overrides = store.getPricingOverrides()
         sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
         sessionTel.cost = calculateStepsCost(sessionTel.steps, overrides)
         sessionTel.savings = eff?.planner
           ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, overrides)
           : null
       }
-      return { session: sessionTel }
+      return { session: { ...sessionTel, childSessions } }
     }
     return {
       session: null,
@@ -392,6 +441,21 @@ export function createOrchestratorRemote({
     return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
   }
 
+  async function stopWorker(sessionId, workerId) {
+    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (!workerId || typeof workerId !== 'string') return { ok: false, error: 'workerId is required.' }
+    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+    if (typeof controller.stopWorker !== 'function') return { ok: false, error: 'Isolated workers are not supported.' }
+    const res = await controller.stopWorker(sessionId, workerId)
+    if (!res?.ok) return res || { ok: false, error: 'Failed to stop worker.' }
+    try {
+      await store.flush()
+    } catch (err) {
+      return { ok: false, error: `Failed to persist worker stop: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    return res
+  }
+
   return {
     buildImpactAndSessions,
     getCatalog,
@@ -402,5 +466,6 @@ export function createOrchestratorRemote({
     forceHandback,
     getTelemetry,
     updatePricingOverride,
+    stopWorker,
   }
 }

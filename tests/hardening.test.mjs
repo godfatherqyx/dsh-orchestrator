@@ -13,7 +13,7 @@ import { createOrchestratorRemote } from '../src/remote.js'
 
 const REMOTE_METHODS = [
   'getCatalog', 'getState', 'getTelemetry', 'updateGlobal', 'updateSession',
-  'resetSession', 'forceHandback', 'updatePricingOverride',
+  'resetSession', 'forceHandback', 'updatePricingOverride', 'stopWorker',
 ]
 
 test('static import scan: every identifier used in index.js is imported or declared', async () => {
@@ -496,6 +496,183 @@ test('v0.4.0: empty session hygiene, listSessionsSummary omits history, and buil
     assert.equal('history' in row, false)
     assert.equal('activePlan' in row, false)
     await store.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume, stopWorker), out-of-bounds review, and parent-child telemetry merge', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v050-isolated-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const telemetry = new TelemetryStore({ storageDir: dir })
+    await telemetry.load()
+
+    const llm = {
+      listProviders: () => [{ id: 'google' }, { id: 'workbuddy' }],
+      listModels: async () => [],
+    }
+
+    const spawned = []
+    const sent = []
+    const interrupted = []
+    const resolvers = []
+    const subagents = {
+      getProvider: (name) => (name === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async (spec) => {
+        const idx = spawned.length + 1
+        spawned.push(spec)
+        return {
+          childId: `w-${idx}`,
+          name: `w-${idx}`,
+          result: new Promise((res) => { resolvers.push(res) }),
+        }
+      },
+      sendMessage: async (_sender, targetId, content) => {
+        sent.push({ targetId, content })
+        return { messageId: 'm-1' }
+      },
+      interruptByUser: async (childId) => {
+        interrupted.push(childId)
+        return { accepted: true }
+      },
+    }
+
+    const controller = new OrchestratorController({
+      store,
+      llm,
+      getSubagents: () => subagents,
+      getCompaction: () => ({ compactNow: async () => ({ shadowedTokenCount: 50000 }) }),
+    })
+    const remote = createOrchestratorRemote({
+      store,
+      telemetry,
+      controller,
+      llm,
+      canAccessSession: (sid) => sid === 'p1' || sid.startsWith('w-'),
+    })
+
+    await remote.updateGlobal({
+      defaultEnabled: true,
+      executionMode: 'auto',
+      maxParallelWorkers: 2,
+      planner: { provider: 'google', model: 'gemini-4-hydrogen' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+      confirmPlannerCustom: true,
+      confirmExecutorCustom: true,
+    })
+
+    let selects = 0
+    const parentAgent = {
+      id: 'p1',
+      status: 'idle',
+      model: { select() { selects += 1 } },
+      steer(msg) { parentAgent.lastSteer = msg },
+      followup() {},
+    }
+    controller.onAgentCreated(parentAgent)
+    const selectsAfterCreate = selects
+
+    // 1. Spawn isolated worker 1
+    const w1 = await controller.executeHandoff({
+      summary: 'Wave 1 UI',
+      plan: '- Update ui.js',
+      targetFiles: ['src/ui.js'],
+      verifyCommand: 'npm test',
+      mode: 'isolated',
+    }, { agent: parentAgent, callId: 'c1', signal: new AbortController().signal })
+    assert.equal(w1.handedOff, true)
+    assert.equal(w1.mode, 'isolated')
+    assert.equal(w1.workerId, 'w-1')
+    assert.equal(store.getSession('p1').phase, 'planning')
+    assert.equal(selects, selectsAfterCreate, 'Isolated handoff must NOT switch parent model')
+
+    // 2. Overlapping targetFiles rejected while w-1 is running
+    const overlap = await controller.executeHandoff({
+      summary: 'Wave 1b UI',
+      plan: '- Also touch ui.js',
+      targetFiles: ['src/ui.js'],
+      mode: 'isolated',
+    }, { agent: parentAgent, callId: 'c2', signal: new AbortController().signal })
+    assert.equal(overlap.handedOff, false)
+    assert.match(overlap.error, /overlap/i)
+
+    // 3. Non-overlapping worker 2 allowed, worker 3 hits maxParallelWorkers=2
+    const w2 = await controller.executeHandoff({
+      summary: 'Wave 2 API',
+      plan: '- Update api.js',
+      targetFiles: ['src/api.js'],
+      mode: 'isolated',
+    }, { agent: parentAgent, callId: 'c3', signal: new AbortController().signal })
+    assert.equal(w2.handedOff, true)
+    assert.equal(w2.workerId, 'w-2')
+
+    const w3 = await controller.executeHandoff({
+      summary: 'Wave 3 Docs',
+      plan: '- Update README',
+      targetFiles: ['README.md'],
+      mode: 'isolated',
+    }, { agent: parentAgent, callId: 'c4', signal: new AbortController().signal })
+    assert.equal(w3.handedOff, false)
+    assert.match(w3.error, /Max parallel Isolated Workers/i)
+
+    // 4. Child telemetry + file tracking
+    const cSess = { id: 'w-1', header: { parentSession: 'p1' } }
+    controller.onChildSessionEvent(cSess, {
+      type: 'tool/call',
+      data: { callId: 'tc1', name: 'edit', arguments: JSON.stringify({ file_path: 'src/other.js' }) },
+    }, 'p1')
+    telemetry.recordSessionEvent(cSess, {
+      type: 'assistant/message',
+      data: { turn: 1, step: 1, message: { source: { provider: 'workbuddy', model: 'hy4flash-free' } }, usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 100 } },
+    }, 'executor', { provider: 'workbuddy', model: 'hy4flash-free' }, { parentSessionId: 'p1', workerKind: 'isolated_worker' })
+
+    const snap = controller.getSnapshot('p1')
+    const w1View = snap.session.workers.find((w) => w.workerId === 'w-1')
+    assert.deepEqual(w1View.modifiedFiles, ['src/other.js'])
+    assert.deepEqual(w1View.outOfBoundsFiles, ['src/other.js'])
+
+    // 5. stopWorker & resumeWorkerId
+    const stopRes = await remote.stopWorker('p1', 'w-2')
+    assert.equal(stopRes.ok, true)
+    assert.deepEqual(interrupted, ['w-2'])
+
+    const res = await controller.executeHandoff({
+      summary: 'Fix ui.js',
+      plan: '- Fix selector',
+      resumeWorkerId: 'w-1',
+    }, { agent: parentAgent, callId: 'c5', signal: new AbortController().signal })
+    assert.equal(res.handedOff, true)
+    assert.equal(res.resumed, true)
+    assert.equal(sent.length, 1)
+
+    // 6. Parent-child telemetry merged in getTelemetry & buildImpactAndSessions
+    const gState = await remote.getState()
+    assert.equal(gState.sessions.some((s) => s.sessionId === 'w-1'), false, 'child worker should fold under parent')
+    const pRow = gState.sessions.find((s) => s.sessionId === 'p1')
+    assert.equal(pRow.childCount, 1)
+    assert.equal(pRow.telemetry.stepCount, 1)
+    const pTel = await remote.getTelemetry('p1')
+    assert.equal(pTel.session.childSessions.length, 1)
+
+    // 7. Inline out-of-bounds edit triggers smart final review
+    await controller.executeHandoff({
+      summary: 'Small inline fix',
+      plan: '- Edit a.js',
+      targetFiles: ['src/a.js'],
+      mode: 'inline',
+    }, { agent: parentAgent, callId: 'c6', signal: new AbortController().signal })
+    controller.onSessionEvent({ id: 'p1' }, {
+      type: 'tool/call',
+      data: { callId: 'tc2', name: 'edit', arguments: JSON.stringify({ file_path: 'src/unexpected.js' }) },
+    })
+    controller.onTurnStopping({ agent: parentAgent })
+    assert.match(parentAgent.lastSteer.content[0].text, /Out-of-bounds edits outside targetFiles/i)
+
+    resolvers.forEach((r) => r())
+    await store.flush()
+    await telemetry.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

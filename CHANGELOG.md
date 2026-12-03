@@ -2,6 +2,15 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.5.0 — Isolated Workers, parent-child telemetry, compaction inject fix & simplified UI
+
+- **Isolated Worker execution (`spawn` + warm rework)**: added `executionMode` (`auto` / `inline` / `isolated`) and `maxParallelWorkers` (`1..5`). In `isolated` mode, Planner delegates self-contained tasks to clean `ctx.subagents` (`spawn`) Workers without switching the parent model (zero Planner switch tax), enforces `maxParallelWorkers` and `targetFiles` overlap checks, supports `resumeWorkerId` follow-up fixes via `sendMessage` reusing the Worker's warm KV cache, and exposes `stopWorker` (RPC, UI button, and `/orchestrator stop-worker`).
+- **Parent-child telemetry merging**: `TelemetryStore` and `src/remote.js` automatically associate child sessions via `parentSession` and fold child Worker steps, cache metrics, and costs into the parent session's Impact & Sessions views.
+- **Fixed Cordis `optional inject` wiring**: declared `compaction`, `subagents`, `remoteAccess`, and `userQuestions` in `OrchestratorService.static inject.optional` so DSH 0.2.2 host services actually resolve at runtime, and surfaced live `hostCapabilities` in UI & `/orchestrator status`.
+- **Modified-file tracking & out-of-bounds review**: tracks files edited via `edit`/`write`/`apply_patch`, surfaces them in `[plan review]` and the right sidebar, and triggers `smart` final review automatically whenever edits fall outside `targetFiles`.
+- **Streamlined progressive-disclosure UI**: redesigned Control Center with a 3-step onboarding guide, 3 one-click scenario presets, execution mode cards, host capability health pills, and collapsible advanced drawers; simplified Composer popover; upgraded right sidebar with next-turn forecast, 200K+ switch-tax warning, and live Isolated Worker cards.
+- **Host smoke verification**: added `scripts/smoke-host.mjs` (`npm run smoke`) to verify optional host service wiring, all 9 Typert RPCs, and the full Isolated Worker lifecycle.
+
 ## 0.4.0 — Direct Executor, native compaction, fallback routing, right sidebar & atomic hardening
 
 - **Direct Executor mode**: added sticky and single-turn (`direct` / `once`) mode in the same session with zero system-prompt/cache mutation, two-layer stuck escalation (`orchestrator_handback_to_planner` + automatic failure-loop circuit breaker), and honest `single` accounting excluded from counterfactual savings.

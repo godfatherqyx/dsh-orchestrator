@@ -10,10 +10,15 @@ import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
 
 export default class OrchestratorService extends Service {
-  static inject = ['agents', 'llm', 'tools', 'systemPrompt']
+  static inject = {
+    required: ['agents', 'llm', 'tools', 'systemPrompt'],
+    optional: ['compaction', 'subagents', 'remoteAccess', 'userQuestions'],
+  }
 
   static Config = z.object({
     defaultEnabled: z.boolean().default(false),
+    executionMode: z.union([z.const('auto'), z.const('inline'), z.const('isolated')]).default('auto'),
+    maxParallelWorkers: z.natural().min(1).max(5).default(3),
     plannerProvider: z.string(),
     plannerModel: z.string(),
     plannerReasoningEffort: z.string(),
@@ -46,8 +51,9 @@ export default class OrchestratorService extends Service {
     this.controller = new OrchestratorController({
       store: this.store,
       llm: ctx.llm,
-      getUserQuestions: () => ctx.get('userQuestions'),
+      getUserQuestions: () => (typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined),
       getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
+      getSubagents: () => (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined),
       logger: ctx.logger,
     })
     this.remote = createOrchestratorRemote({
@@ -124,7 +130,28 @@ export default class OrchestratorService extends Service {
       this.controller.onAgentDisposed(agent)
     })
 
+    ctx.on('subagent/end', (info) => {
+      this.controller.onSubagentEnd?.(info)
+    })
+
     ctx.on('session/event', (session, event) => {
+      if (session && event) {
+        const parentSessionId = this.controller.resolveParentSessionId(session)
+        if (parentSessionId) {
+          this.controller.onChildSessionEvent(session, event, parentSessionId)
+          if (event.type === 'step/start' || event.type === 'assistant/message') {
+            const pEff = this.store.getEffective(parentSessionId)
+            const managed = this.controller.isManagedWorker(session.id)
+            const roleHint = (pEff.enabled && pEff.planner && pEff.executor) ? 'executor' : 'single'
+            const routeHint = pEff.executor || null
+            this.telemetry.recordSessionEvent(session, event, roleHint, routeHint, {
+              parentSessionId,
+              workerKind: managed ? 'isolated_worker' : 'subagent',
+            })
+          }
+          return
+        }
+      }
       if (session && event && (event.type === 'step/start' || event.type === 'assistant/message')) {
         const sid = session.id
         const eff = this.store.getEffective(sid)
@@ -200,6 +227,14 @@ export default class OrchestratorService extends Service {
           type: 'string',
           description: 'Optional final-review hint when finalReview is smart: "required", "skip", or "auto" (default).',
         },
+        mode: {
+          type: 'string',
+          description: 'Optional execution mode when policy is auto: "inline" (same session) or "isolated" (clean spawn Worker).',
+        },
+        resumeWorkerId: {
+          type: 'string',
+          description: 'Optional workerId from an earlier Isolated Worker in this session to send follow-up fixes reusing its warm cache.',
+        },
       },
       output: {
         schema: {
@@ -213,6 +248,12 @@ export default class OrchestratorService extends Service {
             verifyCommand: { type: 'string' },
             replanIf: { type: 'array', items: { type: 'string' } },
             review: { type: 'string' },
+            mode: { type: 'string' },
+            workerId: { type: 'string' },
+            workerName: { type: 'string' },
+            resumed: { type: 'boolean' },
+            fallbackReason: { type: 'string' },
+            error: { type: 'string' },
           },
         },
         render: (_args, res) => {
@@ -221,13 +262,19 @@ export default class OrchestratorService extends Service {
           if (res.verifyCommand) extras.push(`Verify: ${res.verifyCommand}`)
           if (Array.isArray(res.replanIf) && res.replanIf.length > 0) extras.push(`Re-plan if: ${res.replanIf.join('; ')}`)
           if (res.review && res.review !== 'auto') extras.push(`Review: ${res.review}`)
+          if (res.fallbackReason) extras.push(`Note: ${res.fallbackReason}`)
           const extraText = extras.length > 0 ? `\n${extras.join('\n')}` : ''
-          return [{
-            type: 'text',
-            text: res.handedOff
-              ? `[orchestrator: phase -> executing] Plan handed off to Executor (${res.executor}): ${res.summary}.${extraText}\nBegin carrying out the plan in batches from the next step. File tools (edit/write) are FULLY UNLOCKED in Execution phase — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
-              : `Handoff paused (${res.summary}); remaining in Planning phase.`,
-          }]
+          let text
+          if (!res.handedOff) {
+            text = `Handoff paused (${res.error || res.summary}); remaining in Planning phase.`
+          } else if (res.mode === 'isolated' && res.resumed) {
+            text = `[orchestrator: isolated worker resumed] Sent follow-up fix instructions to Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax); wait for the Worker completion notice.`
+          } else if (res.mode === 'isolated') {
+            text = `[orchestrator: isolated worker started] Delegated to isolated Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax) and will receive the Worker completion notice automatically.`
+          } else {
+            text = `[orchestrator: phase -> executing] Plan handed off to Executor (${res.executor}): ${res.summary}.${extraText}\nBegin carrying out the plan in batches from the next step. File tools (edit/write) are FULLY UNLOCKED in Execution phase — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
+          }
+          return [{ type: 'text', text }]
         },
       },
       execute: (args, exec) => this.controller.executeHandoff(args, exec),
@@ -279,13 +326,16 @@ export default class OrchestratorService extends Service {
             reason: { type: 'string', required: true },
             report: { type: 'string', required: true },
             fromDirect: { type: 'boolean' },
+            error: { type: 'string' },
           },
         },
         render: (_args, res) => [{
           type: 'text',
-          text: res.fromDirect
-            ? `[orchestrator: phase -> planning] [plan review] Direct Executor escalated to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`
-            : `[orchestrator: phase -> planning] [plan review] Executor handed control back to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`,
+          text: !res.handedBack
+            ? `Handback paused (${res.error || res.reason}); remaining in current phase.`
+            : (res.fromDirect
+              ? `[orchestrator: phase -> planning] [plan review] Direct Executor escalated to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`
+              : `[orchestrator: phase -> planning] [plan review] Executor handed control back to Planner (${res.planner}).\nReason: ${res.reason}\nReport:\n${res.report}`),
         }],
       },
       execute: (args, exec) => this.controller.executeHandback(args, exec),
@@ -358,6 +408,10 @@ export default class OrchestratorService extends Service {
     return this.remote.updatePricingOverride(modelKey, pricing)
   }
 
+  async stopWorker(sessionId, workerId) {
+    return this.remote.stopWorker(sessionId, workerId)
+  }
+
 }
 
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -374,6 +428,7 @@ Object.defineProperty(OrchestratorService.prototype, REMOTE_METHODS, {
       direct('forceHandback'),
       direct('getTelemetry'),
       direct('updatePricingOverride'),
+      direct('stopWorker'),
     ]),
   }),
   enumerable: false,

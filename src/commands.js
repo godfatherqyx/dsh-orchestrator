@@ -16,9 +16,13 @@ function renderStatus(controller, sessionId) {
   const snap = controller.getSnapshot(sessionId)
   const eff = snap.effective
   const s = snap.session
+  const caps = snap.hostCapabilities || (typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null)
+  const workers = Array.isArray(s?.workers) ? s.workers : []
+  const runningWorkers = workers.filter((w) => w.status === 'running').length
   const lines = [
     `DSH Orchestrator: ${eff.enabled ? 'ON' : 'OFF'}`,
     `- Phase: ${s?.phase === 'direct' ? (s.directOnce ? 'direct (once)' : 'direct') : (s?.phase || 'planning')}`,
+    `- Execution mode: ${eff.executionMode || 'auto'} (max parallel workers: ${eff.maxParallelWorkers || 3})`,
     `- Planner: ${formatRoute(eff.planner)}`,
     `- Executor: ${formatRoute(eff.executor)}`,
     `- Fallback Executor: ${eff.fallbackExecutor ? formatRoute(eff.fallbackExecutor) : 'none'}`,
@@ -30,6 +34,8 @@ function renderStatus(controller, sessionId) {
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
   ]
+  if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
+  if (workers.length > 0) lines.push(`- Workers: ${runningWorkers} running / ${workers.length} total`)
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
   if (eff.enabled && (!eff.planner || !eff.executor)) {
@@ -43,6 +49,8 @@ function renderHelp() {
     'Usage: /orchestrator <subcommand>',
     '  status                             Show current configuration & phase',
     '  on | off                           Enable or disable for this session',
+    '  mode <auto|inline|isolated>        Choose inline vs isolated Worker execution',
+    '  stop-worker <workerId>             Stop a running Isolated Worker',
     '  exec [once]                        Run simple follow-ups directly on Executor (zero prompt/cache overhead)',
     '  plan                               Return from Direct Executor to Orchestrated Planner mode',
     '  planner <provider/model|model> [effort] [--custom]  Set high-tier Planner model',
@@ -363,6 +371,23 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator approve <on|off>' }
     store.updateSession(sessionId, { requireUserApproval: val === 'on' })
     return { kind: 'success', text: `User approval gate before handoff ${val}.` }
+  }
+
+  if (sub === 'mode') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (val !== 'auto' && val !== 'inline' && val !== 'isolated') {
+      return { kind: 'error', text: 'Usage: /orchestrator mode <auto|inline|isolated>' }
+    }
+    store.updateSession(sessionId, { executionMode: val })
+    return { kind: 'success', text: `Execution mode set to ${val}.` }
+  }
+
+  if (sub === 'stop-worker') {
+    const workerId = tokens[1] || ''
+    if (!workerId) return { kind: 'error', text: 'Usage: /orchestrator stop-worker <workerId>' }
+    const res = await controller.stopWorker(sessionId, workerId)
+    if (!res?.ok) return { kind: 'error', text: res?.error || 'Failed to stop worker.' }
+    return { kind: 'success', text: `Stopped Worker ${workerId}.` }
   }
 
   if (sub === 'handback') {

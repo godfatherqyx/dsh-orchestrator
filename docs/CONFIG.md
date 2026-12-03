@@ -9,6 +9,8 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | Key | Global default | Range / values | Session override | Meaning |
 |---|---|---|---|---|
 | `defaultEnabled` | `false` | boolean | no | Enable orchestration in new sessions by default. |
+| `executionMode` | `'auto'` | `auto` / `inline` / `isolated` | yes | Execution mode: `auto` lets Planner pick `inline` or `isolated`; `isolated` spawns clean subagent Workers via `ctx.subagents` (`spawn`). |
+| `maxParallelWorkers` | `3` | 1–5 | yes | Maximum concurrent Isolated Workers per session. |
 | `reviewEverySteps` | `0` | 0–100 | yes | Periodic Planner checkpoint every N Executor steps; `0` = event-driven (recommended). |
 | `finalReview` | `'smart'` | `smart` / `always` / `off` (legacy booleans accepted) | yes | Final review policy. `smart` triggers on handbacks, tool errors, or multi-handoff turns; uses the dedicated `reviewer` route if set, otherwise Planner. |
 | `requireUserApproval` | `false` | boolean | yes | Ask for user approval before a handoff to the Executor. |

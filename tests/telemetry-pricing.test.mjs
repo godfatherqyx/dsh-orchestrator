@@ -216,6 +216,7 @@ test('package & RPC contract: index.js REMOTE_METHODS matches client.js and pack
     'forceHandback',
     'getTelemetry',
     'updatePricingOverride',
+    'stopWorker',
   ]
   for (const m of expected) {
     assert.ok(idx.includes(`direct('${m}')`), `Missing direct('${m}') in index.js REMOTE_METHODS`)

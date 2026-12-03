@@ -568,7 +568,7 @@ export function buildProtocolSection({ effective }) {
       ? '- All shell tools blocked in Planning.'
       : '',
     `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`.`,
-    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review })\` (5–10 bullets or milestone spec, no full code; keep \`verifyCommand\` concise; optional \`review: "required"|"skip"\`).`,
+    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review, mode, resumeWorkerId })\` (no full code; \`mode: "isolated"\` for >15-step waves/high context, \`resumeWorkerId\` to fix an existing Worker).`,
     '',
     `### Execution (Executor: ${executorLabel})`,
     '- Batch parallel `read`/`grep`/`edit`; chain shell checks with `&&`.',
@@ -704,6 +704,12 @@ export function buildReviewNotice(kind, info = {}) {
   const verificationLine = verification && verification.command
     ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
     : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : '')
+  const modifiedList = Array.isArray(info.modifiedFiles) && info.modifiedFiles.length > 0
+    ? `\nModified files (${info.modifiedFiles.length}): ${info.modifiedFiles.slice(0, 12).join(', ')}${info.modifiedFiles.length > 12 ? ', ...' : ''}`
+    : ''
+  const oobList = Array.isArray(info.outOfBoundsFiles) && info.outOfBoundsFiles.length > 0
+    ? `\nOut-of-bounds edits outside targetFiles (${info.outOfBoundsFiles.length}): ${info.outOfBoundsFiles.slice(0, 8).join(', ')} — inspect carefully.`
+    : ''
 
   if (kind === 'scheduled_checkpoint') {
     const steps = info.steps ?? 0
@@ -717,10 +723,10 @@ export function buildReviewNotice(kind, info = {}) {
       const compactNote = info.compacted
         ? '\nNote: Context was compacted before review; inspect workspace files or git diff directly rather than relying solely on the summary.'
         : ''
-      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${verificationLine}`
+      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${modifiedList}${oobList}${verificationLine}`
     } else {
       summary = 'Final plan review before closing turn'
-      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${verificationLine}`
+      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${modifiedList}${oobList}${verificationLine}`
     }
   } else if (kind === 'error_failover') {
     const planLabel = info.planSummary ? ` (${info.planSummary})` : ''

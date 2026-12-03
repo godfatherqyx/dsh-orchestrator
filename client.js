@@ -164,6 +164,55 @@ window.__ModuleLoader__.load({
       'sidepane.notEnabledBody': 'Enable it from the composer chip below or click below to activate with your global defaults.',
       'sidepane.enableNow': 'Enable in Session',
       'sidepane.execError': 'Executor upstream error ({model}): {message}',
+      'sidepane.switchTaxWarn': 'High context ({k}K) without host compaction — switch to Isolated or compact before returning to Planner to avoid switch tax.',
+      'sidepane.forecast.direct': 'Next message runs directly on Executor (zero Planner cost).',
+      'sidepane.forecast.isolated': 'Planner delegates heavy work to clean background Workers (zero Planner switch tax).',
+      'sidepane.forecast.inline': 'Planner & Executor share this session context.',
+      'sidepane.forecast.auto': 'Planner picks Inline for debugging or Isolated Workers for heavy waves.',
+      'onboarding.title': 'Quick Start (3 steps)',
+      'onboarding.step1': '1. Pick a strong Planner (reasoning/design)',
+      'onboarding.step2': '2. Pick a fast/free Executor (implementation)',
+      'onboarding.step3': '3. Enable orchestration or choose a preset below',
+      'onboarding.applySuggested': 'Apply Suggested Pair',
+      'presetCard.title': 'Scenario Presets (1-click)',
+      'presetCard.balanced': 'Balanced Auto (Recommended)',
+      'presetCard.balancedDesc': 'Planner auto-picks Inline or Isolated; smart final review & read-only plan.',
+      'presetCard.waves': 'Heavy Isolated Waves',
+      'presetCard.wavesDesc': 'Always spawn clean background Workers (up to 3 parallel) to protect main context.',
+      'presetCard.strict': 'Strict High-Assurance',
+      'presetCard.strictDesc': 'Same-session Inline + always final review + require approval before handoff.',
+      'saved.preset': 'Preset applied globally',
+      'execMode.title': 'Execution Mode',
+      'execMode.auto': 'Auto',
+      'execMode.autoDesc': 'Planner chooses Inline for debugging/small edits or Isolated for large waves.',
+      'execMode.inline': 'Inline',
+      'execMode.inlineDesc': 'Share one context; best for exploratory debugging & tight-coupled edits.',
+      'execMode.isolated': 'Isolated',
+      'execMode.isolatedDesc': 'Spawn clean background Workers; keeps main context lean with zero switch tax.',
+      'caps.compaction': 'Idle Compaction',
+      'caps.isolated': 'Isolated Workers',
+      'caps.ready': 'Ready',
+      'caps.unavailable': 'Unavailable',
+      'drawer.extraRoutes': 'Backup & Dedicated Reviewer (optional)',
+      'drawer.guardrails': 'Guardrails & Policy Fine-Tuning',
+      'drawer.moreOptions': 'More options',
+      'policy.maxParallelWorkers': 'Max parallel Isolated Workers (1–5)',
+      'policy.finalReviewSub': 'When Executor finishes, decide if Planner/Reviewer checks the diff & verification.',
+      'policy.readOnlySub': 'Block edit/write and mutating shell commands while in Planning or Final Review.',
+      'policy.blockShellSub': 'Strictest lock: block all shell commands during Planning, even read-only.',
+      'policy.requireApprovalSub': 'Pause and ask you to approve the plan before Executor starts.',
+      'policy.compactSub': 'Auto-compact on cheap Executor when context exceeds threshold before returning.',
+      'policy.failoverSub': 'Auto-handback to Planner after N consecutive tool errors.',
+      'policy.maxWorkersSub': 'Cap concurrent background Workers when running parallel waves.',
+      'workers.title': 'Isolated Workers',
+      'workers.running': 'Running',
+      'workers.completed': 'Completed',
+      'workers.failed': 'Failed',
+      'workers.stopped': 'Stopped',
+      'workers.stop': 'Stop',
+      'workers.modifiedFiles': 'Modified Files',
+      'workers.outOfBounds': 'Out-of-bounds edits ({count}): {files}',
+      'sessions.childWorkers': '+{count} workers',
     }
 
     const zh = {
@@ -308,6 +357,55 @@ window.__ModuleLoader__.load({
       'sidepane.notEnabledBody': '可通过下方输入框编排胶囊开启，或点击下方按钮按全局默认路由启用。',
       'sidepane.enableNow': '在此会话启用',
       'sidepane.execError': 'Executor 上游异常（{model}）：{message}',
+      'sidepane.switchTaxWarn': '当前上下文已达 {k}K 且宿主压缩不可用——建议切到「隔离执行」或先压缩，避免高额切换税。',
+      'sidepane.forecast.direct': '下条消息将直连 Executor（零 Planner 费用）。',
+      'sidepane.forecast.isolated': 'Planner 将把重活派给干净的隔离 Worker（主会话零切换税）。',
+      'sidepane.forecast.inline': 'Planner 与 Executor 共享当前会话上下文接力。',
+      'sidepane.forecast.auto': 'Planner 将按任务自动选择同会话接力或隔离 Worker。',
+      'onboarding.title': '3 步快速上手',
+      'onboarding.step1': '1. 选一个强推理模型做 Planner（负责规划/把关）',
+      'onboarding.step2': '2. 选一个快且便宜/免费的 Executor（负责改代码/跑测试）',
+      'onboarding.step3': '3. 开启编排，或直接点下方场景预设',
+      'onboarding.applySuggested': '一键套用推荐组合',
+      'presetCard.title': '场景预设（一键配置）',
+      'presetCard.balanced': '日常省钱均衡（推荐）',
+      'presetCard.balancedDesc': '自动按需派隔离 Worker，开启智能终审与规划只读守卫。',
+      'presetCard.waves': '大工程多波次重构',
+      'presetCard.wavesDesc': '默认派干净的隔离 Worker（最多 3 路并发），主会话不膨胀。',
+      'presetCard.strict': '高可靠严审模式',
+      'presetCard.strictDesc': '同会话接力 + 每轮强制终审 + 交接前需人工确认。',
+      'saved.preset': '已应用全局场景预设',
+      'execMode.title': '执行模式',
+      'execMode.auto': '自动 (Auto)',
+      'execMode.autoDesc': '排障/小改走同会话，>15 步重活或大上下文自动派隔离 Worker。',
+      'execMode.inline': '同会话 (Inline)',
+      'execMode.inlineDesc': '共享上下文零转述，适合边查边改的疑难排障。',
+      'execMode.isolated': '隔离执行 (Isolated)',
+      'execMode.isolatedDesc': '派干净后台 Worker 干重活，保护主上下文且零切换税。',
+      'caps.compaction': '空闲压缩',
+      'caps.isolated': '隔离 Worker',
+      'caps.ready': '就绪',
+      'caps.unavailable': '未启用',
+      'drawer.extraRoutes': '备用模型与独立终审（可选）',
+      'drawer.guardrails': '护栏与策略微调',
+      'drawer.moreOptions': '更多选项',
+      'policy.maxParallelWorkers': '最大并行隔离 Worker 数 (1–5)',
+      'policy.finalReviewSub': 'Executor 完成后，决定是否由 Planner/Reviewer 复核改动与验证证据。',
+      'policy.readOnlySub': '规划与终审阶段拦截文件写入与修改型 shell 命令。',
+      'policy.blockShellSub': '最严格锁定：规划期禁用一切 shell 工具（含只读）。',
+      'policy.requireApprovalSub': '每次交接前弹窗等待你确认计划再动手。',
+      'policy.compactSub': '上下文超阈值时先在便宜的 Executor 上空闲压缩，再切回 Planner。',
+      'policy.failoverSub': 'Executor 连续 N 次工具报错后自动交回 Planner。',
+      'policy.maxWorkersSub': '并行多波次执行时允许同时运行的后台 Worker 上限。',
+      'workers.title': '隔离执行 Workers',
+      'workers.running': '运行中',
+      'workers.completed': '已完成',
+      'workers.failed': '失败',
+      'workers.stopped': '已中止',
+      'workers.stop': '中止',
+      'workers.modifiedFiles': '本轮改动文件',
+      'workers.outOfBounds': '越界改动 ({count}): {files}',
+      'sessions.childWorkers': '+{count} 子Worker',
     }
 
     function routeKey(route) {
@@ -494,6 +592,7 @@ window.__ModuleLoader__.load({
         error: null,
         catalog: { providers: [], failures: [], suggestedPair: { planner: null, executor: null } },
         global: null,
+        hostCapabilities: null,
         sessions: [],
         impact: null,
         sessionSnapshots: {},
@@ -536,6 +635,7 @@ window.__ModuleLoader__.load({
               error: null,
               catalog: catalog || state.catalog,
               global: st?.global || state.global,
+              hostCapabilities: st?.hostCapabilities || state.hostCapabilities,
               sessions: Array.isArray(st?.sessions) ? st.sessions : state.sessions,
               impact: st?.impact || state.impact,
               sessionSnapshots: nextSnaps,
@@ -682,6 +782,21 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const stopWorker = async (sessionId, workerId) => {
+        try {
+          const res = await callRpc(ctx, 'stopWorker', { sessionId, workerId })
+          if (res && res.ok === false) throw new Error(res.error || 'Failed to stop worker')
+          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          patchState({
+            error: null,
+            hostCapabilities: res.hostCapabilities || state.hostCapabilities,
+            sessionSnapshots: nextSnaps,
+          })
+        } catch (err) {
+          patchState({ error: err instanceof Error ? err.message : String(err) })
+        }
+      }
+
       return {
         getState: () => state,
         subscribe: (fn) => {
@@ -694,6 +809,7 @@ window.__ModuleLoader__.load({
         updateSession,
         resetSession,
         forceHandback,
+        stopWorker,
         updatePricingOverride,
         clearFlash: () => patchState({ flash: null }),
         dispose: () => {
@@ -818,6 +934,19 @@ window.__ModuleLoader__.load({
 .dsho-hdr-btn{position:relative;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border:none;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background .15s,color .15s}
 .dsho-hdr-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary)}
 .dsho-hdr-btn .dsho-hdr-dot{position:absolute;right:3px;bottom:3px;width:6px;height:6px;border-radius:50%;border:1.5px solid var(--dsw-alias-bg-base,#18181b)}
+.dsho-onboarding{background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 8%,transparent);border:1px solid color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 30%,transparent);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.dsho-presets,.dsho-mode-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.dsho-preset-card,.dsho-mode-card{text-align:left;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.22));background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));color:inherit;cursor:pointer;display:flex;flex-direction:column;gap:4px;transition:border-color .15s,background .15s}
+.dsho-preset-card:hover,.dsho-mode-card:hover{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 50%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 6%,transparent)}
+.dsho-preset-card.active,.dsho-mode-card.active{border-color:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 65%,transparent);background:color-mix(in srgb,var(--dsw-alias-brand-primary,#3b82f6) 11%,transparent)}
+.dsho-drawer{background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));border-radius:12px;padding:10px 14px}
+.dsho-drawer>summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);list-style:none;display:flex;align-items:center;justify-content:space-between}
+.dsho-drawer-body{margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.dsho-cap-strip{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
+.dsho-cap-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.2));background:var(--dsw-alias-bg-base,rgba(0,0,0,.08))}
+.dsho-worker-item{padding:8px 10px;border-radius:9px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));background:var(--dsw-alias-bg-base,rgba(0,0,0,.08));display:flex;flex-direction:column;gap:4px}
+.dsho-warn-banner{padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--color-amber-500,#f59e0b) 45%,transparent);background:color-mix(in srgb,var(--color-amber-500,#f59e0b) 12%,transparent);color:var(--color-amber-500,#f59e0b);font-size:11.5px;line-height:1.4}
+@container dsho-page (max-width:780px){.dsho-presets,.dsho-mode-cards{grid-template-columns:1fr}}
 `
 
     function OrchestratorIcon({ size = 15, className = '' }) {
@@ -1313,6 +1442,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsho-row', style: { gap: 6, minWidth: 0 } },
                 h('span', { className: `dsho-dot ${dotClass}` }),
                 h('span', { className: 'dsho-mono', style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } }, s.sessionId.slice(0, 18)),
+                (s.childCount > 0 || s.workerCount > 0) && h('span', { className: 'dsho-badge plan', style: { fontSize: 10 } },
+                  t('sessions.childWorkers', { count: Math.max(s.childCount || 0, s.workerCount || 0) })),
               ),
               h('span', { className: 'dsho-mono', style: { fontSize: 10.5, opacity: 0.65 } }, fmtTime(s.updatedAt)),
             ),
@@ -1716,6 +1847,21 @@ window.__ModuleLoader__.load({
           : (phase === 'executing' ? t('executing') : (phase === 'reviewing' ? t('reviewing') : t('planning'))))
         : t('off')
       const singleSteps = tel?.byRole?.single?.stepCount || 0
+      const caps = snap.hostCapabilities
+      const workers = Array.isArray(sess?.workers) ? sess.workers : []
+      const modFiles = Array.isArray(sess?.modifiedFiles) ? sess.modifiedFiles : []
+      const oobFiles = Array.isArray(sess?.outOfBoundsFiles) ? sess.outOfBoundsFiles : []
+      const execMode = eff.executionMode || 'auto'
+      const forecastKey = phase === 'direct'
+        ? 'sidepane.forecast.direct'
+        : (execMode === 'isolated' ? 'sidepane.forecast.isolated' : (execMode === 'inline' ? 'sidepane.forecast.inline' : 'sidepane.forecast.auto'))
+      const showSwitchTaxWarn = Boolean(
+        ready
+        && phase !== 'direct'
+        && execMode !== 'isolated'
+        && (sess?.lastBilledInput || 0) >= 200000
+        && caps && !caps.compaction,
+      )
 
       return h('div', { className: 'dsho-sidepane' },
         snap.error && h('div', { className: 'dsho-err' }, snap.error),
@@ -1723,6 +1869,8 @@ window.__ModuleLoader__.load({
           t('sessions.telemetryError', { error: snap.telemetryError })),
         sess?.lastExecutorError && h('div', { className: 'dsho-err' },
           t('sidepane.execError', { model: sess.lastExecutorError.model || 'Executor', message: sess.lastExecutorError.message || '' })),
+        showSwitchTaxWarn && h('div', { className: 'dsho-warn-banner' },
+          t('sidepane.switchTaxWarn', { k: Math.round((sess.lastBilledInput || 0) / 1000) })),
 
         h('section', { className: 'dsho-card' },
           h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 } },
@@ -1762,28 +1910,66 @@ window.__ModuleLoader__.load({
           ready && sessionId && h('div', { style: { marginTop: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'orch', label: t('mode.orchestrated'), active: activeModeId === 'orch', patch: { directExecutor: false } },
-                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
-                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
+                { id: 'auto', label: t('execMode.auto'), active: activeModeId === 'orch' && execMode === 'auto', patch: { executionMode: 'auto', directExecutor: false }, opt: 'orch' },
+                { id: 'isolated', label: t('execMode.isolated'), active: activeModeId === 'orch' && execMode === 'isolated', patch: { executionMode: 'isolated', directExecutor: false }, opt: 'orch' },
+                { id: 'inline', label: t('execMode.inline'), active: activeModeId === 'orch' && execMode === 'inline', patch: { executionMode: 'inline', directExecutor: false }, opt: 'orch' },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
                 onClick: () => {
-                  setOptimisticMode(m.id)
+                  setOptimisticMode(m.opt)
                   void store.updateSession(sessionId, m.patch)
                 },
               }, m.label)),
             ),
-            phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
+            h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t(forecastKey)),
           ),
         ),
 
-        (sess?.activePlan || sess?.verification?.command) && h('section', { className: 'dsho-card' },
-          sess?.verification?.command && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: sess?.activePlan ? 6 : 0 } },
+        workers.length > 0 && h('section', { className: 'dsho-card' },
+          h('h3', null, t('workers.title'), h('span', { className: 'dsho-badge dsho-mono' }, String(workers.length))),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            workers.map((w) => {
+              const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' ? 'warn' : ''))
+              const wStatusLabel = t(`workers.${w.status}`) || w.status
+              return h('div', { key: w.workerId, className: 'dsho-worker-item' },
+                h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', gap: 6 } },
+                  h('span', { className: 'dsho-row', style: { gap: 6, minWidth: 0 } },
+                    h('span', { className: `dsho-dot ${wDot}` }),
+                    h('span', { style: { fontWeight: 600, fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, w.summary),
+                  ),
+                  h('div', { className: 'dsho-row', style: { gap: 4, flex: 'none' } },
+                    h('span', { className: `dsho-badge ${w.status === 'running' ? 'exec' : (w.status === 'failed' ? 'bad' : 'plan')}` }, wStatusLabel),
+                    w.status === 'running' && sessionId && h('button', {
+                      type: 'button',
+                      className: 'dsho-btn sm',
+                      onClick: () => void store.stopWorker(sessionId, w.workerId),
+                    }, t('workers.stop')),
+                  ),
+                ),
+                h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  `${w.executor || 'Executor'} · ${w.steps || 0}s · ${w.toolCalls || 0} tools · ${(w.modifiedFiles || []).length} files${w.verifyStatus && w.verifyStatus !== 'not-requested' ? ` · ${w.verifyStatus}` : ''}`),
+                Array.isArray(w.outOfBoundsFiles) && w.outOfBoundsFiles.length > 0 && h('div', { className: 'dsho-warn-banner', style: { padding: '4px 7px', fontSize: 11 } },
+                  t('workers.outOfBounds', { count: w.outOfBoundsFiles.length, files: w.outOfBoundsFiles.slice(0, 4).join(', ') })),
+              )
+            }),
+          ),
+        ),
+
+        (sess?.activePlan || sess?.verification?.command || modFiles.length > 0) && h('section', { className: 'dsho-card' },
+          sess?.verification?.command && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: (sess?.activePlan || modFiles.length > 0) ? 6 : 0 } },
             h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
             h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, sess.verification.status),
             h('span', { className: 'dsho-mono', style: { fontSize: 11, opacity: 0.8 } }, sess.verification.command),
+          ),
+          oobFiles.length > 0 && h('div', { className: 'dsho-warn-banner', style: { marginBottom: 6 } },
+            t('workers.outOfBounds', { count: oobFiles.length, files: oobFiles.slice(0, 5).join(', ') })),
+          modFiles.length > 0 && h('div', { className: 'dsho-row', style: { gap: 4, flexWrap: 'wrap', marginBottom: sess?.activePlan ? 6 : 0 } },
+            h('span', { className: 'dsho-strip-label' }, t('workers.modifiedFiles')),
+            modFiles.slice(0, 8).map((fp) => h('span', { key: fp, className: `dsho-badge dsho-mono ${oobFiles.includes(fp) ? 'warn' : ''}` }, fp)),
           ),
           sess?.activePlan && h('details', { open: true },
             h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
@@ -1817,7 +2003,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dsho-strip-val' }, String(tel.stepCount || 0)),
               h('span', { className: 'dsho-strip-sub' }, `${(tel.byRole?.reviewer?.stepCount || 0) > 0
                 ? `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0} / R ${tel.byRole.reviewer.stepCount}`
-                : `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0}`}${(sess?.completedTurns || 0) > 0 ? ` · FP ${sess.firstPassTurns || 0}/${sess.completedTurns}` : ''}`),
+                : `P ${tel.byRole?.planner?.stepCount || 0} / E ${tel.byRole?.executor?.stepCount || 0}`}${(detail?.childSessions?.length || 0) > 0 ? ` · ${t('sessions.childWorkers', { count: detail.childSessions.length })}` : ''}${(sess?.completedTurns || 0) > 0 ? ` · FP ${sess.firstPassTurns || 0}/${sess.completedTurns}` : ''}`),
             ),
           ),
           Array.isArray(sv?.unpricedModels) && sv.unpricedModels.length > 0 && h('div', {
@@ -1970,15 +2156,16 @@ window.__ModuleLoader__.load({
           ready && h('div', { style: { marginBottom: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'orch', label: t('mode.orchestrated'), active: activeModeId === 'orch', patch: { directExecutor: false } },
-                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
-                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
+                { id: 'auto', label: t('execMode.auto'), active: activeModeId === 'orch' && (eff.executionMode || 'auto') === 'auto', patch: { executionMode: 'auto', directExecutor: false }, opt: 'orch' },
+                { id: 'isolated', label: t('execMode.isolated'), active: activeModeId === 'orch' && eff.executionMode === 'isolated', patch: { executionMode: 'isolated', directExecutor: false }, opt: 'orch' },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
                 onClick: () => {
-                  setOptimisticMode(m.id)
+                  setOptimisticMode(m.opt)
                   void store.updateSession(sessionId, m.patch)
                 },
               }, m.label)),
@@ -2003,52 +2190,6 @@ window.__ModuleLoader__.load({
             className: 'dsho-sub',
             style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' },
           }, t('executor.effortHint')),
-          h(RouteSelector, {
-            label: t('fallbackExecutor'),
-            value: eff.fallbackExecutor || null,
-            catalog: snap.catalog,
-            emptyLabel: t('fallbackExecutor.none'),
-            t,
-            onChange: (route) => void store.updateSession(sessionId, { fallbackExecutor: route }),
-          }),
-          h(RouteSelector, {
-            label: t('reviewer'),
-            value: eff.reviewer || null,
-            catalog: snap.catalog,
-            emptyLabel: t('reviewer.sameAsPlanner'),
-            t,
-            onChange: (route) => void store.updateSession(sessionId, { reviewer: route }),
-          }),
-          eff.finalReview === 'off' && eff.reviewer && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' } },
-            t('reviewer.offHint')),
-          h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 4, gap: 6, flexWrap: 'wrap' } },
-            h('button', {
-              type: 'button',
-              className: 'dsho-btn sm',
-              disabled: !eff.planner && !eff.executor,
-              onClick: () => void store.updateSession(sessionId, { planner: eff.executor || null, executor: eff.planner || null }),
-            }, t('swap')),
-            h('button', {
-              type: 'button',
-              className: 'dsho-btn sm',
-              onClick: () => void store.resetSession(sessionId),
-            }, t('resetSession')),
-            h('button', {
-              type: 'button',
-              className: 'dsho-btn sm',
-              disabled: !eff.planner || !eff.executor,
-              onClick: () => void store.updateGlobal({
-                planner: eff.planner,
-                executor: eff.executor,
-                fallbackExecutor: eff.fallbackExecutor ?? null,
-                reviewer: eff.reviewer ?? null,
-                reviewEverySteps: eff.reviewEverySteps,
-                finalReview: eff.finalReview,
-                enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
-                requireUserApproval: eff.requireUserApproval,
-              }, t('saved.global')),
-            }, t('saveGlobal')),
-          ),
           h(PairEconomicsBadge, { planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
           snap.catalog?.suggestedPair?.planner && !eff.planner && !eff.executor && h('div', {
             className: 'dsho-row',
@@ -2067,27 +2208,78 @@ window.__ModuleLoader__.load({
             }),
           }, t('preset.apply')),
           ),
-          h('div', { className: 'dsho-divider' }),
-          h('div', { className: 'dsho-switch' },
-            h('span', null, t('policy.finalReview')),
-            h('select', {
-              className: 'dsho-select',
-              style: { width: 'auto', minWidth: 138 },
-              value: eff.finalReview === true ? 'always' : (eff.finalReview === false ? 'off' : (eff.finalReview || 'smart')),
-              onChange: (e) => void store.updateSession(sessionId, { finalReview: e.target.value }),
-            },
-            h('option', { value: 'smart' }, t('policy.finalSmart')),
-            h('option', { value: 'always' }, t('policy.finalAlways')),
-            h('option', { value: 'off' }, t('policy.finalOff')),
+          h('details', { style: { marginTop: 8 } },
+            h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } }, t('drawer.moreOptions')),
+            h('div', { style: { marginTop: 8 } },
+              h(RouteSelector, {
+                label: t('fallbackExecutor'),
+                value: eff.fallbackExecutor || null,
+                catalog: snap.catalog,
+                emptyLabel: t('fallbackExecutor.none'),
+                t,
+                onChange: (route) => void store.updateSession(sessionId, { fallbackExecutor: route }),
+              }),
+              h(RouteSelector, {
+                label: t('reviewer'),
+                value: eff.reviewer || null,
+                catalog: snap.catalog,
+                emptyLabel: t('reviewer.sameAsPlanner'),
+                t,
+                onChange: (route) => void store.updateSession(sessionId, { reviewer: route }),
+              }),
+              eff.finalReview === 'off' && eff.reviewer && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' } },
+                t('reviewer.offHint')),
+              h('div', { className: 'dsho-switch' },
+                h('span', null, t('policy.finalReview')),
+                h('select', {
+                  className: 'dsho-select',
+                  style: { width: 'auto', minWidth: 138 },
+                  value: eff.finalReview === true ? 'always' : (eff.finalReview === false ? 'off' : (eff.finalReview || 'smart')),
+                  onChange: (e) => void store.updateSession(sessionId, { finalReview: e.target.value }),
+                },
+                h('option', { value: 'smart' }, t('policy.finalSmart')),
+                h('option', { value: 'always' }, t('policy.finalAlways')),
+                h('option', { value: 'off' }, t('policy.finalOff')),
+                ),
+              ),
+              h('label', { className: 'dsho-switch' },
+                h('span', null, t('policy.readOnly')),
+                h('input', {
+                  type: 'checkbox',
+                  checked: eff.enforceReadOnlyInPlan !== false,
+                  onChange: (e) => void store.updateSession(sessionId, { enforceReadOnlyInPlan: e.target.checked }),
+                }),
+              ),
+              h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 6, gap: 6, flexWrap: 'wrap' } },
+                h('button', {
+                  type: 'button',
+                  className: 'dsho-btn sm',
+                  disabled: !eff.planner && !eff.executor,
+                  onClick: () => void store.updateSession(sessionId, { planner: eff.executor || null, executor: eff.planner || null }),
+                }, t('swap')),
+                h('button', {
+                  type: 'button',
+                  className: 'dsho-btn sm',
+                  onClick: () => void store.resetSession(sessionId),
+                }, t('resetSession')),
+                h('button', {
+                  type: 'button',
+                  className: 'dsho-btn sm',
+                  disabled: !eff.planner || !eff.executor,
+                  onClick: () => void store.updateGlobal({
+                    planner: eff.planner,
+                    executor: eff.executor,
+                    fallbackExecutor: eff.fallbackExecutor ?? null,
+                    reviewer: eff.reviewer ?? null,
+                    executionMode: eff.executionMode || 'auto',
+                    reviewEverySteps: eff.reviewEverySteps,
+                    finalReview: eff.finalReview,
+                    enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
+                    requireUserApproval: eff.requireUserApproval,
+                  }, t('saved.global')),
+                }, t('saveGlobal')),
+              ),
             ),
-          ),
-          h('label', { className: 'dsho-switch' },
-            h('span', null, t('policy.readOnly')),
-            h('input', {
-              type: 'checkbox',
-              checked: eff.enforceReadOnlyInPlan !== false,
-              onChange: (e) => void store.updateSession(sessionId, { enforceReadOnlyInPlan: e.target.checked }),
-            }),
           ),
           h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 10, gap: 6, flexWrap: 'wrap' } },
             (phase === 'executing' || phase === 'reviewing') && h('button', {
@@ -2148,6 +2340,8 @@ window.__ModuleLoader__.load({
 
       const g = snap.global || {
         defaultEnabled: false,
+        executionMode: 'auto',
+        maxParallelWorkers: 3,
         planner: null,
         executor: null,
         reviewEverySteps: 0,
@@ -2162,6 +2356,31 @@ window.__ModuleLoader__.load({
       const suggested = snap.catalog?.suggestedPair
       const impact = snap.impact
       const impactSum = impact?.summary
+      const caps = snap.hostCapabilities
+      const execMode = g.executionMode || 'auto'
+      const presets = [
+        {
+          id: 'balanced',
+          title: t('presetCard.balanced'),
+          desc: t('presetCard.balancedDesc'),
+          active: execMode === 'auto' && g.finalReview === 'smart' && Boolean(g.enforceReadOnlyInPlan) && !g.requireUserApproval,
+          patch: { executionMode: 'auto', finalReview: 'smart', enforceReadOnlyInPlan: true, blockShellInPlan: false, requireUserApproval: false, compactBeforePlannerTokens: 120000, failoverConsecutiveErrors: 3, maxParallelWorkers: 3 },
+        },
+        {
+          id: 'waves',
+          title: t('presetCard.waves'),
+          desc: t('presetCard.wavesDesc'),
+          active: execMode === 'isolated' && g.finalReview === 'smart' && Boolean(g.enforceReadOnlyInPlan),
+          patch: { executionMode: 'isolated', finalReview: 'smart', enforceReadOnlyInPlan: true, blockShellInPlan: false, requireUserApproval: false, maxParallelWorkers: 3 },
+        },
+        {
+          id: 'strict',
+          title: t('presetCard.strict'),
+          desc: t('presetCard.strictDesc'),
+          active: execMode === 'inline' && g.finalReview === 'always' && Boolean(g.requireUserApproval),
+          patch: { executionMode: 'inline', finalReview: 'always', enforceReadOnlyInPlan: true, requireUserApproval: true },
+        },
+      ]
 
       return h('div', { className: 'dsho-page' },
         h('div', { className: 'dsho-wrap' },
@@ -2216,6 +2435,41 @@ window.__ModuleLoader__.load({
               ),
             ),
 
+            (!g.planner || !g.executor) && h('section', { className: 'dsho-onboarding' },
+              h('div', { style: { fontWeight: 700, fontSize: 13 } }, t('onboarding.title')),
+              h('div', { className: 'dsho-row', style: { gap: 12, flexWrap: 'wrap', fontSize: 12 } },
+                h('span', null, t('onboarding.step1')),
+                h('span', null, t('onboarding.step2')),
+                h('span', null, t('onboarding.step3')),
+              ),
+              suggested?.planner && suggested?.executor && h('div', null,
+                h('button', {
+                  type: 'button',
+                  className: 'dsho-btn sm primary',
+                  onClick: () => void store.updateGlobal({
+                    defaultEnabled: true,
+                    planner: suggested.planner,
+                    executor: suggested.executor,
+                  }, t('saved.global')),
+                }, `${t('onboarding.applySuggested')}: ${shortModelName(suggested.planner)} → ${shortModelName(suggested.executor)}`),
+              ),
+            ),
+
+            h('section', { className: 'dsho-card' },
+              h('h3', null, t('presetCard.title')),
+              h('div', { className: 'dsho-presets' },
+                presets.map((p) => h('button', {
+                  key: p.id,
+                  type: 'button',
+                  className: 'dsho-preset-card' + (p.active ? ' active' : ''),
+                  onClick: () => void store.updateGlobal(p.patch, t('saved.preset')),
+                },
+                h('div', { style: { fontWeight: 700, fontSize: 12.5 } }, p.title),
+                h('div', { className: 'dsho-sub', style: { fontSize: 11.5 } }, p.desc),
+                )),
+              ),
+            ),
+
             h('div', { className: 'dsho-grid' },
               h('section', { className: 'dsho-card' },
                 h('h3', null, `${t('planner')} ↔ ${t('executor')}`),
@@ -2246,33 +2500,15 @@ window.__ModuleLoader__.load({
                   className: 'dsho-sub',
                   style: { fontSize: 11, marginTop: -4, marginBottom: 10, color: 'var(--color-amber-500,#f59e0b)' },
                 }, t('executor.effortHint')),
-                h(RouteSelector, {
-                  label: t('fallbackExecutor'),
-                  value: g.fallbackExecutor || null,
-                  catalog: snap.catalog,
-                  emptyLabel: t('fallbackExecutor.none'),
-                  t,
-                  onChange: (route) => void store.updateGlobal({ fallbackExecutor: route }, t('saved.global')),
-                }),
-                h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 10 } }, t('fallbackExecutor.hint')),
-                h(RouteSelector, {
-                  label: t('reviewer'),
-                  value: g.reviewer || null,
-                  catalog: snap.catalog,
-                  emptyLabel: t('reviewer.sameAsPlanner'),
-                  t,
-                  onChange: (route) => void store.updateGlobal({ reviewer: route }, t('saved.global')),
-                }),
-                h('p', {
-                  className: 'dsho-sub',
-                  style: {
-                    fontSize: 11,
-                    marginTop: -4,
-                    marginBottom: 10,
-                    color: g.finalReview === 'off' ? 'var(--color-amber-500,#f59e0b)' : undefined,
-                  },
-                }, g.finalReview === 'off' ? t('reviewer.offHint') : t('reviewer.hint')),
                 h(PairEconomicsBadge, { planner: g.planner, executor: g.executor, catalog: snap.catalog, t }),
+                caps && h('div', { className: 'dsho-cap-strip' },
+                  h('span', { className: 'dsho-cap-pill' },
+                    h('span', { className: `dsho-dot ${caps.compaction ? 'plan' : 'warn'}` }),
+                    `${t('caps.compaction')}: ${caps.compaction ? t('caps.ready') : t('caps.unavailable')}`),
+                  h('span', { className: 'dsho-cap-pill' },
+                    h('span', { className: `dsho-dot ${caps.subagents && caps.spawnProvider ? 'exec' : 'warn'}` }),
+                    `${t('caps.isolated')}: ${caps.subagents && caps.spawnProvider ? t('caps.ready') : t('caps.unavailable')}`),
+                ),
                 h('div', { className: 'dsho-row', style: { marginTop: 8, flexWrap: 'wrap' } },
                   h('button', {
                     type: 'button',
@@ -2292,7 +2528,125 @@ window.__ModuleLoader__.load({
               ),
 
               h('section', { className: 'dsho-card' },
-                h('h3', null, t('policy.title')),
+                h('h3', null, t('execMode.title')),
+                h('div', { className: 'dsho-mode-cards' },
+                  [
+                    { id: 'auto', title: t('execMode.auto'), desc: t('execMode.autoDesc') },
+                    { id: 'inline', title: t('execMode.inline'), desc: t('execMode.inlineDesc') },
+                    { id: 'isolated', title: t('execMode.isolated'), desc: t('execMode.isolatedDesc') },
+                  ].map((m) => h('button', {
+                    key: m.id,
+                    type: 'button',
+                    className: 'dsho-mode-card' + (execMode === m.id ? ' active' : ''),
+                    onClick: () => void store.updateGlobal({ executionMode: m.id }, t('saved.global')),
+                  },
+                  h('div', { style: { fontWeight: 700, fontSize: 12.5 } }, m.title),
+                  h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, m.desc),
+                  )),
+                ),
+              ),
+            ),
+
+            h('details', { className: 'dsho-drawer' },
+              h('summary', null, t('drawer.extraRoutes')),
+              h('div', { className: 'dsho-drawer-body' },
+                h(RouteSelector, {
+                  label: t('fallbackExecutor'),
+                  value: g.fallbackExecutor || null,
+                  catalog: snap.catalog,
+                  emptyLabel: t('fallbackExecutor.none'),
+                  t,
+                  onChange: (route) => void store.updateGlobal({ fallbackExecutor: route }, t('saved.global')),
+                }),
+                h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: -4, marginBottom: 6 } }, t('fallbackExecutor.hint')),
+                h(RouteSelector, {
+                  label: t('reviewer'),
+                  value: g.reviewer || null,
+                  catalog: snap.catalog,
+                  emptyLabel: t('reviewer.sameAsPlanner'),
+                  t,
+                  onChange: (route) => void store.updateGlobal({ reviewer: route }, t('saved.global')),
+                }),
+                h('p', {
+                  className: 'dsho-sub',
+                  style: { fontSize: 11, marginTop: -4, marginBottom: 0, color: g.finalReview === 'off' ? 'var(--color-amber-500,#f59e0b)' : undefined },
+                }, g.finalReview === 'off' ? t('reviewer.offHint') : t('reviewer.hint')),
+              ),
+            ),
+
+            h('details', { className: 'dsho-drawer' },
+              h('summary', null, t('drawer.guardrails')),
+              h('div', { className: 'dsho-drawer-body' },
+                h('div', { className: 'dsho-switch' },
+                  h('span', null, t('policy.finalReview'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.finalReviewSub'))),
+                  h('select', {
+                    className: 'dsho-select',
+                    style: { width: 'auto', minWidth: 168 },
+                    value: g.finalReview === true ? 'always' : (g.finalReview === false ? 'off' : (g.finalReview || 'smart')),
+                    onChange: (e) => void store.updateGlobal({ finalReview: e.target.value }, t('saved.global')),
+                  },
+                  h('option', { value: 'smart' }, t('policy.finalSmart')),
+                  h('option', { value: 'always' }, t('policy.finalAlways')),
+                  h('option', { value: 'off' }, t('policy.finalOff')),
+                  ),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.readOnly'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.readOnlySub'))),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(g.enforceReadOnlyInPlan),
+                    onChange: (e) => void store.updateGlobal({ enforceReadOnlyInPlan: e.target.checked }, t('saved.global')),
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.blockShell'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.blockShellSub'))),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(g.blockShellInPlan),
+                    onChange: (e) => void store.updateGlobal({ blockShellInPlan: e.target.checked }, t('saved.global')),
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.requireApproval'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.requireApprovalSub'))),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(g.requireUserApproval),
+                    onChange: (e) => void store.updateGlobal({ requireUserApproval: e.target.checked }, t('saved.global')),
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.compactBeforePlanner'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.compactSub'))),
+                  h(DebouncedNumberInput, {
+                    style: { width: 72, textAlign: 'right' },
+                    value: Math.round((g.compactBeforePlannerTokens ?? 120000) / 1000),
+                    min: 0,
+                    max: 500,
+                    onCommit: (n) => {
+                      const k = Math.max(0, Math.min(500, n))
+                      void store.updateGlobal({ compactBeforePlannerTokens: k === 0 ? 0 : k * 1000 }, t('saved.global'))
+                    },
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.failover'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.failoverSub'))),
+                  h(DebouncedNumberInput, {
+                    style: { width: 64, textAlign: 'right' },
+                    value: g.failoverConsecutiveErrors ?? 3,
+                    min: 0,
+                    max: 10,
+                    onCommit: (n) => void store.updateGlobal({ failoverConsecutiveErrors: Math.max(0, Math.min(10, n)) }, t('saved.global')),
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.maxParallelWorkers'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.maxWorkersSub'))),
+                  h(DebouncedNumberInput, {
+                    style: { width: 64, textAlign: 'right' },
+                    value: g.maxParallelWorkers ?? 3,
+                    min: 1,
+                    max: 5,
+                    onCommit: (n) => void store.updateGlobal({ maxParallelWorkers: Math.max(1, Math.min(5, n)) }, t('saved.global')),
+                  }),
+                ),
                 h('div', { className: 'dsho-field' },
                   h('label', null, t('policy.reviewEvery')),
                   h(DebouncedNumberInput, {
@@ -2309,66 +2663,6 @@ window.__ModuleLoader__.load({
                     min: 1,
                     max: 50,
                     onCommit: (n) => void store.updateGlobal({ maxHandoffsPerTurn: Math.max(1, Math.min(50, n)) }, t('saved.global')),
-                  }),
-                ),
-                h('label', { className: 'dsho-switch' },
-                  h('span', null, t('policy.readOnly')),
-                  h('input', {
-                    type: 'checkbox',
-                    checked: Boolean(g.enforceReadOnlyInPlan),
-                    onChange: (e) => void store.updateGlobal({ enforceReadOnlyInPlan: e.target.checked }, t('saved.global')),
-                  }),
-                ),
-                h('label', { className: 'dsho-switch' },
-                  h('span', null, t('policy.blockShell')),
-                  h('input', {
-                    type: 'checkbox',
-                    checked: Boolean(g.blockShellInPlan),
-                    onChange: (e) => void store.updateGlobal({ blockShellInPlan: e.target.checked }, t('saved.global')),
-                  }),
-                ),
-                h('label', { className: 'dsho-switch' },
-                  h('span', null, t('policy.requireApproval')),
-                  h('input', {
-                    type: 'checkbox',
-                    checked: Boolean(g.requireUserApproval),
-                    onChange: (e) => void store.updateGlobal({ requireUserApproval: e.target.checked }, t('saved.global')),
-                  }),
-                ),
-                h('div', { className: 'dsho-switch' },
-                  h('span', null, t('policy.finalReview')),
-                  h('select', {
-                    className: 'dsho-select',
-                    style: { width: 'auto', minWidth: 168 },
-                    value: g.finalReview === true ? 'always' : (g.finalReview === false ? 'off' : (g.finalReview || 'smart')),
-                    onChange: (e) => void store.updateGlobal({ finalReview: e.target.value }, t('saved.global')),
-                  },
-                  h('option', { value: 'smart' }, t('policy.finalSmart')),
-                  h('option', { value: 'always' }, t('policy.finalAlways')),
-                  h('option', { value: 'off' }, t('policy.finalOff')),
-                  ),
-                ),
-                h('label', { className: 'dsho-switch' },
-                  h('span', null, t('policy.compactBeforePlanner')),
-                  h(DebouncedNumberInput, {
-                    style: { width: 72, textAlign: 'right' },
-                    value: Math.round((g.compactBeforePlannerTokens ?? 120000) / 1000),
-                    min: 0,
-                    max: 500,
-                    onCommit: (n) => {
-                      const k = Math.max(0, Math.min(500, n))
-                      void store.updateGlobal({ compactBeforePlannerTokens: k === 0 ? 0 : k * 1000 }, t('saved.global'))
-                    },
-                  }),
-                ),
-                h('label', { className: 'dsho-switch' },
-                  h('span', null, t('policy.failover')),
-                  h(DebouncedNumberInput, {
-                    style: { width: 64, textAlign: 'right' },
-                    value: g.failoverConsecutiveErrors ?? 3,
-                    min: 0,
-                    max: 10,
-                    onCommit: (n) => void store.updateGlobal({ failoverConsecutiveErrors: Math.max(0, Math.min(10, n)) }, t('saved.global')),
                   }),
                 ),
               ),

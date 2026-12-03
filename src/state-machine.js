@@ -16,6 +16,13 @@ import {
   firstHeading,
   SHELL_TOOLS,
 } from './protocol.js'
+import {
+  buildIsolatedReworkPrompt,
+  buildIsolatedWorkerPrompt,
+  computeOutOfBoundsFiles,
+  extractModifiedFilePaths,
+  IsolatedWorkerRegistry,
+} from './workers.js'
 
 const REVIEW_QUESTION_ID = 'orchestrator-plan-review'
 const APPROVE_LABEL = 'Approve'
@@ -23,14 +30,15 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
 
 /**
  * Stateful Orchestrator controller bridging DSH agent lifecycle hooks,
- * tool admission/guards, model switching, and durable session state.
+ * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000 }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.getCompaction = getCompaction || (() => undefined)
+    this.getSubagents = getSubagents || (() => undefined)
     this.logger = logger || console
     this.planNudgeAfterSteps = planNudgeAfterSteps
     this.maxPlanNudgesPerPhase = maxPlanNudgesPerPhase
@@ -41,6 +49,7 @@ export class OrchestratorController {
     this.compactTimeoutMs = compactTimeoutMs
     this.runtime = new Map()
     this._agents = new Map()
+    this.workers = new IsolatedWorkerRegistry()
   }
 
   _runtimeFor(sessionId) {
@@ -82,6 +91,8 @@ export class OrchestratorController {
         usedFallbackInTurn: false,
         activeExecutorRoute: null,
         awaitingExecutorResume: false,
+        targetFiles: [],
+        modifiedFiles: new Set(),
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
         // Monotonic per-session user-turn counter. An approval obtained before a
@@ -95,6 +106,50 @@ export class OrchestratorController {
 
   clearRuntime(sessionId) {
     this.runtime.delete(sessionId)
+    this.workers.clearParent(sessionId)
+  }
+
+  /** Report live DSH host service availability for UI health indicators and smoke checks. */
+  getHostCapabilities() {
+    const comp = typeof this.getCompaction === 'function' ? this.getCompaction() : null
+    const sub = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    let spawnProvider = false
+    if (sub && typeof sub.getProvider === 'function') {
+      try { spawnProvider = Boolean(sub.getProvider('spawn')) } catch { spawnProvider = false }
+    }
+    return {
+      compaction: Boolean(comp && typeof comp.compactNow === 'function'),
+      subagents: Boolean(sub && typeof sub.startActivation === 'function'),
+      spawnProvider,
+    }
+  }
+
+  resolveParentSessionId(session) {
+    if (!session?.id) return null
+    const managedParent = this.workers.getParentSessionId(session.id)
+    if (managedParent) return managedParent
+    const hdrParent = session.header?.parentSession || session.parentSession
+    return typeof hdrParent === 'string' && hdrParent.trim() ? hdrParent.trim() : null
+  }
+
+  isManagedWorker(sessionId) {
+    return this.workers.isManagedWorker(sessionId)
+  }
+
+  onChildSessionEvent(session, event, _parentSessionId) {
+    if (!session?.id || !event) return
+    this.workers.recordChildEvent(session.id, event)
+  }
+
+  onSubagentEnd(info) {
+    const childId = info?.childId || info?.sessionId || info?.id
+    if (!childId) return
+    const w = this.workers.getWorker(childId)
+    if (!w || w.status !== 'running') return
+    const reason = info?.reason || info?.outcome || ''
+    const isErr = Boolean(info?.error || reason === 'error' || reason === 'failed')
+    const status = reason === 'cancelled' || reason === 'interrupted' ? 'stopped' : (isErr ? 'failed' : 'completed')
+    this.workers.markSettled(childId, { status, error: info?.error ? String(info.error) : null })
   }
 
   /**
@@ -140,10 +195,13 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     const session = sessionId ? this.store.getSession(sessionId) : undefined
     const rt = sessionId ? this.runtime.get(sessionId) : undefined
+    const modifiedFiles = rt?.modifiedFiles ? [...rt.modifiedFiles] : []
+    const outOfBoundsFiles = computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [])
     return {
       global: this.store.getGlobal(),
       effective,
       pricingOverrides: this.store.getPricingOverrides(),
+      hostCapabilities: this.getHostCapabilities(),
       session: session
         ? {
             ...session,
@@ -152,6 +210,10 @@ export class OrchestratorController {
             // Exposed for the UI: verification is only ever observed, never assumed.
             verification: rt?.verifyEvidence || null,
             lastExecutorError: rt?.lastExecutorError || null,
+            modifiedFiles,
+            outOfBoundsFiles,
+            lastBilledInput: rt?.lastBilledInput || 0,
+            workers: this.workers.listForParent(sessionId),
           }
         : null,
     }
@@ -187,6 +249,8 @@ export class OrchestratorController {
         // Same source as the detail snapshot; only observed states, never inferred.
         verification: rt?.verifyEvidence || null,
         lastExecutorError: rt?.lastExecutorError || null,
+        activeWorkerCount: this.workers.countRunning(id),
+        workerCount: this.workers.listForParent(id).length,
       })
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -401,6 +465,7 @@ export class OrchestratorController {
   onAgentCreated(agent) {
     if (!agent) return
     const sessionId = agent.id
+    if (this.resolveParentSessionId(agent.session || { id: sessionId })) return
     this._agents.set(sessionId, agent)
     this._runtimeFor(sessionId)
     const effective = this.store.getEffective(sessionId)
@@ -510,6 +575,8 @@ export class OrchestratorController {
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
     rt.awaitingExecutorResume = false
+    rt.targetFiles = []
+    rt.modifiedFiles.clear()
     rt.verifyPendingCalls.clear()
     this._resetDirectRuntime(rt)
     // Evidence belongs to one execution attempt; a new user turn starts over.
@@ -674,6 +741,9 @@ export class OrchestratorController {
         rt.compressCallId = callId || null
       } else if (state?.phase === 'executing') {
         const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
+        for (const fp of extractModifiedFilePaths(name, rawArgs)) {
+          rt.modifiedFiles.add(fp)
+        }
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
@@ -970,11 +1040,13 @@ export class OrchestratorController {
         rt.verifyEvidence?.command
         && (rt.verifyEvidence.status === 'not-observed' || rt.verifyEvidence.status === 'failed'),
       )
+      const outOfBounds = computeOutOfBoundsFiles([...(rt.modifiedFiles || [])], rt.targetFiles || [])
       const hardRisk = Boolean(
         rt.hadHandbackInTurn
         || rt.toolErrorsInTurn > 0
         || state.handoffsInTurn > 1
-        || verifyMissedOrFailed,
+        || verifyMissedOrFailed
+        || outOfBounds.length > 0,
       )
       if (hardRisk) return true
       if (rt.handoffReviewHint === 'required') return true
@@ -1019,6 +1091,8 @@ export class OrchestratorController {
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
     rt.awaitingExecutorResume = false
+    rt.targetFiles = []
+    rt.modifiedFiles.clear()
     rt.verifyPendingCalls.clear()
   }
 
@@ -1079,6 +1153,8 @@ export class OrchestratorController {
         summary: state.activePlanSummary || 'Final review',
       })
       this.store.scheduleSave()
+      const modFiles = [...(rt.modifiedFiles || [])]
+      const oobFiles = computeOutOfBoundsFiles(modFiles, rt.targetFiles || [])
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(effective.executor),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
@@ -1086,6 +1162,8 @@ export class OrchestratorController {
         compacted: Boolean(wasCompacted),
         planSummary: state.activePlanSummary,
         verification: rt.verifyEvidence,
+        modifiedFiles: modFiles,
+        outOfBoundsFiles: oobFiles,
       }))
       return true
     }
@@ -1477,11 +1555,206 @@ export class OrchestratorController {
     const rawReview = typeof args?.review === 'string' ? args.review.trim().toLowerCase() : 'auto'
     const normReview = rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto'
 
+    const policyMode = effective.executionMode || 'auto'
+    const reqMode = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : ''
+    const resumeWorkerId = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
+    const wantIsolated = Boolean(
+      resumeWorkerId
+      || policyMode === 'isolated'
+      || (policyMode === 'auto' && reqMode === 'isolated'),
+    )
+    let fallbackReason = ''
+
+    if (wantIsolated) {
+      const caps = this.getHostCapabilities()
+      const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+      if (caps.subagents && caps.spawnProvider && subagents) {
+        if (resumeWorkerId) {
+          const existing = this.workers.getWorker(resumeWorkerId)
+          if (!existing || this.workers.getParentSessionId(resumeWorkerId) !== sessionId) {
+            return {
+              handedOff: false,
+              executor: formatRoute(effective.executor),
+              summary,
+              error: `Unknown Isolated Worker ID "${resumeWorkerId}" for this session.`,
+            }
+          }
+          if (typeof subagents.sendMessage !== 'function') {
+            return {
+              handedOff: false,
+              executor: formatRoute(effective.executor),
+              summary,
+              error: 'Host subagents.sendMessage is unavailable to resume Worker.',
+            }
+          }
+          try {
+            await subagents.sendMessage(
+              agent,
+              resumeWorkerId,
+              [{ type: 'text', text: buildIsolatedReworkPrompt({ summary, plan: planText, verifyCommand: normVerify }) }],
+              { signal: exec?.signal },
+            )
+          } catch (err) {
+            return {
+              handedOff: false,
+              executor: formatRoute(effective.executor),
+              summary,
+              error: `Failed to resume Worker ${resumeWorkerId}: ${err instanceof Error ? err.message : String(err)}`,
+            }
+          }
+          this.workers.markResumed(resumeWorkerId, summary)
+          state.activePlan = enrichedPlan
+          state.activePlanSummary = summary
+          state.handoffsInTurn += 1
+          state.totalHandoffs += 1
+          state.entered = true
+          state.updatedAt = Date.now()
+          this.store.pushHistory(sessionId, {
+            type: 'isolated_resume',
+            fromModel: formatRoute(effective.planner),
+            toModel: formatRoute(effective.executor),
+            summary: `Resumed Worker ${resumeWorkerId.slice(0, 12)}: ${summary}`,
+          })
+          this.store.scheduleSave()
+          return {
+            handedOff: true,
+            mode: 'isolated',
+            resumed: true,
+            workerId: resumeWorkerId,
+            workerName: existing.name,
+            executor: formatRoute(effective.executor),
+            summary,
+            ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
+            ...(normVerify ? { verifyCommand: normVerify } : {}),
+            ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
+          }
+        }
+
+        const maxWorkers = effective.maxParallelWorkers || 3
+        if (this.workers.countRunning(sessionId) >= maxWorkers) {
+          return {
+            handedOff: false,
+            executor: formatRoute(effective.executor),
+            summary,
+            error: `Max parallel Isolated Workers (${maxWorkers}) already running. Wait for completion or use mode: "inline".`,
+          }
+        }
+        const overlaps = this.workers.findOverlaps(sessionId, normFiles)
+        if (overlaps.length > 0) {
+          return {
+            handedOff: false,
+            executor: formatRoute(effective.executor),
+            summary,
+            error: `Target file overlap with running Worker ${overlaps[0].workerId}: ${overlaps.map((o) => o.file).join(', ')}. Split targetFiles or wait for completion.`,
+          }
+        }
+
+        let receipt
+        try {
+          receipt = await subagents.startActivation({
+            provider: 'spawn',
+            label: summary,
+            content: [{
+              type: 'text',
+              text: buildIsolatedWorkerPrompt({
+                summary,
+                plan: planText,
+                targetFiles: normFiles,
+                verifyCommand: normVerify,
+                replanIf: normReplan,
+              }),
+            }],
+            parent: agent,
+            agentOptions: toModelSelection(effective.executor),
+            maxDepth: 1,
+            signal: exec?.signal,
+            delivery: 'parent',
+          })
+        } catch (err) {
+          return {
+            handedOff: false,
+            executor: formatRoute(effective.executor),
+            summary,
+            error: `Failed to start Isolated Worker: ${err instanceof Error ? err.message : String(err)}`,
+          }
+        }
+
+        const workerId = receipt?.childId || receipt?.name || `worker-${Date.now()}`
+        const workerName = receipt?.name || workerId
+        this.workers.register(sessionId, {
+          workerId,
+          name: workerName,
+          summary,
+          executor: formatRoute(effective.executor),
+          targetFiles: normFiles,
+          verifyCommand: normVerify,
+        })
+        if (receipt?.result && typeof receipt.result.then === 'function') {
+          Promise.resolve(receipt.result).then(() => {
+            const settled = this.workers.markSettled(workerId, { status: 'completed' })
+            if (settled) {
+              this.store.pushHistory(sessionId, {
+                type: 'isolated_complete',
+                fromModel: formatRoute(effective.executor),
+                toModel: formatRoute(effective.planner),
+                summary: `Worker finished (${settled.steps}s, ${settled.modifiedFiles.size} files): ${summary}`,
+              })
+              this.store.scheduleSave()
+            }
+          }).catch((err) => {
+            const errMsg = err instanceof Error ? err.message : String(err)
+            const settled = this.workers.markSettled(workerId, { status: 'failed', error: errMsg })
+            if (settled) {
+              this.store.pushHistory(sessionId, {
+                type: 'isolated_failed',
+                fromModel: formatRoute(effective.executor),
+                toModel: formatRoute(effective.planner),
+                summary: `Worker failed: ${summary}`,
+                reason: errMsg.slice(0, 180),
+              })
+              this.store.scheduleSave()
+            }
+          })
+        }
+
+        // Parent stays in `planning` with zero model switches and zero switch tax!
+        state.phase = 'planning'
+        state.activePlan = enrichedPlan
+        state.activePlanSummary = summary
+        state.handoffsInTurn += 1
+        state.totalHandoffs += 1
+        state.entered = true
+        state.updatedAt = Date.now()
+        this.store.pushHistory(sessionId, {
+          type: 'isolated_handoff',
+          fromModel: formatRoute(effective.planner),
+          toModel: formatRoute(effective.executor),
+          summary: `Spawned Worker ${workerId.slice(0, 12)}: ${summary}`,
+        })
+        this.store.scheduleSave()
+
+        return {
+          handedOff: true,
+          mode: 'isolated',
+          workerId,
+          workerName,
+          executor: formatRoute(effective.executor),
+          summary,
+          ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
+          ...(normVerify ? { verifyCommand: normVerify } : {}),
+          ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
+        }
+      }
+      fallbackReason = 'Isolated Worker unavailable (host subagents/spawn not ready); executed inline.'
+    }
+
     // Atomic model switch: select Executor BEFORE mutating phase/handoffs/history.
     const selRes = this._trySelectModel(agent, effective.executor)
     if (!selRes.ok) {
       return {
         handedOff: false,
+        executor: formatRoute(effective.executor),
+        summary,
         error: `Failed to switch model to Executor: ${selRes.error}`,
       }
     }
@@ -1508,6 +1781,8 @@ export class OrchestratorController {
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
     rt.awaitingExecutorResume = false
+    rt.targetFiles = normFiles.slice()
+    rt.modifiedFiles.clear()
     rt.verifyPendingCalls.clear()
     rt.executorWriteCallsInTurn = 0
     rt.handoffReviewHint = normReview
@@ -1541,12 +1816,14 @@ export class OrchestratorController {
 
     return {
       handedOff: true,
+      mode: 'inline',
       executor: formatRoute(effective.executor),
       summary,
       ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
       ...(normVerify ? { verifyCommand: normVerify } : {}),
       ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
       ...(normReview !== 'auto' ? { review: normReview } : {}),
+      ...(fallbackReason ? { fallbackReason } : {}),
     }
   }
 
@@ -1573,6 +1850,9 @@ export class OrchestratorController {
     if (!selRes.ok) {
       return {
         handedBack: false,
+        planner: formatRoute(effective.planner),
+        reason,
+        report,
         error: `Failed to switch model to Planner: ${selRes.error}`,
       }
     }
@@ -1665,5 +1945,36 @@ export class OrchestratorController {
     }
     this.store.scheduleSave()
     return this.getSnapshot(sessionId)
+  }
+
+  /** Interrupt a running Isolated Worker in this session. */
+  async stopWorker(sessionId, workerId) {
+    if (!sessionId || !workerId) return { ok: false, error: 'sessionId and workerId are required.' }
+    const w = this.workers.getWorker(workerId)
+    if (!w || this.workers.getParentSessionId(workerId) !== sessionId) {
+      return { ok: false, error: `Worker "${workerId}" not found for this session.` }
+    }
+    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    if (w.status === 'running' && subagents) {
+      try {
+        if (typeof subagents.interruptByUser === 'function') {
+          await subagents.interruptByUser(workerId)
+        } else if (typeof subagents.interrupt === 'function') {
+          await subagents.interrupt(workerId, { kind: 'user' })
+        }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+    this.workers.markSettled(workerId, { status: 'stopped' })
+    const effective = this.store.getEffective(sessionId)
+    this.store.pushHistory(sessionId, {
+      type: 'isolated_stopped',
+      fromModel: w.executor || formatRoute(effective.executor),
+      toModel: formatRoute(effective.planner),
+      summary: `Stopped Worker ${workerId.slice(0, 12)}: ${w.summary}`,
+    })
+    this.store.scheduleSave()
+    return { ok: true, ...this.getSnapshot(sessionId) }
   }
 }
