@@ -10,10 +10,7 @@ import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
 
 export default class OrchestratorService extends Service {
-  static inject = {
-    required: ['agents', 'llm', 'tools', 'systemPrompt'],
-    optional: ['compaction', 'subagents', 'remoteAccess', 'userQuestions'],
-  }
+  static inject = ['agents', 'llm', 'tools', 'systemPrompt']
 
   static Config = z.object({
     defaultEnabled: z.boolean().default(false),
@@ -130,9 +127,13 @@ export default class OrchestratorService extends Service {
       this.controller.onAgentDisposed(agent)
     })
 
-    ctx.on('subagent/end', (info) => {
-      this.controller.onSubagentEnd?.(info)
-    })
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['subagents'], (subCtx) => {
+        subCtx.on('subagent/end', (info) => {
+          this.controller.onSubagentEnd?.(info)
+        })
+      })
+    }
 
     ctx.on('session/event', (session, event) => {
       if (session && event) {

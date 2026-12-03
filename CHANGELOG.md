@@ -2,6 +2,11 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.5.1 — Cordis v4 `static inject` hotfix
+
+- **Fixed `/api/orchestrator/*` HTTP 404**: restored Cordis v4 array syntax (`static inject = ['agents', 'llm', 'tools', 'systemPrompt']`) in `index.js` — Cordis v4 `Inject.resolve()` treats object keys (`{ required, optional }`) as literal required service names, which stalled `OrchestratorService` startup. Optional services (`compaction`, `subagents`, `remoteAccess`, `userQuestions`) continue to resolve dynamically via `ctx.get(...)` and reactive `ctx.inject(['subagents'], ...)`.
+- **Hardened `scripts/smoke-host.mjs`**: asserts array `static inject` and `ctx.get(...)` optional service access to prevent regression.
+
 ## 0.5.0 — Isolated Workers, parent-child telemetry, compaction inject fix & simplified UI
 
 - **Isolated Worker execution (`spawn` + warm rework)**: added `executionMode` (`auto` / `inline` / `isolated`) and `maxParallelWorkers` (`1..5`). In `isolated` mode, Planner delegates self-contained tasks to clean `ctx.subagents` (`spawn`) Workers without switching the parent model (zero Planner switch tax), enforces `maxParallelWorkers` and `targetFiles` overlap checks, supports `resumeWorkerId` follow-up fixes via `sendMessage` reusing the Worker's warm KV cache, and exposes `stopWorker` (RPC, UI button, and `/orchestrator stop-worker`).

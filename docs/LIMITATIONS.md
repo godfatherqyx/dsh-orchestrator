@@ -44,5 +44,5 @@ This plugin deliberately does **less** than other "orchestrator" plugins. It rou
 
 - Requires DSH `>=0.2.2-rc.2 <0.3.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
 - Isolated Worker mode (`executionMode: 'isolated'` or `auto` isolated handoffs) requires the host `ctx.subagents` service with a registered `spawn` provider; if unavailable, the controller falls back cleanly to `inline` same-session execution.
-- Native pre-return idle compaction requires the host `ctx.compaction` service (declared via Cordis `optional inject`). Availability of both host services is surfaced in the Control Center and right sidebar.
+- Native pre-return idle compaction requires the host `ctx.compaction` service (resolved dynamically via `ctx.get('compaction')`). Availability of both host services is surfaced in the Control Center and right sidebar.
 - The plugin uses `@deepseek-ai/cordis` `~4.1.0` and `@deepseek-ai/dsh-typert-protocol` range `>=0.2.2-rc.2 <0.3.0-0`; an upstream breaking change to the typert remote protocol surface would require a plugin update.

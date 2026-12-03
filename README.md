@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.5.0-f59e0b?style=flat-square" alt="Version 0.5.0" />
+  <img src="https://img.shields.io/badge/Version-0.5.1-f59e0b?style=flat-square" alt="Version 0.5.1" />
 </p>
 
 ---
@@ -177,7 +177,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.5.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增 Isolated Worker 隔离执行（`spawn` + 复用返工 + 并行文件冲突护栏）、父子遥测归并、越界改动终审、`optional inject` 修复与极简引导 UI |
+| `v0.5.1`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复 Cordis v4 `static inject` 格式导致 `/api/orchestrator/*` 404 的热修复；完整包含 `v0.5.0` 隔离 Worker 与极简 UI |
+| `v0.5.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增 Isolated Worker 隔离执行（`spawn` + 复用返工 + 并行文件冲突护栏）、父子遥测归并、越界改动终审与极简引导 UI |
 | `v0.4.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct 模式、原生宿主空闲压缩、`fallbackExecutor` 故障切换、会话右侧边栏、原子切模与只读守卫加固 |
 | `v0.3.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增可选独立 Reviewer 终审闭环与分角色 × 分模型 Token/成本明细，含 v0.3.2 加固修复 |
 | `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 统一配置 SSOT、冷重启保守回落、审批与路由同意门、诚实成本口径 |

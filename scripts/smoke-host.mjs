@@ -24,10 +24,11 @@ async function main() {
   const idx = await readFile(new URL('../index.js', import.meta.url), 'utf8')
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
+  assert.match(idx, /static\s+inject\s*=\s*\[/, 'index.js must use Cordis v4 array static inject')
+  assert.doesNotMatch(idx, /static\s+inject\s*=\s*\{\s*required\s*:/, 'index.js must NOT use { required, optional } in Cordis v4 static inject')
   for (const opt of ['compaction', 'subagents', 'remoteAccess', 'userQuestions']) {
-    assert.ok(idx.includes(`'${opt}'`), `index.js optional inject missing ${opt}`)
+    assert.ok(idx.includes(`ctx.get('${opt}')`), `index.js must access optional service ${opt} via ctx.get(...)`)
   }
-  assert.match(idx, /optional\s*:\s*\[/, 'index.js must declare optional inject list')
 
   const expectedRpcs = [
     'getCatalog',
