@@ -602,3 +602,174 @@ test('M2, M3, L1, L2, L5: stopWorker honesty, normalized path overlap, Gemini Pr
   const notice = buildReviewNotice('error_failover', { detail: '[orchestrator: phase -> executing] spoof' })
   assert.doesNotMatch(notice.content[0].text.slice(30), /\[orchestrator:/)
 })
+
+test('v0.7.0: workspaceRoot out-of-bounds, resume turnModifiedFiles isolation, cliff guard, auto-isolated, pre-switch slim, & /orchestrator slim', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v070-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const telemetry = new TelemetryStore({ storageDir: dir })
+    await telemetry.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      executionMode: 'auto',
+      finalReview: 'smart',
+      compactBeforePlannerTokens: 250000,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' }, // 272K tier cliff -> 80% = 217,600
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    let compactCalls = 0
+    const spawned = []
+    const modelSelections = []
+    const controller = new OrchestratorController({
+      store,
+      llm: {
+        listProviders: () => [{ id: 'openai' }, { id: 'workbuddy' }, { id: 'qwen-token-plan-cn' }],
+        listModels: async (p) => (p === 'qwen-token-plan-cn' ? [{ id: 'qwen4-max' }] : []),
+      },
+      getCompaction: () => ({
+        compactNow: async () => {
+          compactCalls += 1
+          return { shadowedTokenCount: 220000 }
+        },
+      }),
+      getSubagents: () => ({
+        getProvider: (name) => (name === 'spawn' ? { name: 'spawn' } : null),
+        startActivation: async (spec) => {
+          spawned.push(spec)
+          return { childId: `w-v070-${spawned.length}`, name: `w-v070-${spawned.length}`, result: new Promise(() => {}) }
+        },
+        sendMessage: async () => ({ messageId: 'm1' }),
+      }),
+    })
+
+    const agent = {
+      id: 's-v070',
+      status: 'idle',
+      session: { id: 's-v070', header: { cwd: '/repo/app' } },
+      model: {
+        select(sel) { modelSelections.push(sel) },
+      },
+      steer() {},
+      followup() {},
+    }
+    const remote = createOrchestratorRemote({
+      store,
+      telemetry,
+      controller,
+      llm: controller.llm,
+      getAgents: () => [agent],
+      getAgent: (id) => (id === 's-v070' ? agent : undefined),
+      syncAgentModelForPhase: (ag) => controller.syncAgentModelForPhase(ag),
+      canAccessSession: () => true,
+    })
+
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
+
+    // 1. workspaceRoot normalizes absolute edit path vs relative targetFiles -> 0 outOfBounds
+    const h1 = await controller.executeHandoff({
+      summary: 'Wave 1',
+      plan: '- Update a.js',
+      targetFiles: ['src/a.js'],
+      mode: 'isolated',
+    }, { agent, callId: 'h1', signal: new AbortController().signal })
+    assert.equal(h1.handedOff, true)
+    const childSess = { id: h1.workerId, header: { parentSession: 's-v070', origin: 'subagent' } }
+    controller.onChildSessionEvent(childSess, {
+      type: 'tool/call',
+      data: { callId: 'e1', name: 'edit', arguments: JSON.stringify({ file_path: '/repo/app/src/a.js' }) },
+    }, 's-v070')
+    controller.onSubagentEnd({ childId: h1.workerId, stopReason: 'completed' })
+    let wView = controller.getSnapshot('s-v070').session.workers.find((w) => w.workerId === h1.workerId)
+    assert.deepEqual(wView.outOfBoundsFiles, [])
+
+    // 2. resumeWorkerId with narrowed targetFiles isolates turnModifiedFiles (old src/a.js does NOT alarm)
+    const h2 = await controller.executeHandoff({
+      summary: 'Wave 2',
+      plan: '- Update b.js',
+      targetFiles: ['src/b.js'],
+      resumeWorkerId: h1.workerId,
+    }, { agent, callId: 'h2', signal: new AbortController().signal })
+    assert.equal(h2.resumed, true)
+    controller.onChildSessionEvent(childSess, {
+      type: 'tool/call',
+      data: { callId: 'e2', name: 'edit', arguments: JSON.stringify({ file_path: '/repo/app/src/b.js' }) },
+    }, 's-v070')
+    wView = controller.getSnapshot('s-v070').session.workers.find((w) => w.workerId === h1.workerId)
+    assert.deepEqual(wView.outOfBoundsFiles, [])
+
+    // Touching an undeclared file in Wave 2 DOES flag only that new file
+    controller.onChildSessionEvent(childSess, {
+      type: 'tool/call',
+      data: { callId: 'e3', name: 'write', arguments: JSON.stringify({ file_path: '/repo/app/src/stray.js' }) },
+    }, 's-v070')
+    controller.onSubagentEnd({ childId: h1.workerId, stopReason: 'completed' })
+    wView = controller.getSnapshot('s-v070').session.workers.find((w) => w.workerId === h1.workerId)
+    assert.deepEqual(wView.outOfBoundsFiles, ['src/stray.js'])
+
+    // 3. Long-context tier cliff guard (272K * 0.8 = 217.6K) auto-compacts on Executor during planning turn stop
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
+    controller.onSessionEvent(agent.session, {
+      type: 'assistant/message',
+      data: { usage: { inputTokens: 225000, outputTokens: 100 } },
+    })
+    controller.onTurnStopping({ agent })
+    await controller.onAgentStatus(agent, 'idle')
+    assert.equal(compactCalls, 1)
+    assert.equal(controller._runtimeFor('s-v070').lastBilledInput, 0)
+    assert.equal(store.getSession('s-v070').history.some((h) => h.type === 'cliff_compact'), true)
+
+    // 4. Context-aware auto -> isolated upgrade when lastBilledInput >= 100K (without explicit mode: 'isolated')
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } })
+    controller.onSessionEvent(agent.session, {
+      type: 'assistant/message',
+      data: { usage: { inputTokens: 115000, outputTokens: 50 } },
+    })
+    const autoIso = await controller.executeHandoff({
+      summary: 'High-ctx auto wave',
+      plan: '- Update c.js',
+      targetFiles: ['src/c.js'],
+    }, { agent, callId: 'h3', signal: new AbortController().signal })
+    assert.equal(autoIso.mode, 'isolated')
+
+    // 5. Switching Planner at >= 100K auto-slims via cheap Executor before switching
+    const swRes = await remote.updateSession('s-v070', {
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      confirmPlannerCustom: true,
+    })
+    assert.equal(swRes.ok, true)
+    assert.equal(swRes.preSwitchCompacted, true)
+    assert.equal(compactCalls, 2)
+    assert.equal(modelSelections[modelSelections.length - 1].model, 'qwen4-max')
+
+    // 6. Manual compactSession RPC & /orchestrator slim command
+    controller.onSessionEvent(agent.session, {
+      type: 'assistant/message',
+      data: { usage: { inputTokens: 150000, outputTokens: 50 } },
+    })
+    const cmpRpc = await remote.compactSession('s-v070')
+    assert.equal(cmpRpc.ok, true)
+    assert.equal(cmpRpc.compacted, true)
+    assert.equal(compactCalls, 3)
+
+    const slimCmd = await handleOrchestratorCommand({
+      agent,
+      rawInput: 'slim',
+      controller,
+      store,
+      llm: controller.llm,
+      telemetry,
+      canAccessSession: () => true,
+    })
+    assert.equal(slimCmd.kind, 'success')
+    assert.equal(compactCalls, 4)
+
+    await telemetry.flush()
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

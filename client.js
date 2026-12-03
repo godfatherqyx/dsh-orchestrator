@@ -213,6 +213,22 @@ window.__ModuleLoader__.load({
       'workers.modifiedFiles': 'Modified Files',
       'workers.outOfBounds': 'Out-of-bounds edits ({count}): {files}',
       'sessions.childWorkers': '+{count} workers',
+      'intent.orch': '🧠 Orchestrated',
+      'intent.quickFix': '⚡ Quick Fix (1×)',
+      'intent.fastDirect': '🚀 Fast Direct',
+      'slim.banner': 'Long chat ({k}K) — every turn re-reads full history',
+      'slim.btn': 'Slim History',
+      'slim.busy': 'Slimming...',
+      'slim.done': 'History slimmed on cheap Executor — future turns cost less.',
+      'slim.queued': 'History slimming queued right after this turn.',
+      'slim.preSwitchDone': 'Auto-slimmed long history before switching Planner.',
+      'slim.preSwitchQueued': 'Queued auto-slimming before switching Planner.',
+      'switchGuard.msg': 'This chat is long ({k}K). Switching the main Planner makes the new model re-read everything (~{cost} first step). For a quick tweak, "⚡ Quick Fix (1×)" saves more.',
+      'switchGuard.quickFix': '⚡ Use Quick Fix (Recommended)',
+      'switchGuard.slimSwitch': '🧹 Slim & Switch',
+      'switchGuard.forceSwitch': 'Switch Anyway',
+      'impact.switchTip': '💡 Savings Tip: {tax} went to re-reading long history after mid-chat model switches. Use "⚡ Quick Fix (1×)", "Slim History", or Auto isolation to save most of it.',
+      'sidepane.autoIsolated': 'Auto-isolating heavy work in clean Workers (~{k}K context)',
     }
 
     const zh = {
@@ -406,6 +422,22 @@ window.__ModuleLoader__.load({
       'workers.modifiedFiles': '本轮改动文件',
       'workers.outOfBounds': '越界改动 ({count}): {files}',
       'sessions.childWorkers': '+{count} 子Worker',
+      'intent.orch': '🧠 正常编排',
+      'intent.quickFix': '⚡ 顺手改一下',
+      'intent.fastDirect': '🚀 一直快速干',
+      'slim.banner': '对话较长（{k}K），每次发送都会重读历史',
+      'slim.btn': '一键瘦身',
+      'slim.busy': '整理中…',
+      'slim.done': '已用便宜模型整理历史，后续更省钱',
+      'slim.queued': '已排队：本轮结束后自动整理历史',
+      'slim.preSwitchDone': '长对话换主模型前已自动瘦身，避免重复计费',
+      'slim.preSwitchQueued': '已排队：本轮结束后自动瘦身再切换',
+      'switchGuard.msg': '当前对话较长（{k}K），直接换主模型会让新模型从头重读历史（首步约 {cost}）。如果只是小改动，用「⚡ 顺手改一下」更省钱。',
+      'switchGuard.quickFix': '⚡ 改用本轮快速执行（推荐）',
+      'switchGuard.slimSwitch': '🧹 先整理历史再换',
+      'switchGuard.forceSwitch': '直接切换',
+      'impact.switchTip': '💡 省钱体检：有 {tax} 花在了长对话切模型重读历史上。以后简单小改动直接点左下角「⚡ 顺手改一下」，或使用「一键瘦身」/ 默认自动隔离，可省掉大部分开销。',
+      'sidepane.autoIsolated': '当前上下文 {k}K，已自动优先派隔离 Worker（免主会话切模税）',
     }
 
     function routeKey(route) {
@@ -737,16 +769,21 @@ window.__ModuleLoader__.load({
           const res = await callRpc(ctx, 'updateSession', { sessionId, patch })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to update session config')
           const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const autoMsg = res.preSwitchCompacted
+            ? t('slim.preSwitchDone')
+            : (res.preSwitchCompactQueued ? t('slim.preSwitchQueued') : flashMsg)
           patchState({
             error: null,
             global: res.global || state.global,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
             impact: res.impact || state.impact,
             sessionSnapshots: nextSnaps,
-            ...(flashMsg ? { flash: { text: flashMsg, ts: Date.now() } } : {}),
+            ...(autoMsg ? { flash: { text: autoMsg, ts: Date.now() } } : {}),
           })
+          return res
         } catch (err) {
           patchState({ error: err instanceof Error ? err.message : String(err) })
+          return null
         }
       }
 
@@ -814,6 +851,24 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const compactSession = async (sessionId) => {
+        try {
+          const res = await callRpc(ctx, 'compactSession', { sessionId })
+          if (res && res.ok === false) throw new Error(res.error || 'Failed to slim session history')
+          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const msg = res.queued ? t('slim.queued') : t('slim.done')
+          patchState({
+            error: null,
+            sessionSnapshots: nextSnaps,
+            flash: { text: msg, ts: Date.now() },
+          })
+          return res
+        } catch (err) {
+          patchState({ error: err instanceof Error ? err.message : String(err) })
+          return null
+        }
+      }
+
       return {
         getState: () => state,
         subscribe: (fn) => {
@@ -827,6 +882,7 @@ window.__ModuleLoader__.load({
         resetSession,
         forceHandback,
         stopWorker,
+        compactSession,
         updatePricingOverride,
         clearFlash: () => patchState({ flash: null }),
         dispose: () => {
@@ -1309,6 +1365,10 @@ window.__ModuleLoader__.load({
             t('impact.unpricedWarn', { models: impact.unpricedModels.join(', ') }),
           ),
 
+        ((impact.switchTaxUsd || 0) >= 1 || (impact.actualUsd > 0 && (impact.switchTaxUsd || 0) / impact.actualUsd >= 0.25)) && h('div', { className: 'dsho-warn-banner' },
+          t('impact.switchTip', { tax: fmtUsd(impact.switchTaxUsd || 0) }),
+        ),
+
         impact.plannerOnlyUsd != null && h('section', { className: 'dsho-card' },
           h('h3', null,
             t('impact.costCard'),
@@ -1542,6 +1602,9 @@ window.__ModuleLoader__.load({
               && h('div', { className: 'dsho-err', style: { marginTop: 10, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
                 t('impact.unpricedWarn', { models: sv.unpricedModels.join(', ') }),
               ),
+            (sv?.switchTaxUsd || 0) >= 0.5 && h('div', { className: 'dsho-warn-banner', style: { marginTop: 10 } },
+              t('impact.switchTip', { tax: fmtUsd(sv.switchTaxUsd) }),
+            ),
           ),
 
           tel && h('section', { className: 'dsho-card' },
@@ -1967,6 +2030,19 @@ window.__ModuleLoader__.load({
               }, m.label)),
             ),
             h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t(forecastKey)),
+            sess?.contextHealth?.autoIsolatedActive && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 3, marginBottom: 0, color: 'var(--color-emerald-500,#10b981)' } },
+              t('sidepane.autoIsolated', { k: Math.round((sess.contextHealth.billedInput || 0) / 1000) })),
+          ),
+          ready && sessionId && sess?.contextHealth?.canCompact && (sess.contextHealth.recommendSlim || sess.contextHealth.approachingCliff) && h('div', {
+            className: 'dsho-warn-banner',
+            style: { marginTop: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' },
+          },
+          h('span', { style: { fontSize: 11 } }, t('slim.banner', { k: Math.round((sess.contextHealth.billedInput || 0) / 1000) })),
+          h('button', {
+            type: 'button',
+            className: 'dsho-btn sm primary',
+            onClick: () => void store.compactSession(sessionId),
+          }, t('slim.btn')),
           ),
         ),
 
@@ -2148,11 +2224,16 @@ window.__ModuleLoader__.load({
 
       const sessSnap = sessionId ? snap.sessionSnapshots[sessionId] : null
       const eff = sessSnap?.effective || snap.global || { enabled: false, planner: null, executor: null }
-      const sess = sessSnap?.session
+      const sess = sessSnap?.session || null
+      const ctxHealth = sess?.contextHealth || null
       const phase = sess?.phase || 'planning'
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
+      const [pendingPlannerSwitch, setPendingPlannerSwitch] = useState(null)
+      const [slimming, setSlimming] = useState(false)
       useEffect(() => { setOptimisticMode(null) }, [phase, sess?.directOnce])
+      useEffect(() => { setPendingPlannerSwitch(null) }, [sessionId, eff.planner?.provider, eff.planner?.model])
       const activeModeId = optimisticMode || (phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch')
+      const ctxK = Math.round((ctxHealth?.billedInput || 0) / 1000)
 
       const chipClass = ready
         ? `dsho-chip ${phase === 'direct' ? 'active-direct' : (phase === 'executing' ? 'active-exec' : (phase === 'reviewing' ? 'active-rev' : 'active-plan'))}`
@@ -2160,7 +2241,7 @@ window.__ModuleLoader__.load({
       const chipLabel = ready
         ? (phase === 'direct'
           ? `⚡ ${shortModelName(eff.executor)}${sess?.directOnce ? ' (1×)' : ''}`
-          : `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}${eff.reviewer ? ` → ${shortModelName(eff.reviewer)}` : ''}`)
+          : `${shortModelName(eff.planner)} → ${shortModelName(eff.executor)}${eff.reviewer ? ` → ${shortModelName(eff.reviewer)}` : ''}${ctxHealth?.approachingCliff || ctxHealth?.recommendSlim ? ` · ${ctxK}K` : ''}`)
         : t('panel')
 
       const popover = open && createPortal
@@ -2197,29 +2278,86 @@ window.__ModuleLoader__.load({
           ready && h('div', { style: { marginBottom: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'auto', label: t('execMode.auto'), active: activeModeId === 'orch' && (eff.executionMode || 'auto') === 'auto', patch: { executionMode: 'auto', directExecutor: false }, opt: 'orch' },
-                { id: 'isolated', label: t('execMode.isolated'), active: activeModeId === 'orch' && eff.executionMode === 'isolated', patch: { executionMode: 'isolated', directExecutor: false }, opt: 'orch' },
-                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
-                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
+                { id: 'orch', label: t('intent.orch'), active: activeModeId === 'orch', patch: (activeModeId === 'direct' || activeModeId === 'once') ? { directExecutor: false } : {}, opt: 'orch' },
+                { id: 'once', label: t('intent.quickFix'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
+                { id: 'direct', label: t('intent.fastDirect'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
                 onClick: () => {
                   setOptimisticMode(m.opt)
-                  void store.updateSession(sessionId, m.patch)
+                  if (Object.keys(m.patch).length > 0) void store.updateSession(sessionId, m.patch)
                 },
               }, m.label)),
             ),
             phase === 'direct' && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t('mode.directHint')),
+          ),
+          ready && ctxHealth?.canCompact && (ctxHealth.recommendSlim || ctxHealth.approachingCliff) && h('div', {
+            className: 'dsho-warn-banner',
+            style: { marginBottom: 8, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' },
+          },
+          h('span', { style: { fontSize: 11 } }, t('slim.banner', { k: ctxK })),
+          h('button', {
+            type: 'button',
+            className: 'dsho-btn sm primary',
+            disabled: slimming,
+            onClick: async () => {
+              setSlimming(true)
+              await store.compactSession(sessionId)
+              setSlimming(false)
+            },
+          }, slimming ? t('slim.busy') : t('slim.btn')),
           ),
           h(RouteSelector, {
             label: t('planner'),
             value: eff.planner || null,
             catalog: snap.catalog,
             t,
-            onChange: (route) => void store.updateSession(sessionId, { planner: route }),
+            onChange: (route) => {
+              const changingModel = Boolean(eff.planner && route && (eff.planner.provider !== route.provider || eff.planner.model !== route.model))
+              if (changingModel && (ctxHealth?.billedInput || 0) >= 80000) {
+                setPendingPlannerSwitch(route)
+                return
+              }
+              void store.updateSession(sessionId, { planner: route })
+            },
           }),
+          pendingPlannerSwitch && h('div', { className: 'dsho-warn-banner', style: { marginBottom: 8, display: 'flex', flexDirection: 'column', gap: 6 } },
+            h('span', { style: { fontSize: 11, lineHeight: 1.45 } }, t('switchGuard.msg', {
+              k: ctxK,
+              cost: ctxHealth?.coldSwitchEstimateUsd != null ? fmtUsd(ctxHealth.coldSwitchEstimateUsd) : '~$0.30+',
+            })),
+            h('div', { className: 'dsho-row', style: { gap: 4, flexWrap: 'wrap' } },
+              h('button', {
+                type: 'button',
+                className: 'dsho-btn sm primary',
+                onClick: () => {
+                  setPendingPlannerSwitch(null)
+                  setOptimisticMode('once')
+                  void store.updateSession(sessionId, { directExecutor: 'once' })
+                },
+              }, t('switchGuard.quickFix')),
+              ctxHealth?.canCompact && h('button', {
+                type: 'button',
+                className: 'dsho-btn sm',
+                onClick: () => {
+                  const next = pendingPlannerSwitch
+                  setPendingPlannerSwitch(null)
+                  void store.updateSession(sessionId, { planner: next, preSwitchCompact: true })
+                },
+              }, t('switchGuard.slimSwitch')),
+              h('button', {
+                type: 'button',
+                className: 'dsho-btn sm',
+                onClick: () => {
+                  const next = pendingPlannerSwitch
+                  setPendingPlannerSwitch(null)
+                  void store.updateSession(sessionId, { planner: next, preSwitchCompact: false })
+                },
+              }, t('switchGuard.forceSwitch')),
+            ),
+          ),
           h(RouteSelector, {
             label: t('executor'),
             value: eff.executor || null,
@@ -2252,6 +2390,19 @@ window.__ModuleLoader__.load({
           h('details', { style: { marginTop: 8 } },
             h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } }, t('drawer.moreOptions')),
             h('div', { style: { marginTop: 8 } },
+              h('div', { className: 'dsho-switch' },
+                h('span', null, t('execMode.title')),
+                h('select', {
+                  className: 'dsho-select',
+                  style: { width: 'auto', minWidth: 138 },
+                  value: eff.executionMode || 'auto',
+                  onChange: (e) => void store.updateSession(sessionId, { executionMode: e.target.value }),
+                },
+                h('option', { value: 'auto' }, t('execMode.auto')),
+                h('option', { value: 'isolated' }, t('execMode.isolated')),
+                h('option', { value: 'inline' }, t('execMode.inline')),
+                ),
+              ),
               h(RouteSelector, {
                 label: t('fallbackExecutor'),
                 value: eff.fallbackExecutor || null,

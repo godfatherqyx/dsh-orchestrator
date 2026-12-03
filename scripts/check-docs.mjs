@@ -49,11 +49,11 @@ for (const doc of ['CONTRIBUTING.md', 'CHANGELOG.md', 'docs/CONFIG.md', 'docs/LI
 
 // 1c. RPC methods & slash commands documented
 const rpcMatches = [...indexJs.matchAll(/direct\('([a-zA-Z0-9_]+)'\)/g)].map((m) => m[1])
-if (rpcMatches.length !== 9) {
-  errors.push(`expected 9 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
+if (rpcMatches.length !== 10) {
+  errors.push(`expected 10 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
 }
 const detailDoc = read('docs/DETAIL.md')
-for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset']) {
+for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset', 'slim']) {
   for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
     if (!text.includes(sub)) errors.push(`${label} is missing slash subcommand \`${sub}\``)
   }

@@ -11,6 +11,7 @@ import {
   attachCatalogPricing,
   calculateOrchestratorSavings,
   calculateStepsCost,
+  estimateSwitchColdCost,
   evaluatePairEconomics,
   extractRuntimeCostsByKey,
 } from './pricing.js'
@@ -289,6 +290,19 @@ export function createOrchestratorRemote({
       const pairEconomics = (snap.effective?.planner && snap.effective?.executor)
         ? evaluatePairEconomics(snap.effective.planner, snap.effective.executor, overrides, runtimeCosts, snap.session?.lastBilledInput || 100000)
         : null
+      if (snap.session?.contextHealth && snap.effective?.planner) {
+        const switchEst = estimateSwitchColdCost(
+          snap.effective.planner,
+          snap.effective.planner,
+          snap.session.contextHealth.billedInput,
+          overrides,
+          runtimeCosts,
+        )
+        if (switchEst) {
+          snap.session.contextHealth.stayWarmStepUsd = switchEst.stayWarmStepUsd
+          snap.session.contextHealth.coldSwitchEstimateUsd = switchEst.coldPrefillUsd
+        }
+      }
       return { ...snap, pairEconomics, storageHealth: buildStorageHealth() }
     }
     const snap = controller.getSnapshot(undefined)
@@ -414,10 +428,40 @@ export function createOrchestratorRemote({
         }
       }
       const agent = getAgent(sessionId)
-      if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
+      let preSwitchCompacted = false
+      let preSwitchCompactQueued = false
+      const plannerModelChanged = Boolean(
+        effectivePatch?.planner
+        && current?.planner
+        && modelKey(current.planner) !== modelKey(effectivePatch.planner),
+      )
+      const wantPreSwitchSlim = patch?.preSwitchCompact !== false
+      const ctxTokens = controller.getSnapshot(sessionId)?.session?.lastBilledInput || 0
+      const canCompact = Boolean(controller.getHostCapabilities?.()?.compaction)
+      if (
+        plannerModelChanged
+        && wantPreSwitchSlim
+        && agent
+        && (patch?.preSwitchCompact === true || ctxTokens >= 100000)
+        && canCompact
+        && typeof controller.compactSessionNow === 'function'
+      ) {
+        const cmpRes = await controller.compactSessionNow(sessionId, agent, {
+          reason: 'pre_switch',
+          targetRoute: effectivePatch.planner,
+        })
+        preSwitchCompacted = Boolean(cmpRes?.compacted)
+        preSwitchCompactQueued = Boolean(cmpRes?.queued)
+      }
+      if (agent && !preSwitchCompactQueued && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
         syncAgentModelForPhase(agent)
       }
-      return { ok: true, ...controller.getSnapshot(sessionId) }
+      return {
+        ok: true,
+        ...(preSwitchCompacted ? { preSwitchCompacted: true } : {}),
+        ...(preSwitchCompactQueued ? { preSwitchCompactQueued: true } : {}),
+        ...controller.getSnapshot(sessionId),
+      }
     })
   }
 
@@ -518,6 +562,24 @@ export function createOrchestratorRemote({
     return res
   }
 
+  function compactSession(sessionId) {
+    if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
+    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    if (typeof controller.compactSessionNow !== 'function') {
+      return Promise.resolve({ ok: false, error: 'Session compaction is not supported by controller.' })
+    }
+    return enqueueMutation(sessionId, async () => {
+      const res = await controller.compactSessionNow(sessionId, getAgent(sessionId), { reason: 'manual' })
+      if (!res?.ok) return res || { ok: false, error: 'Failed to compact session.' }
+      try {
+        await store.flush()
+      } catch (err) {
+        return { ok: false, error: `Failed to persist compaction state: ${err instanceof Error ? err.message : String(err)}` }
+      }
+      return { ...res, ...controller.getSnapshot(sessionId) }
+    })
+  }
+
   return {
     buildImpactAndSessions,
     getCatalog,
@@ -529,5 +591,6 @@ export function createOrchestratorRemote({
     getTelemetry,
     updatePricingOverride,
     stopWorker,
+    compactSession,
   }
 }

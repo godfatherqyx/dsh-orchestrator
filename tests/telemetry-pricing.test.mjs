@@ -5,7 +5,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { fetchModelCatalog } from '../src/catalog.js'
-import { calculateOrchestratorSavings, calculateStepCost, calculateStepsCost, evaluatePairEconomics, resolveModelPricing } from '../src/pricing.js'
+import {
+  calculateOrchestratorSavings,
+  calculateStepCost,
+  calculateStepsCost,
+  estimateSwitchColdCost,
+  evaluatePairEconomics,
+  getLongContextTierThreshold,
+  resolveModelPricing,
+} from '../src/pricing.js'
 import { DEFAULT_MAX_STEPS_PER_SESSION, TelemetryStore, analyzeCacheTelemetry, computeSteadyStateHitRate, extractStepUsage, summarizeSteps } from '../src/telemetry.js'
 
 test('catalog: enriches models via llm.resolveModelInfo() for thinking efforts, contextWindow, and modalities', async () => {
@@ -218,6 +226,7 @@ test('package & RPC contract: index.js REMOTE_METHODS matches client.js and pack
     'getTelemetry',
     'updatePricingOverride',
     'stopWorker',
+    'compactSession',
   ]
   for (const m of expected) {
     assert.ok(idx.includes(`direct('${m}')`), `Missing direct('${m}') in index.js REMOTE_METHODS`)
@@ -303,4 +312,30 @@ test('Option A: Direct/single steps are excluded from counterfactual savings & o
   assert.equal(Number(sv.plannerOnlyUsd.toFixed(2)), 11.90)
   assert.equal(Number(sv.savedUsd.toFixed(2)), 0.90)
   assert.ok(sv.byRoleModel.single['fast/executor'])
+})
+
+test('v0.7.0: per-segment active Planner baseline & tier-cliff / cold-switch helpers', () => {
+  assert.equal(getLongContextTierThreshold('openai', 'gpt-6.2-sol'), 272000)
+  assert.equal(getLongContextTierThreshold('deepseek', 'deepseek-flash'), null)
+
+  const sw = estimateSwitchColdCost(
+    { provider: 'openai', model: 'gpt-6.2-sol' },
+    { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+    200000,
+  )
+  assert.ok(sw && sw.coldPrefillUsd > sw.afterSlimUsd)
+  assert.ok(sw.stayWarmStepUsd != null && sw.stayWarmStepUsd < sw.coldPrefillUsd)
+
+  const overrides = {
+    'expensive/planner': { input: 10, cacheRead: 1, cacheWrite: 12.5, output: 20 },
+    'cheap/planner': { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 2 },
+    'free/executor': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+  }
+  const steps = [
+    extractStepUsage({ ts: 1000, turn: 1, step: 1, role: 'planner', provider: 'expensive', model: 'planner', usage: { inputTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ ts: 2000, turn: 1, step: 2, role: 'executor', provider: 'free', model: 'executor', usage: { inputTokens: 0, cacheReadTokens: 1_000_000, outputTokens: 0 } }),
+    extractStepUsage({ ts: 3000, turn: 2, step: 1, role: 'planner', provider: 'cheap', model: 'planner', usage: { inputTokens: 500_000, outputTokens: 0 } }),
+  ]
+  const sv = calculateOrchestratorSavings(steps, { provider: 'cheap', model: 'planner' }, overrides)
+  assert.ok(sv.savedUsd > 0, `expected positive savedUsd, got ${sv.savedUsd}`)
 })

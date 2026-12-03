@@ -41,6 +41,7 @@ async function main() {
     'getTelemetry',
     'updatePricingOverride',
     'stopWorker',
+    'compactSession',
   ]
   for (const m of expectedRpcs) {
     assert.ok(idx.includes(`direct('${m}')`), `REMOTE_METHODS missing ${m}`)
@@ -216,9 +217,12 @@ async function main() {
     const proto = buildProtocolSection({ effective: store.getEffective('parent-smoke') })
     assert.ok(proto.length < 1800, `protocol length ${proto.length} >= 1800`)
 
+    const cmpSmoke = await remote.compactSession('parent-smoke')
+    assert.equal(cmpSmoke.ok, false) // no live agent attached to parent-smoke in smoke harness
+
     await store.flush()
     await telemetry.flush()
-    console.log(`smoke-host: OK (v${pkg.version}, 9 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry)`)
+    console.log(`smoke-host: OK (v${pkg.version}, 10 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry)`)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

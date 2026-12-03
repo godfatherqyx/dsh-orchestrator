@@ -1,4 +1,4 @@
-# DSH-Orchestrator (v0.6.0)
+# DSH-Orchestrator (v0.7.0)
 
 DSH-Orchestrator brings **Planner ↔ Executor** (inline same-session routing plus optional **Isolated Worker** `spawn` sub-sessions via `ctx.subagents` with `maxDepth: 1` and optional dedicated **Reviewer**) and **quantified cost savings** to DeepSeek Harness (DSH), while preserving the prompt prefix / KV-cache.
 
@@ -16,8 +16,8 @@ DSH-Orchestrator brings **Planner ↔ Executor** (inline same-session routing pl
 - **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor ↔ optional Reviewer per session, or open the per-session Side Panel.
 - **Per-Session Right Sidebar Panel**: click the **Orchestrator** icon in the conversation top-right header (or open via the right sidebar `+` guide / composer popover) to monitor the active session's phase, toggle Direct Executor mode, hand back to Planner, and inspect its plan, verification evidence, cost breakdown, and timeline.
 - **Sidebar Control Center**: **Control Center**, **Impact**, **Sessions & Timeline**, **Models & Pricing** (including per-role × per-model token & cost breakdown tables).
-- **Slash commands**: `/orchestrator status | usage | on | off | mode <auto|inline|isolated> | stop-worker <workerId> | exec [once] | plan | pair <planner> <executor> [--custom] | planner <model> | executor <model> | fallback <model|off> | reviewer <model|planner|off> | set <role> <model> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | failover <N|off> | approve <on|off> | handback | reset`.
-- **Typert RPC methods (9)**: `getCatalog`, `getState`, `updateGlobal`, `updateSession`, `resetSession`, `forceHandback`, `getTelemetry`, `updatePricingOverride`, `stopWorker`.
+- **Slash commands**: `/orchestrator status | usage | on | off | mode <auto|inline|isolated> | stop-worker <workerId> | exec [once] | plan | pair <planner> <executor> [--custom] | planner <model> | executor <model> | fallback <model|off> | reviewer <model|planner|off> | set <role> <model> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | slim | failover <N|off> | approve <on|off> | handback | reset`.
+- **Typert RPC methods (10)**: `getCatalog`, `getState`, `updateGlobal`, `updateSession`, `resetSession`, `forceHandback`, `getTelemetry`, `updatePricingOverride`, `stopWorker`, `compactSession`.
 - Full configuration reference: [CONFIG.md](CONFIG.md). Boundaries and honest limitations: [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Cost model and assumptions (read before trusting the numbers)
@@ -27,7 +27,7 @@ The **Impact** panel compares actual mixed-model spend against a counterfactual 
 - **Actually measured** from DSH step usage (`assistant/message` + billed `assistant/attempt` retries + embedded `stream` usage): per-step input / cache-read / cache-write / output tokens, role (`planner`/`executor`/`reviewer`/`single`), model, `byRoleModel` breakdown, logical `stepCount` vs billed `attemptCount`, per-session switch count (parent and isolated workers are analyzed independently without cross-session interleaving), and `switchUncachedTokens`.
 - **Break-even "100K ctx" badge** (computed on the server) models the **round trip** (Planner → Executor cold prefill + Executor → Planner return prefill with 12% Executor delta, reporting both warm-cache and cold-cache return break-even steps) using a fixed steady-step model (**95% cache hit, 5% uncached input, 600 output tokens** at 100K context, 0.6/0.4 ratio weights). These are illustrative defaults, not your workload.
 - **Prefix-matched prices** (e.g. an unlisted `-variant` falling back to a base key) are flagged `approximate: true` so approximate pricing stays distinguishable from exact rates.
-- **Long-context tiers** are selected per **single step's** billed input, not per request context window.
+- **Per-segment counterfactual baseline**: when the user switches Planner models mid-session, each step is benchmarked against the Planner model active at that point in the session timeline rather than retroactively applying a later model across earlier segments.
 - **Unpriced models** are counted as **$0** in both actual and counterfactual. When any model is unpriced the UI shows a warning; edit rates in **Models & Pricing** for a meaningful ROI.
 - The built-in price table is a convenience snapshot with no guaranteed update date; override any rate from the UI or via `updatePricingOverride`.
 

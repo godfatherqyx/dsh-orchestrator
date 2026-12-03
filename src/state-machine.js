@@ -1,4 +1,5 @@
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
+import { getLongContextTierThreshold } from './pricing.js'
 import {
   HANDBACK_TOOL,
   HANDOFF_TOOL,
@@ -23,6 +24,7 @@ import {
   extractModifiedFilePaths,
   IsolatedWorkerRegistry,
   mapStopReasonToWorkerStatus,
+  normalizeFilePath,
   parseShellFailureFromToolResult,
 } from './workers.js'
 import { isValidSessionId } from './storage.js'
@@ -36,7 +38,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000 }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = 100000 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -50,6 +52,7 @@ export class OrchestratorController {
     this.smartUnverifiedWriteThreshold = smartUnverifiedWriteThreshold
     this.directRepeatFailThreshold = directRepeatFailThreshold
     this.compactTimeoutMs = compactTimeoutMs
+    this.autoIsolatedContextTokens = autoIsolatedContextTokens
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
@@ -80,8 +83,12 @@ export class OrchestratorController {
         hadExecutedInTurn: false,
         turnOutcomeRecorded: false,
         lastBilledInput: 0,
+        lastPlannerStepTs: 0,
+        lastPlannerRouteKey: '',
+        workspaceRoot: '',
         compactedBeforeReturn: false,
         compactedBeforeFinalReview: false,
+        compactedForCliffInTurn: false,
         pendingIdleCompact: null,
         compactingNow: false,
         reviewRoundsInTurn: 0,
@@ -116,6 +123,30 @@ export class OrchestratorController {
       this.runtime.set(sessionId, rt)
     }
     return rt
+  }
+
+  _captureWorkspaceRoot(sessionId, sessionOrAgent) {
+    if (!sessionId || !sessionOrAgent) return ''
+    const cwd = sessionOrAgent?.session?.header?.cwd || sessionOrAgent?.header?.cwd || sessionOrAgent?.cwd
+    if (typeof cwd === 'string' && cwd.trim()) {
+      const rt = this._runtimeFor(sessionId)
+      rt.workspaceRoot = cwd.trim()
+      return rt.workspaceRoot
+    }
+    return this.runtime.get(sessionId)?.workspaceRoot || ''
+  }
+
+  _effectiveCompactThreshold(effective, targetRoute = null) {
+    const base = effective?.compactBeforePlannerTokens || 0
+    if (base <= 0) return 0
+    const route = targetRoute || effective?.planner
+    const cliff = route?.model
+      ? getLongContextTierThreshold(route.provider, route.model, this.store.getPricingOverrides())
+      : null
+    if (cliff && cliff > 0) {
+      return Math.min(base, Math.max(20000, Math.floor(cliff * 0.80)))
+    }
+    return base
   }
 
   bumpConfigGen(sessionId) {
@@ -252,7 +283,8 @@ export class OrchestratorController {
     if (mapped.status === 'failed' || mapped.status === 'stopped') {
       rt.isolatedWorkerHadFailureInTurn = true
     }
-    for (const fp of settled.modifiedFiles) {
+    const settledTurnFiles = settled.turnModifiedFiles || settled.modifiedFiles
+    for (const fp of settledTurnFiles) {
       rt.isolatedWorkerModifiedFiles.add(fp)
     }
     if (settled.verifyStatus === 'failed') {
@@ -348,13 +380,31 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     const session = sessionId ? this.store.getSession(sessionId) : undefined
     const rt = sessionId ? this.runtime.get(sessionId) : undefined
+    const caps = this.getHostCapabilities()
     const modifiedFiles = rt?.modifiedFiles ? [...rt.modifiedFiles] : []
-    const outOfBoundsFiles = computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [])
+    const outOfBoundsFiles = computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [], rt?.workspaceRoot || '')
+    const billedInput = rt?.lastBilledInput || 0
+    const tierCliff = effective?.planner?.model
+      ? getLongContextTierThreshold(effective.planner.provider, effective.planner.model, this.store.getPricingOverrides())
+      : null
+    const plannerAgeSec = rt?.lastPlannerStepTs ? Math.max(0, Math.round((Date.now() - rt.lastPlannerStepTs) / 1000)) : null
+    const contextHealth = session
+      ? {
+          billedInput,
+          plannerWarm: Boolean(rt?.lastPlannerStepTs && (Date.now() - rt.lastPlannerStepTs) < 300000),
+          plannerAgeSec,
+          tierCliffTokens: tierCliff || null,
+          approachingCliff: Boolean(tierCliff && billedInput >= tierCliff * 0.75),
+          recommendSlim: Boolean(billedInput >= 120000),
+          canCompact: Boolean(caps.compaction),
+          autoIsolatedActive: Boolean(caps.subagents && caps.spawnProvider && (effective.executionMode || 'auto') === 'auto' && this.autoIsolatedContextTokens > 0 && billedInput >= this.autoIsolatedContextTokens),
+        }
+      : null
     return {
       global: this.store.getGlobal(),
       effective,
       pricingOverrides: this.store.getPricingOverrides(),
-      hostCapabilities: this.getHostCapabilities(),
+      hostCapabilities: caps,
       session: session
         ? {
             ...session,
@@ -365,7 +415,8 @@ export class OrchestratorController {
             lastExecutorError: rt?.lastExecutorError || null,
             modifiedFiles,
             outOfBoundsFiles,
-            lastBilledInput: rt?.lastBilledInput || 0,
+            lastBilledInput: billedInput,
+            contextHealth,
             workers: this.workers.listForParent(sessionId),
           }
         : null,
@@ -610,6 +661,7 @@ export class OrchestratorController {
     if (this.isSubagentSession(agent)) return
     this._agents.set(sessionId, agent)
     this._runtimeFor(sessionId)
+    this._captureWorkspaceRoot(sessionId, agent)
     const effective = this.store.getEffective(sessionId)
     if (this.isReady(effective)) {
       const state = this.store.ensureSession(sessionId)
@@ -641,6 +693,8 @@ export class OrchestratorController {
     if (message.source?.kind !== 'user') return
     const turnRt = this._runtimeFor(agent.id)
     turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
+    turnRt.compactedForCliffInTurn = false
+    this._captureWorkspaceRoot(agent.id, agent)
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) return
@@ -851,6 +905,8 @@ export class OrchestratorController {
     if (!this.isReady(effective)) return
     const rt = this._runtimeFor(sessionId)
 
+    this._captureWorkspaceRoot(sessionId, session)
+
     if (event.type === 'tool/call') {
       const state = this.store.getSession(sessionId)
       const callId = event.data?.callId ?? event.data?.toolCallId
@@ -863,7 +919,8 @@ export class OrchestratorController {
       } else if (state?.phase === 'executing') {
         const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
         for (const fp of extractModifiedFilePaths(name, rawArgs)) {
-          rt.modifiedFiles.add(fp)
+          const norm = normalizeFilePath(fp, rt.workspaceRoot)
+          if (norm) rt.modifiedFiles.add(norm)
         }
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
@@ -899,6 +956,14 @@ export class OrchestratorController {
       return
     }
     if (event.type === 'assistant/message') {
+      const state = this.store.getSession(sessionId)
+      if (!state || state.phase === 'planning') {
+        rt.lastPlannerStepTs = Date.now()
+        const src = event.data?.message?.source
+        if (src?.provider && src?.model) {
+          rt.lastPlannerRouteKey = `${src.provider}/${src.model}@${src.reasoningEffort || ''}`
+        }
+      }
       const usage = event.data?.usage || event.data?.message?.usage
       if (usage && typeof usage === 'object') {
         const bi = (usage.inputTokens || 0) + (usage.cacheReadTokens || 0) + (usage.cacheWriteTokens || 0)
@@ -1182,7 +1247,7 @@ export class OrchestratorController {
       )
       const modFiles = [...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])]
       const targetFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
-      const outOfBounds = computeOutOfBoundsFiles(modFiles, targetFiles)
+      const outOfBounds = computeOutOfBoundsFiles(modFiles, targetFiles, rt.workspaceRoot)
       const hardRisk = Boolean(
         rt.hadHandbackInTurn
         || rt.toolErrorsInTurn > 0
@@ -1314,7 +1379,7 @@ export class OrchestratorController {
       this.store.scheduleSave()
       const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
       const tgtFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
-      const oobFiles = computeOutOfBoundsFiles(modFiles, tgtFiles)
+      const oobFiles = computeOutOfBoundsFiles(modFiles, tgtFiles, rt.workspaceRoot)
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(fromExecRoute),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
@@ -1384,6 +1449,30 @@ export class OrchestratorController {
         }
       } else {
         this._finalizeTurn(state, rt)
+        const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
+        const canHostCompact = Boolean(compaction && typeof compaction.compactNow === 'function')
+        if (canHostCompact && (effective.compactBeforePlannerTokens || 0) > 0 && !rt.compactedForCliffInTurn) {
+          const tierCliff = effective?.planner?.model
+            ? getLongContextTierThreshold(effective.planner.provider, effective.planner.model, this.store.getPricingOverrides())
+            : null
+          const cliffGuard = tierCliff && tierCliff > 0 ? Math.max(20000, Math.floor(tierCliff * 0.80)) : 0
+          if (cliffGuard > 0 && rt.lastBilledInput >= cliffGuard) {
+            rt.compactedForCliffInTurn = true
+            rt.pendingIdleCompact = {
+              tokens: rt.lastBilledInput,
+              enterFinalReview: false,
+              useDedicatedReviewer: false,
+              executorRoute: effective.executor,
+              targetRoute: effective.planner,
+              selectExecutorFirst: true,
+              reason: 'cliff_compact',
+              cliffTokens: tierCliff,
+              turnSeq: rt.userTurnSeq || 0,
+              configGen: rt.configGen || 0,
+              expectedPhase: state.phase,
+            }
+          }
+        }
         this.store.scheduleSave()
       }
       return
@@ -1391,24 +1480,22 @@ export class OrchestratorController {
 
     const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
     const canHostCompact = Boolean(compaction && typeof compaction.compactNow === 'function')
-    const compactThreshold = effective.compactBeforePlannerTokens || 0
-    const shouldCompact = Boolean(canHostCompact && compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold)
     const withinReviewCap = (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
     const targetOk = useDedicatedReviewer || plannerAvailable
     const willReview = Boolean(shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk)
+    const compactTarget = willReview ? (useDedicatedReviewer ? reviewerRoute : effective.planner) : effective.planner
+    const compactThreshold = this._effectiveCompactThreshold(effective, compactTarget)
+    const shouldCompact = Boolean(canHostCompact && compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold)
 
     if (shouldCompact) {
       rt.compactedBeforeReturn = true
       const currentExec = rt.activeExecutorRoute || effective.executor
-      const targetRoute = willReview ? (useDedicatedReviewer ? reviewerRoute : effective.planner) : effective.planner
       rt.pendingIdleCompact = {
         tokens: rt.lastBilledInput,
         enterFinalReview: willReview,
         useDedicatedReviewer,
         executorRoute: currentExec,
-        targetRoute,
-        planSummary: state.activePlanSummary,
-        verification: { ...rt.verifyEvidence },
+        targetRoute: compactTarget,
         turnSeq: rt.userTurnSeq || 0,
         configGen: rt.configGen || 0,
         expectedPhase: willReview ? state.phase : 'planning',
@@ -1467,6 +1554,9 @@ export class OrchestratorController {
     const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
     let compactResult = null
     if (compaction && typeof compaction.compactNow === 'function') {
+      if (job.selectExecutorFirst && job.executorRoute && validateRouteAvailable(this.llm, job.executorRoute).ok) {
+        this._trySelectModel(agent, job.executorRoute)
+      }
       const ac = new AbortController()
       let timer
       const timeoutPromise = new Promise((_, reject) => {
@@ -1508,11 +1598,17 @@ export class OrchestratorController {
       const savedK = compactResult.shadowedTokenCount
         ? Math.round(compactResult.shadowedTokenCount / 1000)
         : Math.round((job.tokens || 0) / 1000)
+      const histType = job.reason === 'cliff_compact'
+        ? 'cliff_compact'
+        : (job.reason === 'pre_switch' ? 'pre_switch_compact' : (job.reason === 'manual' ? 'manual_compact' : 'pre_return_compact'))
+      const summary = job.reason === 'cliff_compact'
+        ? `Auto-slimmed ~${savedK}K before ${Math.round((job.cliffTokens || 0) / 1000)}K price cliff`
+        : `Compacted ~${savedK}K via host compaction before ${formatRoute(job.targetRoute || effective.planner)}`
       this.store.pushHistory(sessionId, {
-        type: 'pre_return_compact',
+        type: histType,
         fromModel: formatRoute(job.executorRoute),
         toModel: formatRoute(job.executorRoute),
-        summary: `Compacted ~${savedK}K via host compaction before ${formatRoute(job.targetRoute)}`,
+        summary,
       })
       rt.lastBilledInput = 0
     }
@@ -1567,10 +1663,94 @@ export class OrchestratorController {
       return
     }
 
-    if (state.phase === 'planning') {
+    if (job.targetRoute) {
+      this._trySelectModel(agent, job.targetRoute)
+    } else if (state.phase === 'planning') {
       this._trySelectModel(agent, effective.planner)
     }
     this.store.scheduleSave()
+  }
+
+  /**
+   * Immediately slim/compact conversation history on the cheap Executor model
+   * (or queue on idle if the agent is currently running), then restore `targetRoute`.
+   */
+  async compactSessionNow(sessionId, agent, { reason = 'manual', targetRoute = null } = {}) {
+    if (!sessionId || !isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
+    const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
+    if (!compaction || typeof compaction.compactNow !== 'function') {
+      return { ok: false, error: 'Host compaction is unavailable.' }
+    }
+    if (!agent) return { ok: false, error: 'No active session agent.' }
+    this._captureWorkspaceRoot(sessionId, agent)
+    const rt = this._runtimeFor(sessionId)
+    if (rt.compactingNow) return { ok: true, alreadyCompacting: true }
+
+    const effective = this.store.getEffective(sessionId)
+    const state = this.store.getSession(sessionId)
+    const restoreRoute = targetRoute || (state?.phase === 'direct'
+      ? effective.executor
+      : (state?.phase === 'executing'
+        ? (rt.activeExecutorRoute || effective.executor)
+        : (state?.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner)))
+
+    if (agent.status && agent.status !== 'idle') {
+      rt.pendingIdleCompact = {
+        tokens: rt.lastBilledInput || 0,
+        enterFinalReview: false,
+        useDedicatedReviewer: false,
+        executorRoute: effective.executor,
+        targetRoute: restoreRoute,
+        selectExecutorFirst: true,
+        reason,
+        turnSeq: rt.userTurnSeq || 0,
+        configGen: rt.configGen || 0,
+        expectedPhase: state?.phase || 'planning',
+      }
+      return { ok: true, queued: true }
+    }
+
+    rt.compactingNow = true
+    const switchedToExec = Boolean(effective.executor && validateRouteAvailable(this.llm, effective.executor).ok && this._trySelectModel(agent, effective.executor).ok)
+    const ac = new AbortController()
+    let timer
+    let compactResult = null
+    try {
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          ac.abort()
+          reject(new Error(`Compaction timed out after ${this.compactTimeoutMs}ms`))
+        }, this.compactTimeoutMs)
+      })
+      compactResult = await Promise.race([
+        Promise.resolve(compaction.compactNow(agent, ac.signal)),
+        timeoutPromise,
+      ])
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    } finally {
+      clearTimeout(timer)
+      rt.compactingNow = false
+      if (restoreRoute && (switchedToExec || targetRoute)) {
+        this._trySelectModel(agent, restoreRoute)
+      }
+    }
+
+    const savedTokens = compactResult?.shadowedTokenCount || rt.lastBilledInput || 0
+    const savedK = Math.round(savedTokens / 1000)
+    const histType = reason === 'pre_switch' ? 'pre_switch_compact' : 'manual_compact'
+    const summary = reason === 'pre_switch'
+      ? `Slimmed ~${savedK}K before switching Planner to ${formatRoute(restoreRoute)}`
+      : `Slimmed ~${savedK}K via cheap Executor`
+    this.store.pushHistory(sessionId, {
+      type: histType,
+      fromModel: formatRoute(effective.executor || restoreRoute),
+      toModel: formatRoute(restoreRoute),
+      summary,
+    })
+    rt.lastBilledInput = 0
+    this.store.scheduleSave()
+    return { ok: true, compacted: true, savedTokens }
   }
 
   /**
@@ -1750,13 +1930,22 @@ export class OrchestratorController {
     const rawReview = typeof args?.review === 'string' ? args.review.trim().toLowerCase() : 'auto'
     const normReview = rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto'
 
+    this._captureWorkspaceRoot(sessionId, agent)
     const policyMode = effective.executionMode || 'auto'
     const reqMode = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : ''
     const resumeWorkerId = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
+    const autoHighContext = Boolean(
+      policyMode === 'auto'
+      && reqMode !== 'inline'
+      && !resumeWorkerId
+      && this.autoIsolatedContextTokens > 0
+      && (rt.lastBilledInput || 0) >= this.autoIsolatedContextTokens,
+    )
     const wantIsolated = Boolean(
       resumeWorkerId
       || policyMode === 'isolated'
-      || (policyMode === 'auto' && reqMode === 'isolated'),
+      || (policyMode === 'auto' && reqMode === 'isolated')
+      || autoHighContext,
     )
     let fallbackReason = ''
 
@@ -1800,7 +1989,7 @@ export class OrchestratorController {
             }
           }
           const effectiveTargets = normFiles.length > 0 ? normFiles : (existing.targetFiles || [])
-          const resumeOverlaps = this.workers.findOverlaps(sessionId, effectiveTargets)
+          const resumeOverlaps = this.workers.findOverlaps(sessionId, effectiveTargets, rt.workspaceRoot)
           if (resumeOverlaps.length > 0) {
             return {
               handedOff: false,
@@ -1826,6 +2015,7 @@ export class OrchestratorController {
           }
           this.workers.markResumed(resumeWorkerId, {
             summary,
+            ...(rt.workspaceRoot ? { workspaceRoot: rt.workspaceRoot } : {}),
             ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
             ...(normVerify ? { verifyCommand: normVerify } : {}),
           })
@@ -1873,7 +2063,7 @@ export class OrchestratorController {
             error: `Max parallel Isolated Workers (${maxWorkers}) already running. Wait for completion or use mode: "inline".`,
           }
         }
-        const overlaps = this.workers.findOverlaps(sessionId, normFiles)
+        const overlaps = this.workers.findOverlaps(sessionId, normFiles, rt.workspaceRoot)
         if (overlaps.length > 0) {
           return {
             handedOff: false,
@@ -1920,6 +2110,7 @@ export class OrchestratorController {
           name: workerName,
           summary,
           executor: formatRoute(effective.executor),
+          workspaceRoot: rt.workspaceRoot,
           targetFiles: normFiles,
           verifyCommand: normVerify,
         })

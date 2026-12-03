@@ -13,7 +13,7 @@ import { createOrchestratorRemote } from '../src/remote.js'
 
 const REMOTE_METHODS = [
   'getCatalog', 'getState', 'getTelemetry', 'updateGlobal', 'updateSession',
-  'resetSession', 'forceHandback', 'updatePricingOverride', 'stopWorker',
+  'resetSession', 'forceHandback', 'updatePricingOverride', 'stopWorker', 'compactSession',
 ]
 
 test('static import scan: every identifier used in index.js is imported or declared', async () => {

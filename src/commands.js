@@ -36,6 +36,11 @@ function renderStatus(controller, sessionId) {
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
   ]
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
+  if (s?.lastBilledInput > 0) {
+    const ch = s.contextHealth
+    const cliffNote = ch?.approachingCliff ? ` (approaching ${Math.round(ch.tierCliffTokens / 1000)}K price cliff; run /orchestrator slim)` : ''
+    lines.push(`- Context: ~${Math.round(s.lastBilledInput / 1000)}K${cliffNote}`)
+  }
   if (workers.length > 0) lines.push(`- Workers: ${runningWorkers} running / ${workers.length} total`)
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
@@ -64,6 +69,7 @@ function renderHelp() {
     '  review <N|off>                     Review after every N executor steps',
     '  final-review <smart|always|off>   Control final review when Executor finishes',
     '  compact <120k|off>                 Compact on Executor before Planner when context >= threshold',
+    '  slim                               Immediately slim long chat history via cheap Executor',
     '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
     '  handback                           Return control to Planner now',
@@ -433,6 +439,27 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Execution mode set to ${val}.` }
+  }
+
+  if (sub === 'slim' || (sub === 'compact' && (tokens[1] || '').toLowerCase() === 'now')) {
+    if (typeof controller.compactSessionNow !== 'function') {
+      return { kind: 'error', text: 'Host compaction is unavailable.' }
+    }
+    const res = await controller.compactSessionNow(sessionId, agent, { reason: 'manual' })
+    if (!res?.ok) return { kind: 'error', text: res?.error || 'Failed to slim session history.' }
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    if (res.queued) {
+      return { kind: 'success', text: 'Queued history slimming on cheap Executor right after this turn.' }
+    }
+    if (res.alreadyCompacting) {
+      return { kind: 'info', text: 'History slimming is already in progress.' }
+    }
+    const savedK = Math.round((res.savedTokens || 0) / 1000)
+    return {
+      kind: 'success',
+      text: savedK > 0 ? `Slimmed ~${savedK}K tokens via cheap Executor.` : 'Slimmed session history via cheap Executor.',
+    }
   }
 
   if (sub === 'stop-worker') {

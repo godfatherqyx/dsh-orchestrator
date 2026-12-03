@@ -115,7 +115,7 @@ function makeState() {
       actualUsd: 0.2,
       savedUsd: 0.1,
       savedPct: 0.3,
-      switchTaxUsd: 0.01,
+      switchTaxUsd: 2.5,
       byRole: { planner: 0.1, executor: 0.05, reviewer: 0.05 },
       byRoleModel: {
         planner: { 'openai/gpt-x': { usd: 0.1 } },
@@ -141,7 +141,7 @@ function makeState() {
       sessionCount: 1, pricedSessionCount: 1,
       summary: session.telemetry,
       overallHitRate: 0.9, sameModelSteadyHitRate: 0.95, executorSteadyHitRate: 0.96,
-      switchCount: 1, switchHitRate: 0, switchUncachedTokens: 42000, switchTaxUsd: 0.01,
+      switchCount: 1, switchHitRate: 0, switchUncachedTokens: 42000, switchTaxUsd: 2.5,
       completedTurns: 1, firstPassTurns: 1, firstPassRate: 1, autoFailoverCount: 0,
       lowFirstPassWarning: false, stepOffloadRate: 0.5,
       actualUsd: 0.2, actualByRole: { planner: 0.1, executor: 0.05, reviewer: 0.05 },

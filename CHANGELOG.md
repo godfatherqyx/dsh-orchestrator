@@ -2,6 +2,20 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.7.0 — Zero-friction cost guardrails, out-of-bounds fixes & beginner UX
+
+- **Out-of-bounds false-positive fixes**:
+  - Captured session `cwd` as `workspaceRoot` and passed it into `computeOutOfBoundsFiles`, `findOverlappingTargets`, and tool-call path normalization so relative `targetFiles` and absolute `file_path` arguments match cleanly without false alarms.
+  - Added per-activation `turnModifiedFiles` tracking in `IsolatedWorkerRegistry`; `resumeWorkerId` clears `turnModifiedFiles` on each rework wave so narrowed `targetFiles` no longer flag earlier waves' legitimate edits as out-of-bounds.
+- **Silent beginner cost guardrails**:
+  - **Long-context tier cliff guard**: automatically clamps idle compaction threshold to 80% of a model's long-context pricing tier (e.g. `272K` / `200K`) and runs cheap-Executor compaction before expensive Planner steps cross the 2× pricing cliff (`cliff_compact`).
+  - **Context-aware Auto → Isolated upgrade**: in `executionMode: 'auto'`, handoffs at `>= 100K` context automatically prefer clean `Isolated Workers` (`spawn`) when available (gracefully falling back to `inline` if unavailable).
+  - **Auto-slim before mid-chat Planner switch**: `updateSession` automatically runs `compactSessionNow()` on the cheap Executor before switching to a new Planner when context is `>= 100K` (unless `preSwitchCompact: false`).
+  - **One-click history slimming**: added `compactSession` RPC (10th Typert method), `controller.compactSessionNow()`, and `/orchestrator slim` command.
+- **Per-segment counterfactual savings & beginner-friendly UI**:
+  - Upgraded `calculateOrchestratorSavings` to anchor each step against the active Planner model at that point in the session timeline instead of retroactively repricing historical expensive-Planner steps at a cheaper model selected later.
+  - Added plain-language 3-button intent row (`🧠 Orchestrated` / `⚡ Quick Fix (1×)` / `🚀 Fast Direct`), one-click **Slim History** banner, pre-switch cold-prefill guard card (`Use Quick Fix` / `Slim & Switch` / `Switch Anyway`), and plain-language **Savings Tip** banner in Impact & Sessions.
+
 ## 0.6.0 — Host-contract fixes, guard overhaul, telemetry & UI hardening
 
 - **Host-contract & Isolated Worker fixes**:

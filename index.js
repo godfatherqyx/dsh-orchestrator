@@ -100,6 +100,10 @@ export default class OrchestratorService extends Service {
   async stopWorker(sessionId, workerId) {
     return this.remote.stopWorker(sessionId, workerId)
   }
+
+  async compactSession(sessionId) {
+    return this.remote.compactSession(sessionId)
+  }
 }
 
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -117,6 +121,7 @@ Object.defineProperty(OrchestratorService.prototype, REMOTE_METHODS, {
       direct('getTelemetry'),
       direct('updatePricingOverride'),
       direct('stopWorker'),
+      direct('compactSession'),
     ]),
   }),
   enumerable: false,

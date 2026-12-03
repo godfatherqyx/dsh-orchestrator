@@ -578,6 +578,67 @@ export function extractRuntimeCostsByKey(catalog) {
   return out
 }
 
+/** Return the lowest long-context tier cliff threshold (tokens) for a model, or null if flat-priced. */
+export function getLongContextTierThreshold(provider, model, overrides = {}, runtimeCost = null) {
+  const p = resolveModelPricing(provider, model, overrides, runtimeCost)
+  if (!p || !p.matched || !Array.isArray(p.tiers) || p.tiers.length === 0) return null
+  let lowest = Infinity
+  for (const t of p.tiers) {
+    if (typeof t?.inputTokensAbove === 'number' && t.inputTokensAbove > 0 && t.inputTokensAbove < lowest) {
+      lowest = t.inputTokensAbove
+    }
+  }
+  return Number.isFinite(lowest) ? lowest : null
+}
+
+/** Estimate cold-prefill cost of switching to a new Planner at `contextTokens` vs staying warm or slimming first. */
+export function estimateSwitchColdCost(currentPlannerRoute, newPlannerRoute, contextTokens, overrides = {}, runtimeCostsByKey = {}) {
+  const ctx = typeof contextTokens === 'number' && contextTokens > 0 ? contextTokens : 0
+  if (!ctx) return null
+  const np = String(newPlannerRoute?.provider || '').trim()
+  const nm = String(newPlannerRoute?.model || '').trim()
+  const nKey = np && nm ? `${np}/${nm}` : nm
+  const newPricing = nKey ? resolveModelPricing(np, nm, overrides, runtimeCostsByKey[nKey] || null) : null
+  if (!newPricing || !newPricing.matched) return null
+
+  const cp = String(currentPlannerRoute?.provider || '').trim()
+  const cm = String(currentPlannerRoute?.model || '').trim()
+  const cKey = cp && cm ? `${cp}/${cm}` : cm
+  const curPricing = cKey ? resolveModelPricing(cp, cm, overrides, runtimeCostsByKey[cKey] || null) : null
+
+  const coldPrefillUsd = calculateStepCost({
+    uncachedInput: ctx,
+    cacheRead: 0,
+    cacheWrite: 0,
+    billedInput: ctx,
+    output: 500,
+  }, newPricing)
+  const stayWarmStepUsd = curPricing && curPricing.matched
+    ? calculateStepCost({
+      uncachedInput: Math.round(ctx * 0.05),
+      cacheRead: Math.round(ctx * 0.95),
+      cacheWrite: 0,
+      billedInput: ctx,
+      output: 500,
+    }, curPricing)
+    : null
+  const slimCtx = Math.min(ctx, 25000)
+  const afterSlimUsd = calculateStepCost({
+    uncachedInput: slimCtx,
+    cacheRead: 0,
+    cacheWrite: 0,
+    billedInput: slimCtx,
+    output: 500,
+  }, newPricing)
+  return {
+    contextTokens: ctx,
+    coldPrefillUsd,
+    stayWarmStepUsd,
+    afterSlimUsd,
+    slimSavingsUsd: Math.max(0, coldPrefillUsd - afterSlimUsd),
+  }
+}
+
 /**
  * Quantify Orchestrator ROI for a session's recorded steps (or an array of per-session
  * step lists so independent worker caches are never interleaved) by comparing actual cost
@@ -596,11 +657,23 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
   const pProv = String(plannerRoute?.provider || '').trim()
   const pModel = String(plannerRoute?.model || '').trim()
   const pKey = pProv && pModel ? `${pProv}/${pModel}` : pModel
-  const plannerPricing = pKey
+  const fallbackPlannerPricing = pKey
     ? resolveModelPricing(pProv, pModel, overrides, runtimeCostsByKey[pKey] || null)
     : null
 
-  if (orchSteps.length === 0 || !plannerPricing || !plannerPricing.matched) {
+  const plannerTimeline = []
+  for (const s of orchSteps) {
+    if (s?.role !== 'planner') continue
+    const sp = String(s?.provider || '').trim()
+    const sm = String(s?.model || '').trim()
+    const sk = sp && sm ? `${sp}/${sm}` : (sm || sp || '')
+    const pr = sk ? resolveModelPricing(sp, sm, overrides, runtimeCostsByKey[sk] || null) : null
+    if (pr && pr.matched) plannerTimeline.push({ ts: s?.ts || 0, pricing: pr })
+  }
+  plannerTimeline.sort((a, b) => a.ts - b.ts)
+
+  const hasAnyPlannerPricing = Boolean((fallbackPlannerPricing && fallbackPlannerPricing.matched) || plannerTimeline.length > 0)
+  if (orchSteps.length === 0 || !hasAnyPlannerPricing) {
     return {
       actualUsd: orchActual.totalUsd,
       singleUsd,
@@ -640,6 +713,22 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
   const steadyHit = sameBilled > 0 ? Math.min(0.98, Math.max(0, sameRead / sameBilled)) : 0.90
   const steadyWriteRatio = sameBilled > 0 ? Math.min(Math.max(0, 1 - steadyHit), Math.max(0, sameCacheWrite / sameBilled)) : 0
 
+  const resolveCounterfactualPlannerPricing = (step) => {
+    if (step?.role === 'planner') {
+      const sp = String(step?.provider || '').trim()
+      const sm = String(step?.model || '').trim()
+      const sk = sp && sm ? `${sp}/${sm}` : (sm || sp || '')
+      const own = sk ? resolveModelPricing(sp, sm, overrides, runtimeCostsByKey[sk] || null) : null
+      if (own && own.matched) return own
+    }
+    const ts = step?.ts || 0
+    for (let i = plannerTimeline.length - 1; i >= 0; i -= 1) {
+      if (plannerTimeline[i].ts <= ts) return plannerTimeline[i].pricing
+    }
+    if (fallbackPlannerPricing && fallbackPlannerPricing.matched) return fallbackPlannerPricing
+    return plannerTimeline[0]?.pricing || null
+  }
+
   let plannerOnlyUsd = 0
   let switchTaxUsd = 0
   for (const group of sessionGroups) {
@@ -654,6 +743,7 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
       const prevRouteKey = stepRouteKeyForPricing(prev)
       const hasBothKeys = Boolean(curRouteKey && prevRouteKey)
       const isSwitch = i > 0 && (hasBothKeys ? curRouteKey !== prevRouteKey : Boolean(s?.role && prev?.role && s.role !== prev.role))
+      const stepPlannerPricing = resolveCounterfactualPlannerPricing(s)
 
       const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
       const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
@@ -669,14 +759,14 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
           billedInput: bi,
           output: numOr(s?.output, 0),
         }
-        plannerOnlyUsd += calculateStepCost(cfStep, plannerPricing)
+        plannerOnlyUsd += calculateStepCost(cfStep, stepPlannerPricing)
 
         const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
         const actualStepUsd = calculateStepCost(s, actualStepPricing)
         const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
         switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
       } else {
-        plannerOnlyUsd += calculateStepCost(s, plannerPricing)
+        plannerOnlyUsd += calculateStepCost(s, stepPlannerPricing)
       }
     }
   }

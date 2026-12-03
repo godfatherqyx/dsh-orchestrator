@@ -164,7 +164,12 @@ export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], ver
     plan || '(No plan text provided)',
   ]
   if (Array.isArray(targetFiles) && targetFiles.length > 0) {
-    parts.push('', '## Target Files (stay within scope)', ...targetFiles.map((f) => `- ${f}`))
+    parts.push(
+      '',
+      '## Target Files (stay within scope)',
+      ...targetFiles.map((f) => `- ${f}`),
+      '- Do not create stray helper scripts outside Target Files (use inline commands or /tmp if temporary scratch is needed).',
+    )
   }
   if (verifyCommand) {
     parts.push('', '## Verification Command (must run and report exact outcome)', `\`${verifyCommand}\``)
@@ -222,13 +227,15 @@ export class IsolatedWorkerRegistry {
       map = new Map()
       this.byParent.set(parentSessionId, map)
     }
-    const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f)).filter(Boolean) : []
+    const workspaceRoot = typeof record.workspaceRoot === 'string' ? record.workspaceRoot.trim() : ''
+    const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f, workspaceRoot)).filter(Boolean) : []
     const verifyCmd = typeof record.verifyCommand === 'string' ? record.verifyCommand.trim() : ''
     const entry = {
       workerId: record.workerId,
       name: record.name || record.workerId,
       summary: record.summary || 'Isolated task',
       executor: record.executor || '',
+      workspaceRoot,
       status: record.status || 'running',
       settled: false,
       startedAt: record.startedAt || Date.now(),
@@ -239,6 +246,7 @@ export class IsolatedWorkerRegistry {
       reworkCount: 0,
       targetFiles,
       modifiedFiles: new Set(),
+      turnModifiedFiles: new Set(),
       toolOutcomes: new Map(),
       verifyCommand: verifyCmd,
       requiredSubcommands: verifyCmd ? extractVerifySubcommands(verifyCmd) : [],
@@ -280,9 +288,13 @@ export class IsolatedWorkerRegistry {
     w.reworkCount += 1
     w.lastError = null
     w.stopReason = null
+    w.turnModifiedFiles.clear()
+    if (typeof patch.workspaceRoot === 'string' && patch.workspaceRoot.trim()) {
+      w.workspaceRoot = patch.workspaceRoot.trim()
+    }
     if (patch.summary) w.summary = patch.summary
     if (Array.isArray(patch.targetFiles) && patch.targetFiles.length > 0) {
-      w.targetFiles = patch.targetFiles.map((f) => normalizeFilePath(f)).filter(Boolean)
+      w.targetFiles = patch.targetFiles.map((f) => normalizeFilePath(f, w.workspaceRoot)).filter(Boolean)
     }
     if (typeof patch.verifyCommand === 'string') {
       const nextVerify = patch.verifyCommand.trim()
@@ -323,7 +335,10 @@ export class IsolatedWorkerRegistry {
       const rawArgs = event.data?.arguments ?? event.data?.args
       const callId = event.data?.callId ?? event.data?.toolCallId
       for (const fp of extractModifiedFilePaths(name, rawArgs)) {
-        w.modifiedFiles.add(fp)
+        const norm = normalizeFilePath(fp, w.workspaceRoot)
+        if (!norm) continue
+        w.modifiedFiles.add(norm)
+        w.turnModifiedFiles.add(norm)
       }
       if (callId && SHELL_TOOLS.has(name) && w.verifyCommand) {
         const cmd = extractShellCommand(rawArgs).trim()
@@ -416,6 +431,7 @@ export class IsolatedWorkerRegistry {
     return [...map.values()]
       .map((w) => {
         const modifiedFiles = [...w.modifiedFiles]
+        const turnModifiedFiles = [...w.turnModifiedFiles]
         return {
           workerId: w.workerId,
           name: w.name,
@@ -431,7 +447,7 @@ export class IsolatedWorkerRegistry {
           reworkCount: w.reworkCount,
           targetFiles: w.targetFiles.slice(),
           modifiedFiles,
-          outOfBoundsFiles: computeOutOfBoundsFiles(modifiedFiles, w.targetFiles),
+          outOfBoundsFiles: computeOutOfBoundsFiles(turnModifiedFiles, w.targetFiles, w.workspaceRoot),
           verifyCommand: w.verifyCommand,
           verifyStatus: w.verifyStatus,
           lastError: w.lastError,
