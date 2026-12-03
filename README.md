@@ -9,15 +9,16 @@
 <h1 align="center">DSH-Orchestrator</h1>
 
 <p align="center">
-  将双阶段 <strong>Planner ↔ Executor</strong>（及可选独立 <strong>Reviewer</strong>）模型编排原生带入 DeepSeek Harness (DSH)：<br/>
-  用顶级推理模型做只读规划，用高性价比快速模型完成执行与验证，可选严谨终审模型把关，单会话无缝交接并量化节省成本。
+  将双阶段 <strong>Planner ↔ Executor</strong>（支持同会话 <strong>Inline</strong> 与隔离并发 <strong>Isolated Workers</strong>）、可选备用 <strong>Fallback Executor</strong> 与独立 <strong>Reviewer</strong> 原生带入 DeepSeek Harness (DSH)：<br/>
+  用顶级推理模型做只读规划，用高性价比快速模型落地与验证，兼顾 KV-Cache 保护与量化成本节省。
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.5.1-f59e0b?style=flat-square" alt="Version 0.5.1" />
+  <img src="https://img.shields.io/badge/Version-0.6.0-f59e0b?style=flat-square" alt="Version 0.6.0" />
+  <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 ---
@@ -26,27 +27,31 @@
 
 在真实编码任务中，全程使用昂贵的旗舰推理模型既慢又贵；而全程使用轻量模型又容易在架构设计、边界条件与多文件重构中迷失方向。
 
-**DSH-Orchestrator** 在同一个 DSH 会话内自动完成**职责分离与动态路由**：
+**DSH-Orchestrator** 在同一个 DSH 会话内自动完成**职责分离、并行派发与动态路由**，同时支持**同会话 Inline 接力**与**隔离并发 Isolated Workers**（`spawn`，最多并行 3 路，零主会话切模税，支持 `resumeWorkerId` 复用热缓存返工）：
 
-| 阶段 | 角色定位 | 权限与能力 | 典型模型搭配 |
+| 阶段 / 角色 | 角色定位 | 权限与能力 | 典型模型搭配 |
 | :--- | :--- | :--- | :--- |
-| **Planning** | 旗舰规划者 | 启用只读工具守卫，专注读码调研、制定结构化方案与交接契约 | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
-| **Execution** | 高速经济执行者 | 解锁全部文件编辑、终端与构建测试工具，按步落地并跑通验证 | DeepSeek Flash / Qwen Coder / Gemini Flash |
-| **Final Review（可选独立 Reviewer）** | 严谨代码审查者 | 默认沿用 Planner；也可单独指定 Reviewer（如 GPT 系列）在只读 `reviewing` 阶段核查 `git diff` 与验收证据，发现明确缺陷直接交回 Executor 修复（每轮最多 2 次复审） | 沿用 Planner 或 GPT Codex / Claude Opus |
+| **Planning** | 旗舰规划者 | 启用结构化白名单只读守卫（命令解包、管道拦截与不可解析参数 Fail-Closed），专注读码调研、制定结构化方案与交接契约 | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
+| **Execution（`Inline` / `Isolated Workers`）** | 高速经济执行者 | **Inline** 在同会话解锁全工具按步落地；**Isolated** 通过 `spawn` 派发独立干净 Worker 并发执行，零主会话 Planner 切模税，带 `targetFiles` 冲突护栏与 `resumeWorkerId` 热缓存返工 | DeepSeek Flash / Qwen Coder / Gemini Flash |
+| **Fallback Executor（可选备用执行者）** | 故障无缝接替 | 主 Executor 遭遇 429 限流或上游报错时自动切换续跑，并支持执行中途平滑换模恢复 | 同档位备用快速模型 |
+| **Final Review（可选独立 Reviewer）** | 严谨代码审查者 | 默认沿用 Planner，也可单独指定 Reviewer 在只读 `reviewing` 阶段核查 `git diff`、越界写入与真实前台 Bash 退出码（`tools/post-execute`）；Planner 自审与独立 Reviewer 均受 `maxFinalReviewRounds`（默认 2 轮）上限约束 | 沿用 Planner 或 GPT Codex / Claude Opus |
 | **Handback & Checkpoint** | 自动回退与检查点 | 遇到 `Re-plan if:`、连续工具报错熔断或每 N 步自动切回 Planner 复核 | 自动状态机 + 工具拦截 |
 
 ### 工作流架构
 
 ```mermaid
 flowchart LR
-    U["用户发起请求"] --> P["Planner 阶段（只读守卫）"]
-    P -->|"orchestrator_handoff_to_executor"| E["Executor 阶段（全工具解锁）"]
-    E -->|"阻塞/熔断: handback / failover"| P
-    E -->|"高上下文预压缩 (compact)"| E
-    E -->|"每 N 步检查点"| P
-    E -->|"完成 + Final Review"| R["Final Review (Planner 或独立 Reviewer，只读)"]
+    U["用户发起请求"] --> P["Planner（只读守卫）"]
+    P -->|"Inline 交接"| E["Inline Executor（同会话解锁）"]
+    P -->|"Isolated 派发 (spawn)"| W["Isolated Workers（隔离并发，零切模税）"]
+    E -->|"429 / 错误自动切换"| F["Fallback Executor"]
+    F --> E
+    E -->|"阻塞 / 熔断 / 每 N 步"| P
+    E -->|"高上下文空闲压缩 (compactNow)"| R["Final Review（Planner / 独立 Reviewer，只读）"]
+    W -->|"完成并回传摘要"| R
     R -->|"通过"| D["Done"]
-    R -->|"发现明确缺陷 (handoff, 最多 2 轮)"| E
+    R -->|"发现明确缺陷（最多 2 轮）"| E
+    R -->|"resumeWorkerId 热缓存返工"| W
 ```
 
 ---
@@ -59,10 +64,11 @@ flowchart LR
   <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
 </p>
 
-- **双模型 / 可选独立终审模型、思考强度与价差回本测算**：分别为 **Planner**、**Executor** 以及可选的 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，并实时计算当前配对的**价差倍数与 100K 上下文回本步数**（价差 `<3×` 时自动给出按量 API 收益预警）。
-- **底部输入框快捷弹窗 & 会话右侧边栏**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可切换开启状态、模型组合与思考强度；点击会话右上角顶栏 **Orchestrator 图标**、右侧栏 `+` 引导页或弹窗底部「侧边面板」，还可在右侧停靠/浮窗中实时查看当前会话的编排阶段、直连切换、交接计划、单会话成本明细与时间线。
+- **三步新手引导、一键场景预设与执行模式卡片**：首次打开提供 3 步引导与「一键套用推荐组合」，内置 3 套场景预设（`日常省钱均衡（推荐）` / `大工程多波次重构` / `高可靠严审模式`）、`Auto / Inline / Isolated` 执行模式卡片（含 `maxParallelWorkers`），以及实时**宿主能力健康条**（检测 `ctx.compaction` 空闲压缩与 `ctx.subagents` + `spawn` 隔离 Worker 可用性）与存储健康告警（损坏文件自动备份提示 / 新版本拒覆写保护）。
+- **四角色路由、思考强度与往返回本测算**：分别为 **Planner**、**Executor**、可选 **Fallback Executor** 与可选 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，由服务端权威计算**价差倍数与往返回本步数**（同时呈现热返回与冷返回回本步数，价差 `<3×` 时自动给出按量 API 收益预警）。
+- **底部输入框快捷弹窗 & 会话右侧边栏**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可切换开启状态、模型组合与思考强度；点击会话右上角顶栏 **Orchestrator 图标**、右侧栏 `+` 引导页或弹窗底部「侧边面板」，即可在右侧停靠/浮窗中查看下轮预测（Next-turn forecast）、`200K+` 切模税提醒、实时 **Isolated Worker 卡片**（状态、已改文件、一键停止）、直连切换、交接计划、单会话成本明细与时间线。
 - **同会话直连模式（Direct Executor）**：日常在同一会话里穿插简单修改或问答时，可通过 `/orchestrator exec`（常驻）或 `/orchestrator exec once`（仅下一轮）直接由 Executor 承接；**零提示词前缀改动、零上下文注入、不打断 KV Cache**，记入 `Single`（不计入编排节省），卡住时支持手动/自动升级回 Planner。
-- **策略细粒度控制**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、升级版智能按需终审（`finalReview: smart / always / off`，覆盖报错、回交、多次交接、未跑/失败的 `verifyCommand`、未配验收命令时的 `>= 3` 次写入改动及 `review: "required"`）、高上下文收尾预压缩（`compactBeforePlannerTokens`，默认 `120K`）、规划阶段只读守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
+- **策略与安全护栏**：支持配置连续工具报错自动熔断（`failoverConsecutiveErrors`，默认连续 3 次报错自动交回 Planner 止损）、每 `N` 步自动复核（`reviewEverySteps`）、智能按需终审（`finalReview: smart / always / off`，覆盖报错、回交、多次交接、未跑/失败的 `verifyCommand`、`tools/post-execute` 捕获的前台 Bash 非零退出码、越界写入 `targetFiles` 之外的改动、未配验收命令时的 `>= 3` 次写入改动及 `review: "required"`）、原生宿主空闲预压缩（`ctx.compaction.compactNow`，`compactBeforePlannerTokens` 默认 `120K`、非零下限 `20K`，带超时与轮次/配置防陈旧保护）、结构化白名单只读规划守卫（`enforceReadOnlyInPlan`）以及交接前人工确认（`requireUserApproval`）。
 - **分角色 × 分模型 Token 与成本明细**：Impact 与 Sessions 详情页（以及 `/orchestrator usage`）均按 `Planner / Executor / Reviewer / Single` 展开每个实际使用模型的步数、输入构成（未命中/读缓存/写缓存）、输出、命中率与费用。
 
 ---
@@ -73,15 +79,16 @@ flowchart LR
   <img src="./docs/impact-analytics.png" alt="Impact Quantification & Cost Savings" width="100%" />
 </p>
 
-不再停留在体感猜测——**Impact** 面板基于真实每步用量数据，按反事实（Counterfactual）口径精确量化编排收益：
+不再停留在体感猜测——**Impact** 面板基于真实每步计费数据，按反事实（Counterfactual）口径精确量化编排收益：
 
 | 指标 | 说明 |
 | :--- | :--- |
 | **估算净节省（Est. Net Savings）** | 实际混合花费全额计入所有冷启动成本；反事实基准与 **Switch Tax** 为**估算值**（按同轨迹消费换算全程 Planner 单价，含同模型稳态缓存比例还原，上限 `98%`、无同模型样本时默认 `90%`；未计入不同模型能力差异导致的步数增减），Direct 模式 `Single` 步骤不计入编排节省 |
+| **父子会话归并 & 重试精确计费** | 自动将 Isolated Worker 子会话的步数、缓存命中与费用归并入父会话与全局统计；同时合并 `assistant/attempt` 计费重试与流式用量，并严格区分逻辑步数（`stepCount`）与重试次数（`attemptCount`） |
 | **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（典型经验范围 70%–95%，非保证值） |
-| **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
-| **分角色 × 分模型 Token 与成本明细** | 可视化展示各角色 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 构成，并按 `Planner / Executor / Reviewer` × `provider/model` 展开步数、输入组成、命中率与费用（同模型不同思考强度合并一行并附 effort 标签） |
-| **首过率与质量告警** | 统计多轮交互中的 Executor 首过率（First-Pass Rate）与自动熔断次数；低于 70% 或存在未定价模型时主动告警 |
+| **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并按**单会话维度**（不跨会话混算）拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
+| **分角色 × 分模型 Token 与成本明细** | 可视化展示各角色 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 构成，并按 `Planner / Executor / Reviewer / Single` × `provider/model` 展开步数、输入组成、命中率与费用（同模型不同思考强度合并一行并附 effort 标签） |
+| **首过率与质量告警** | 统计多轮交互中的 Executor 首过率（First-Pass Rate）与自动熔断次数；低于 70%、存在未定价模型或仅靠前缀模糊匹配估算的模型（`approximate`）时主动告警 |
 
 ---
 
@@ -93,9 +100,9 @@ flowchart LR
 
 采用 **Master-Detail** 分栏架构，清晰追踪每一次状态流转与单步开销：
 
-- **左侧会话列表**：支持按会话 ID、计划摘要或模型路由搜索过滤，一目了然查看当前阶段徽章（`planning` / `executing` / `reviewing` / `off`）、步数与节省金额。
+- **左侧会话列表**：支持按会话 ID、计划摘要或模型路由搜索过滤，一目了然查看当前阶段徽章（`planning` / `executing` / `reviewing` / `direct` / `off`）、步数（含已归并的子 Worker 步数）与节省金额；无缓存采样数据的会话明确显示 `—`。
 - **分角色 × 分模型明细表 & 单步瀑布图**：完整列出本会话中每个角色下实际用过的每个模型消耗；瀑布图用蓝/绿/紫三色区分 Planner、Executor 与 Reviewer 的每一步轨迹，悬浮可看模型、思考强度、Token 与命中率。
-- **垂直时间线与验收证据**：完整记录每一次交接、预压缩、自动熔断与终审流转，展示基于真实工具结果的 `Verification evidence` 状态，并支持折叠查看 `Active Plan`。
+- **垂直时间线、已改文件与验收证据**：完整记录每一次交接、Worker 派发/停止/结算、空闲预压缩、自动熔断与终审流转，展示已追踪的 `Modified files`、基于真实退出码的 `Verification evidence` 状态，并支持折叠查看 `Active Plan`。
 
 ---
 
@@ -105,8 +112,8 @@ flowchart LR
   <img src="./docs/models-pricing.png" alt="Auto-Discovered Models & Pricing" width="100%" />
 </p>
 
-- **自动读取用户环境**：启动后自动从 DSH 运行时拉取你已配置的全部供应商与模型列表，并通过 `resolveModelInfo` 补全上下文窗口（Context Window）、视觉/多模态能力与支持的思考强度。
-- **内置 + 自定义价格覆盖**：内置主流模型输入、缓存读取、缓存写入与输出单价（$/1M tokens），同时支持在界面中直接点击 `Edit` 覆盖任意模型的自定义费率（或接入订阅制/Token Plan 实际成本）。
+- **自动读取用户环境**：启动后自动从 DSH 运行时拉取你已配置的全部供应商与模型列表，并通过 `resolveModelInfo` 补全上下文窗口（Context Window）、视觉/多模态能力与支持的思考强度，同时读取供应商上报的运行时费用。
+- **内置 + 自定义价格覆盖**：内置主流模型输入、缓存读取、缓存写入与输出单价（$/1M tokens，内置表已校验至 `2026-12-03`）；对仅通过前缀匹配的模型标注 `approximate` 提示，同时支持在界面中直接点击 `Edit` 覆盖任意模型的自定义费率（或接入订阅制/Token Plan 实际成本）。
 
 ---
 
@@ -141,9 +148,9 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `/orchestrator status` | 查看当前会话的编排阶段、Planner/Executor/Reviewer 路由与策略状态 |
-| `/orchestrator usage` | 在聊天中直接输出当前会话（含子 Worker）分角色 × 分模型的 Token、缓存命中率与费用明细 |
-| `/orchestrator on` / `off` | 开启或关闭当前会话的编排器 |
+| `/orchestrator status` | 查看当前会话的编排阶段、执行模式、宿主能力、Planner/Executor/Fallback/Reviewer 路由与策略状态 |
+| `/orchestrator usage` | 在聊天中直接输出当前会话（含归并后的子 Worker）分角色 × 分模型的 Token、缓存命中率与费用明细 |
+| `/orchestrator on` / `off` | 开启或关闭当前会话的编排器（关闭时自动停止仍在运行的 Isolated Worker） |
 | `/orchestrator mode <auto\|inline\|isolated>` | 切换执行模式（`auto` 自选、`inline` 同会话或 `isolated` 隔离 Worker） |
 | `/orchestrator stop-worker <workerId>` | 停止正在运行的 Isolated Worker |
 | `/orchestrator set <role> <model> [effort]` | 通过 `set` 形式设置指定角色路由（同 `planner`/`executor`/`fallback`/`reviewer`） |
@@ -157,7 +164,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator models` | 列出当前 DSH 已发现的所有可用模型 |
 | `/orchestrator review <N\|off>` | 设置每 N 步触发一次检查点复核（`0`/`off` 为事件驱动，推荐） |
 | `/orchestrator final-review <smart\|always\|off>` | 设置结束前终审策略（别名 `final`；若配置了 `reviewer` 则由其执行） |
-| `/orchestrator compact <120k\|off>` | 设置高上下文切回 Planner / Reviewer 前由 Executor 预压缩的阈值 |
+| `/orchestrator compact <120k\|off>` | 设置高上下文切回 Planner / Reviewer 前由 Executor 预压缩的阈值（非零最低 `20k`） |
 | `/orchestrator failover <N\|off>` | 设置 Executor 连续工具报错 N 次后自动熔断切回 Planner |
 | `/orchestrator approve <on\|off>` | 开启或关闭交接给 Executor 前的用户确认弹窗 |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
@@ -165,14 +172,14 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent 工具（自动注入）
 
-- `orchestrator_handoff_to_executor`：Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `targetFiles`、`verifyCommand`、`replanIf`）并将控制权移交给 Executor。
-- `orchestrator_handback_to_planner`：Executor 在遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner。
+- `orchestrator_handoff_to_executor`：Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）并将控制权移交给同会话 Executor 或隔离 Worker。
+- `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner。
 
 ---
 
 ## 配置与边界
 
-- 全部配置键（含 `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
+- 全部配置键（含 `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
 - 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
 - 兼容性：DSH `>=0.2.2-rc.2 <0.3.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
 
@@ -208,6 +215,12 @@ DSH-Orchestrator 会通过运行时接口读取每个模型实际支持的 `reas
 <summary><strong>3. 跨供应商切换模型会丢失上下文或破坏缓存吗？</strong></summary>
 
 DSH 会在同会话内保留完整对话历史并自动适配消息格式；Executor 连续执行期间典型经验范围为 85%–95%+ 的稳态 KV-Cache 命中率（非保证值）。保持默认的事件驱动模式（`reviewEverySteps = 0`）并配合 `compactBeforePlannerTokens`（默认 `120K`），可以最大化减少不必要的切换次数并降低切回 Planner / Reviewer 时的冷启动预填充成本。
+</details>
+
+<details>
+<summary><strong>4. 同会话 <code>Inline</code> 和隔离 <code>Isolated Worker</code> 怎么选？</strong></summary>
+
+保持默认的 `Auto` 模式即可：小改动、单步调试或高度依赖当前对话细节的任务会自动走同会话 **Inline**；多文件独立模块或长链路重构会自动派发干净的 **Isolated Worker**，完全避免主会话切模税与上下文膨胀。并行派发时会自动检查 `targetFiles` 与实时 `modifiedFiles` 冲突，发现问题还可用 `resumeWorkerId` 复用该 Worker 的热缓存继续返工。
 </details>
 
 ---

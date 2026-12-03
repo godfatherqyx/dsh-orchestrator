@@ -9,15 +9,16 @@
 <h1 align="center">DSH-Orchestrator</h1>
 
 <p align="center">
-  Native <strong>Planner ↔ Executor</strong> (plus optional dedicated <strong>Reviewer</strong>) model orchestration for DeepSeek Harness (DSH):<br/>
-  Plan with frontier reasoning models, execute and test with fast economical models, optionally verify with a dedicated Reviewer — in one session with quantified ROI.
+  Native <strong>Planner ↔ Executor</strong> (same-session <strong>Inline</strong> &amp; parallel <strong>Isolated Workers</strong>), optional <strong>Fallback Executor</strong>, and dedicated <strong>Reviewer</strong> orchestration for DeepSeek Harness (DSH):<br/>
+  Plan with frontier reasoning models, execute and verify with fast economical models, preserve KV-Cache, and quantify ROI.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.5.1-f59e0b?style=flat-square" alt="Version 0.5.1" />
+  <img src="https://img.shields.io/badge/Version-0.6.0-f59e0b?style=flat-square" alt="Version 0.6.0" />
+  <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 ---
@@ -26,27 +27,31 @@
 
 Running an entire coding session on a frontier reasoning model is slow and expensive, while running everything on a lightweight model risks architectural drift and missed edge cases.
 
-**DSH-Orchestrator** separates planning from execution inside a single DSH session:
+**DSH-Orchestrator** separates planning from execution inside a single DSH session, supporting both **same-session Inline handoffs** and **parallel Isolated Workers** (`spawn`, up to 3 concurrent workers with zero parent switch tax and `resumeWorkerId` warm-cache rework):
 
-| Phase | Role | Capabilities & Guardrails | Example Models |
+| Phase / Role | Role | Capabilities & Guardrails | Example Models |
 | :--- | :--- | :--- | :--- |
-| **Planning** | Frontier Architect | Read-only tool guardrails keep focus on codebase exploration and structured handoff contracts | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
-| **Execution** | Fast Economical Implementer | Unlocks full file editing, shell, and test execution tools to carry out the plan step-by-step | DeepSeek Flash / Qwen Coder / Gemini Flash |
-| **Final Review (Optional Reviewer)** | Rigorous Code Reviewer | Defaults to Planner, or uses a dedicated Reviewer (e.g. GPT series) in read-only `reviewing` phase to inspect `git diff` & verification evidence and send concrete fixes back to Executor (capped at 2 rounds/turn) | Planner or GPT Codex / Claude Opus |
+| **Planning** | Frontier Architect | Structural allow-list read-only guardrails (wrapper unwrapping, pipe-to-shell detection, fail-closed unparseable args) keep focus on codebase exploration and handoff contracts | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
+| **Execution (`Inline` / `Isolated Workers`)** | Fast Economical Implementer | **Inline** unlocks full editing/shell/test tools in-session; **Isolated** spawns clean background Workers with zero parent switch tax, `targetFiles` overlap protection, and `resumeWorkerId` warm rework | DeepSeek Flash / Qwen Coder / Gemini Flash |
+| **Fallback Executor (Optional)** | Seamless Failover | Automatically takes over on 429 rate limits or upstream errors and supports seamless mid-execution model swap resume | Backup fast economical model |
+| **Final Review (Optional Reviewer)** | Rigorous Code Reviewer | Defaults to Planner or uses a dedicated Reviewer in read-only `reviewing` phase to inspect `git diff`, out-of-bounds edits, and real foreground Bash exit codes (`tools/post-execute`); `maxFinalReviewRounds` (default 2) caps both Planner & dedicated Reviewer | Planner or GPT Codex / Claude Opus |
 | **Handback & Checkpoint** | Adaptive Recovery | Automatically switches back to the Planner on `Re-plan if:`, consecutive-error failover, or every N steps | Built-in state machine + tool hooks |
 
 ### Workflow Architecture
 
 ```mermaid
 flowchart LR
-    U["User Turn"] --> P["Planner Phase (Read-Only Guard)"]
-    P -->|"orchestrator_handoff_to_executor"| E["Executor Phase (All Tools Unlocked)"]
-    E -->|"Blocker / Failover: handback / auto-failover"| P
-    E -->|"High-ctx compact"| E
-    E -->|"Periodic N-step Checkpoint"| P
-    E -->|"Turn Complete + Final Review"| R["Final Review (Planner or Dedicated Reviewer, Read-Only)"]
+    U["User Turn"] --> P["Planner (Read-Only Guard)"]
+    P -->|"Inline Handoff"| E["Inline Executor (In-Session Tools)"]
+    P -->|"Isolated Dispatch (spawn)"| W["Isolated Workers (Parallel, Zero Switch Tax)"]
+    E -->|"429 / Upstream Failover"| F["Fallback Executor"]
+    F --> E
+    E -->|"Blocker / Failover / Every N Steps"| P
+    E -->|"High-Ctx Idle Compact (compactNow)"| R["Final Review (Planner / Dedicated Reviewer, Read-Only)"]
+    W -->|"Settled + Summary"| R
     R -->|"Verified"| D["Done"]
-    R -->|"Actionable Defects (handoff, max 2 rounds)"| E
+    R -->|"Actionable Defects (max 2 rounds)"| E
+    R -->|"resumeWorkerId Warm Rework"| W
 ```
 
 ---
@@ -59,10 +64,11 @@ flowchart LR
   <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
 </p>
 
-- **Per-Role Models (incl. Optional Reviewer), Thinking Effort & Pair Economics**: Independently configure **Planner**, **Executor**, and an optional dedicated **Reviewer** (used only for Final Review; defaults to Planner when unset) with **Thinking Efforts**, plus live **price-gap ratio and 100K-context break-even step estimates** (warning automatically when `<3×` on metered APIs).
-- **Composer Quick Popover & Per-Session Side Panel**: Toggle orchestration, swap models, or adjust thinking effort from the **Orchestrator** chip in the input bar; click the top-right **Orchestrator** header icon, the right-sidebar `+` guide, or **Side Panel** in the popover to open a live per-session side panel (dockable/floating) showing phase, Direct mode toggle, active plan, session cost breakdown, and timeline.
+- **3-Step Quick Start, Scenario Presets & Execution Mode Cards**: First-time setup offers a 3-step guide with one-click suggested pair, 3 scenario presets (`Balanced Auto (Recommended)` / `Heavy Isolated Waves` / `Strict High-Assurance`), `Auto / Inline / Isolated` execution mode cards (with `maxParallelWorkers`), a live **Host Capabilities** health strip (probing `ctx.compaction` and `ctx.subagents` + `spawn`), and storage health banners (corrupt backup / newer-version protection).
+- **4-Role Routing, Thinking Effort & Round-Trip Economics**: Independently configure **Planner**, **Executor**, optional **Fallback Executor**, and optional **Reviewer** (Final Review only; defaults to Planner) with **Thinking Efforts**, plus server-authoritative **price-gap ratio and round-trip break-even estimates** (showing both warm-return and cold-return break-even steps, warning automatically when `<3×` on metered APIs).
+- **Composer Quick Popover & Per-Session Side Panel**: Toggle orchestration, swap models, or adjust thinking effort from the **Orchestrator** chip in the input bar; open the live per-session side panel (top-right **Orchestrator** header icon, `+` sidebar guide, or popover **Side Panel**) to inspect next-turn forecasts, `200K+` switch-tax warnings, live **Isolated Worker cards** (status, modified files, one-click Stop), Direct mode toggle, active plan, session cost breakdown, and timeline.
 - **Same-Session Direct Executor Mode**: For simple follow-ups or Q&A inside an already-orchestrated session, use `/orchestrator exec` (sticky) or `/orchestrator exec once` (next turn only) to stay on Executor with **zero prompt-prefix mutation and zero context injection** (tracked as `Single`, excluded from counterfactual orchestration savings; escalates back to Planner if stuck).
-- **Granular Policies**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), upgraded smart final review (`finalReview: smart / always / off` — triggers on errors, handbacks, multi-handoffs, missed/failed `verifyCommand`, `>= 3` unverified write calls, or `review: "required"`), pre-return Executor compaction (`compactBeforePlannerTokens`, default `120K`), read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval before handoff (`requireUserApproval`).
+- **Granular Policies & Guardrails**: Configure consecutive-error auto-failover (`failoverConsecutiveErrors`, default `3`), periodic checkpoints (`reviewEverySteps`), upgraded smart final review (`finalReview: smart / always / off` — covers errors, handbacks, multi-handoffs, missed/failed `verifyCommand`, nonzero foreground Bash exit codes via `tools/post-execute`, out-of-bounds edits outside `targetFiles`, `>= 3` unverified writes, or `review: "required"`), native idle pre-return compaction (`ctx.compaction.compactNow`, `compactBeforePlannerTokens` default `120K`, non-zero floor `20K`, with timeout & stale-turn guards), allow-list read-only planning guard (`enforceReadOnlyInPlan`), and optional user approval (`requireUserApproval`).
 - **Per-Role × Per-Model Token & Cost Breakdown**: Both Impact and Sessions & Timeline (plus `/orchestrator usage`) break down steps, input composition (uncached / cache read / cache write), output, hit rate, and spend per model within each role (`Planner / Executor / Reviewer / Single`).
 
 ---
@@ -78,10 +84,11 @@ See the real impact of orchestration with counterfactual cost analytics:
 | Metric | Description |
 | :--- | :--- |
 | **Est. Net Savings** | Actual spend includes every cold-start prefill in full; the counterfactual baseline & **Switch Tax** are **estimates** (same-trajectory re-pricing at Planner rates with steady-state cache ratios capped at `98%` / `90%` fallback; does not reflect step inflation or reduction across models). Direct `Single` steps are excluded from orchestrated savings. |
+| **Parent-Child Merging & Retry Accounting** | Automatically folds Isolated Worker child steps, cache metrics, and costs into the parent session and global Impact; counts billed `assistant/attempt` retries and stream-only usage while separating logical `stepCount` from `attemptCount` |
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
-| **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
-| **Role × Model Token & Cost Breakdown** | Visual stacked bars by role plus a full `Planner / Executor / Reviewer` × `provider/model` table detailing steps, input composition, output, hit rate, and spend (merging multiple reasoning efforts per model with effort tags) |
-| **First-Pass & Quality Warnings** | Tracks Executor first-pass completion rate and auto-failovers; warns when first-pass rate drops below 70% or unpriced models are present |
+| **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **per-session** (no cross-session interleaving) **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
+| **Role × Model Token & Cost Breakdown** | Visual stacked bars by role plus a full `Planner / Executor / Reviewer / Single` × `provider/model` table detailing steps, input composition, output, hit rate, and spend (merging multiple reasoning efforts per model with effort tags) |
+| **First-Pass & Quality Warnings** | Tracks Executor first-pass completion rate and auto-failovers; warns when first-pass rate drops below 70%, unpriced models exist, or prefix-fallback `approximate` pricing is used |
 
 ---
 
@@ -93,9 +100,9 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 A clean **Master-Detail** inspector for debugging and reviewing orchestrated runs:
 
-- **Searchable Session Rail**: Filter by session ID, plan summary, or route (`planning`, `executing`, `reviewing`, `off`) with step counts and savings badges.
+- **Searchable Session Rail**: Filter by session ID, plan summary, or route (`planning`, `executing`, `reviewing`, `direct`, `off`) with folded Worker step counts and savings badges (`—` when no cache telemetry is available).
 - **Role × Model Table & Per-Step Waterfall**: Inspect per-model token/cost usage inside each role alongside color-coded Planner (blue), Executor (green), and Reviewer (purple) step bars with hover details.
-- **Connected Event Timeline & Verification Evidence**: Vertical rail recording handoffs, pre-return compactions, auto-failovers, and final reviews, paired with observed `Verification evidence` status and a collapsible `Active Plan` viewer.
+- **Connected Event Timeline, Modified Files & Verification Evidence**: Vertical rail recording handoffs, Worker spawns/stops/settlements, idle compactions, auto-failovers, and final reviews, paired with tracked `Modified files`, exit-code-backed `Verification evidence` status, and a collapsible `Active Plan` viewer.
 
 ---
 
@@ -105,8 +112,8 @@ A clean **Master-Detail** inspector for debugging and reviewing orchestrated run
   <img src="./docs/models-pricing.png" alt="Auto-Discovered Models & Pricing" width="100%" />
 </p>
 
-- **Live Runtime Discovery**: Automatically reads all configured DSH providers and models, enriching each entry via `resolveModelInfo` with context windows, vision/multimodal badges, and supported thinking efforts.
-- **Built-in & Custom Rates**: Ships with reference pricing (`$/1M` tokens for input, cache read, cache write, and output) and supports inline rate overrides directly in the UI.
+- **Live Runtime Discovery**: Automatically reads all configured DSH providers and models, enriching each entry via `resolveModelInfo` with context windows, vision/multimodal badges, supported thinking efforts, and runtime provider cost metadata.
+- **Built-in & Custom Rates**: Ships with reference pricing (`$/1M` tokens for input, cache read, cache write, and output; verified `2026-12-03`), flags prefix-fallback estimates as `approximate`, and supports inline rate overrides directly in the UI.
 
 ---
 
@@ -141,9 +148,9 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Command | Description |
 | :--- | :--- |
-| `/orchestrator status` | Show current session phase, Planner/Executor/Reviewer routes, and policies |
-| `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session (including child Workers) |
-| `/orchestrator on` / `off` | Enable or disable orchestration for the current session |
+| `/orchestrator status` | Show current session phase, execution mode, host capabilities, Planner/Executor/Fallback/Reviewer routes, and policies |
+| `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session (including merged child Workers) |
+| `/orchestrator on` / `off` | Enable or disable orchestration for the current session (stops running Isolated Workers on `off`) |
 | `/orchestrator mode <auto\|inline\|isolated>` | Switch execution mode (`auto`, `inline`, or `isolated` Worker) |
 | `/orchestrator stop-worker <workerId>` | Stop a running Isolated Worker |
 | `/orchestrator set <role> <model> [effort]` | Alias form to configure a role route (`planner`/`executor`/`fallback`/`reviewer`) |
@@ -157,7 +164,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator models` | List all auto-discovered models across DSH providers |
 | `/orchestrator review <N\|off>` | Set periodic checkpoint interval in steps (`0`/`off` = event-driven, recommended) |
 | `/orchestrator final-review <smart\|always\|off>` | Set final review policy (alias `final`; uses dedicated Reviewer if set) |
-| `/orchestrator compact <120k\|off>` | Set Executor pre-return compaction threshold before Planner / Reviewer |
+| `/orchestrator compact <120k\|off>` | Set Executor pre-return compaction threshold before Planner / Reviewer (`20k` min non-zero floor) |
 | `/orchestrator failover <N\|off>` | Auto-failover to Planner after N consecutive Executor tool errors |
 | `/orchestrator approve <on\|off>` | Toggle user approval prompt before handing off to Executor |
 | `/orchestrator handback` | Manually hand control back to the Planner |
@@ -165,14 +172,14 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent Tools
 
-- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `targetFiles`, `verifyCommand`, `replanIf`) and switch to the Executor.
-- `orchestrator_handback_to_planner`: Called by the Executor when blocked or when a `Re-plan if:` condition is met.
+- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`) to either Inline Executor or an Isolated Worker.
+- `orchestrator_handback_to_planner`: Called by the Executor (or during Direct mode escalation) when blocked or when a `Re-plan if:` condition is met.
 
 ---
 
 ## Configuration and boundaries
 
-- All config keys (including `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
+- All config keys (including `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
 - The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
 - Compatibility: DSH `>=0.2.2-rc.2 <0.3.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
 
@@ -208,6 +215,12 @@ Savings are computed using reference API token rates (`$/1M` tokens) to quantify
 <summary><strong>3. Does switching models mid-session break KV-Cache?</strong></summary>
 
 DSH preserves the full conversation history across switches. During continuous execution phases, the Executor typically sees 85%–95%+ steady-state KV-Cache hit rates (empirical, not guaranteed). Keeping the default event-driven mode (`reviewEverySteps = 0`) together with `compactBeforePlannerTokens` (default `120K`) minimizes unnecessary switches and cuts cold-start prefill cost when returning to Planner or Reviewer.
+</details>
+
+<details>
+<summary><strong>4. When should I use same-session <code>Inline</code> vs <code>Isolated Worker</code>?</strong></summary>
+
+Keep the default `Auto` mode: small edits, debugging, or steps tightly coupled to the current conversation stay **Inline**, while multi-file independent tasks or heavy refactors spawn clean **Isolated Workers** with zero parent switch tax or context bloat. Parallel workers check `targetFiles` and live `modifiedFiles` to prevent file collisions, and `resumeWorkerId` lets you reuse a Worker's warm cache for follow-up fixes.
 </details>
 
 ---

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH 编排器",
-    "description": "单会话 Planner ↔ Executor（及可选独立 Reviewer）模型路由与成本量化：单会话内完成规划、执行与可选独立终审，支持思考强度控制与分角色分模型 Token/节省分析。",
+    "description": "单会话 Planner ↔ Executor 模型路由（支持同会话 Inline 与隔离并发 Isolated Workers）、可选备用 Fallback Executor 与独立 Reviewer、Direct 直连模式，以及基于真实计费的父子会话 Token 与成本量化分析。",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -59,10 +59,15 @@ for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset']) {
   }
 }
 
-// 2. stale key name
+// 2. stale key name & version badge sync
 for (const readme of ['README.md', 'README_en.md']) {
-  if (existsSync(join(ROOT, readme)) && read(readme).includes('requireUserApprovalBeforeHandoff')) {
+  if (!existsSync(join(ROOT, readme))) continue
+  const text = read(readme)
+  if (text.includes('requireUserApprovalBeforeHandoff')) {
     errors.push(`${readme} still mentions stale key requireUserApprovalBeforeHandoff`)
+  }
+  if (!text.includes(`Version-${pkg.version}`)) {
+    errors.push(`${readme} version badge is out of sync with package.json (expected Version-${pkg.version})`)
   }
 }
 
