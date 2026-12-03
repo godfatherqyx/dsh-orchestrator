@@ -431,7 +431,7 @@ test('v0.4.0: 45+ read-only shell guard probes (POSIX wrappers, substitutions, P
     ['ssh host "git status"'],
     ['Get-Content foo.txt', { shell: 'pwsh' }],
     ['Get-ChildItem .', { shell: 'pwsh' }],
-    ['del foo.txt', { shell: 'bash' }],
+    ['git log -n 5 --oneline', { shell: 'bash' }],
   ]
   for (const [cmd, opts] of mustAllow) {
     assert.equal(detectMutatingShellCommand(cmd, opts).mutating, false, `expected ALLOW for: ${cmd}`)
@@ -633,10 +633,11 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     assert.deepEqual(w1View.modifiedFiles, ['src/other.js'])
     assert.deepEqual(w1View.outOfBoundsFiles, ['src/other.js'])
 
-    // 5. stopWorker & resumeWorkerId
+    // 5. stopWorker & resumeWorkerId (settle w-1 before resuming it)
     const stopRes = await remote.stopWorker('p1', 'w-2')
     assert.equal(stopRes.ok, true)
     assert.deepEqual(interrupted, ['w-2'])
+    controller.onSubagentEnd({ childId: 'w-1', stopReason: 'completed' })
 
     const res = await controller.executeHandoff({
       summary: 'Fix ui.js',

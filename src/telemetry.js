@@ -2,17 +2,43 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { calculateStepsCost } from './pricing.js'
-import { defaultStorageDir } from './storage.js'
+import { defaultStorageDir, isValidSessionId } from './storage.js'
 
 export const DEFAULT_MAX_TELEMETRY_SESSIONS = 100
 export const DEFAULT_MAX_STEPS_PER_SESSION = 1000
+export const CURRENT_TELEMETRY_VERSION = 1
 
 function num(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
 }
 
-/** Extract normalized per-step Token & Cache metering from a DSH assistant/message usage block. */
-export function extractStepUsage({ turn = 1, step = 1, provider = '', model = '', reasoningEffort = '', role = 'single', usage = {}, durationMs = 0, ts = Date.now() }) {
+/**
+ * Extract usage from a DSH `assistant/message` or `assistant/attempt` event,
+ * matching `@deepseek-ai/dsh-token-meter` (`data.usage` or last `stream` usage chunk).
+ */
+export function extractEventUsage(event) {
+  if (!event || !event.data) return null
+  if (event.type === 'assistant/message' && event.data.usage && typeof event.data.usage === 'object') {
+    return event.data.usage
+  }
+  if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return null
+  const stream = event.data.stream
+  if (!Array.isArray(stream) || stream.length === 0) return null
+  for (let i = stream.length - 1; i >= 0; i -= 1) {
+    const item = stream[i]
+    if (!item || typeof item !== 'object') continue
+    if (item.chunk && item.chunk.type === 'usage' && item.chunk.usage && typeof item.chunk.usage === 'object') {
+      return item.chunk.usage
+    }
+    if (item.type === 'usage' && item.usage && typeof item.usage === 'object') {
+      return item.usage
+    }
+  }
+  return null
+}
+
+/** Extract normalized per-step Token & Cache metering from a DSH assistant/message or assistant/attempt usage block. */
+export function extractStepUsage({ turn = 1, step = 1, provider = '', model = '', reasoningEffort = '', role = 'single', usage = {}, durationMs = 0, ts = Date.now(), isAttempt = false }) {
   const uncachedInput = num(usage.inputTokens)
   const cacheRead = num(usage.cacheReadTokens)
   const cacheWrite = num(usage.cacheWriteTokens)
@@ -33,6 +59,7 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
     model: String(model || ''),
     ...(effort ? { reasoningEffort: effort } : {}),
     role: normalizedRole,
+    ...(isAttempt ? { isAttempt: true } : {}),
     uncachedInput,
     cacheRead,
     cacheWrite,
@@ -48,6 +75,8 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
 function emptyBucket() {
   return {
     stepCount: 0,
+    attemptCount: 0,
+    retryAttemptCount: 0,
     durationMs: 0,
     avgDurationMs: 0,
     uncachedInput: 0,
@@ -62,7 +91,10 @@ function emptyBucket() {
 }
 
 function addToBucket(bucket, step) {
-  bucket.stepCount += 1
+  const isAttempt = Boolean(step?.isAttempt)
+  if (!isAttempt) bucket.stepCount += 1
+  else bucket.retryAttemptCount += 1
+  bucket.attemptCount += 1
   bucket.durationMs += num(step.durationMs)
   bucket.avgDurationMs = bucket.stepCount > 0 ? Math.round(bucket.durationMs / bucket.stepCount) : 0
   bucket.uncachedInput += num(step.uncachedInput)
@@ -249,6 +281,135 @@ export function analyzeCacheTelemetry(steps) {
   }
 }
 
+/**
+ * Aggregate cache telemetry across multiple independent sessions (e.g. parent + isolated workers)
+ * by analyzing each session's own timeline separately and summing raw numerators/denominators.
+ */
+export function aggregateCacheTelemetry(sessionStepGroups) {
+  const groups = Array.isArray(sessionStepGroups) ? sessionStepGroups : []
+  let overallBilled = 0
+  let overallRead = 0
+  let sameModelBilled = 0
+  let sameModelRead = 0
+  let executorSameModelBilled = 0
+  let executorSameModelRead = 0
+  let plannerSameModelBilled = 0
+  let plannerSameModelRead = 0
+  let switchCount = 0
+  let switchBilled = 0
+  let switchRead = 0
+  let switchUncachedTokens = 0
+
+  for (const group of groups) {
+    if (!Array.isArray(group) || group.length === 0) continue
+    const a = analyzeCacheTelemetry(group)
+    overallBilled += a.raw.overallBilled
+    overallRead += a.raw.overallRead
+    sameModelBilled += a.raw.sameModelBilled
+    sameModelRead += a.raw.sameModelRead
+    executorSameModelBilled += a.raw.executorSameModelBilled
+    executorSameModelRead += a.raw.executorSameModelRead
+    plannerSameModelBilled += a.raw.plannerSameModelBilled
+    plannerSameModelRead += a.raw.plannerSameModelRead
+    switchCount += a.raw.switchCount
+    switchBilled += a.raw.switchBilled
+    switchRead += a.raw.switchRead
+    switchUncachedTokens += a.raw.switchUncachedTokens
+  }
+
+  return {
+    overallHitRate: overallBilled > 0 ? overallRead / overallBilled : null,
+    sameModelSteadyHitRate: sameModelBilled > 0 ? sameModelRead / sameModelBilled : null,
+    executorSteadyHitRate: executorSameModelBilled > 0 ? executorSameModelRead / executorSameModelBilled : null,
+    plannerSteadyHitRate: plannerSameModelBilled > 0 ? plannerSameModelRead / plannerSameModelBilled : null,
+    switchCount,
+    switchHitRate: switchBilled > 0 ? switchRead / switchBilled : null,
+    switchUncachedTokens,
+    switchBilledInput: switchBilled,
+    raw: {
+      overallBilled,
+      overallRead,
+      sameModelBilled,
+      sameModelRead,
+      executorSameModelBilled,
+      executorSameModelRead,
+      plannerSameModelBilled,
+      plannerSameModelRead,
+      switchCount,
+      switchBilled,
+      switchRead,
+      switchUncachedTokens,
+    },
+  }
+}
+
+/**
+ * Single shared parent + child worker telemetry aggregator used by Dashboard,
+ * getTelemetry, and `/orchestrator usage`.
+ */
+export function aggregateSessionTelemetry(telemetryStore, sessionId, { canAccessSession = null, overrides = {}, runtimeCostsByKey = {} } = {}) {
+  const baseTel = telemetryStore.getSessionTelemetry(sessionId)
+  const rawChildIds = typeof telemetryStore.getChildSessionIds === 'function'
+    ? telemetryStore.getChildSessionIds(sessionId)
+    : []
+  const childIds = typeof canAccessSession === 'function'
+    ? rawChildIds.filter((cid) => canAccessSession(cid))
+    : rawChildIds
+
+  const sessionStepGroups = [baseTel.steps.slice()]
+  const mergedSteps = baseTel.steps.slice()
+  const childSessions = []
+
+  for (const cid of childIds) {
+    const cTel = telemetryStore.getSessionTelemetry(cid)
+    if (cTel.steps.length === 0) continue
+    sessionStepGroups.push(cTel.steps.slice())
+    mergedSteps.push(...cTel.steps)
+    const cCost = calculateStepsCost(cTel.steps, overrides, runtimeCostsByKey)
+    childSessions.push({
+      sessionId: cid,
+      workerKind: telemetryStore.data?.sessions?.[cid]?.workerKind || 'subagent',
+      stepCount: cTel.summary.stepCount,
+      attemptCount: cTel.summary.attemptCount,
+      total: cTel.summary.total,
+      cacheHitRate: cTel.summary.cacheHitRate,
+      costUsd: cCost.totalUsd,
+    })
+  }
+
+  if (childSessions.length > 0) {
+    mergedSteps.sort((a, b) => (a.ts || 0) - (b.ts || 0))
+  }
+  const summary = childSessions.length > 0 ? summarizeSteps(mergedSteps) : baseTel.summary
+  const orchGroups = sessionStepGroups.map((g) => g.filter((st) => st?.role !== 'single')).filter((g) => g.length > 0)
+  const cacheMetrics = orchGroups.length > 0 ? aggregateCacheTelemetry(orchGroups) : null
+
+  if (cacheMetrics) {
+    summary.executorSteadyHitRate = cacheMetrics.executorSteadyHitRate ?? null
+    summary.cacheMetrics = {
+      overallHitRate: cacheMetrics.overallHitRate,
+      sameModelSteadyHitRate: cacheMetrics.sameModelSteadyHitRate,
+      executorSteadyHitRate: cacheMetrics.executorSteadyHitRate,
+      switchCount: cacheMetrics.switchCount,
+      switchHitRate: cacheMetrics.switchHitRate,
+      switchUncachedTokens: cacheMetrics.switchUncachedTokens,
+    }
+  } else {
+    summary.executorSteadyHitRate = null
+    summary.cacheMetrics = null
+  }
+
+  return {
+    sessionId: baseTel.sessionId,
+    updatedAt: baseTel.updatedAt,
+    steps: mergedSteps,
+    sessionStepGroups,
+    summary,
+    cacheMetrics,
+    childSessions,
+  }
+}
+
 /** Compute same-model steady-state cache hit rate (excludes cold-start switch steps). */
 export function computeSteadyStateHitRate(steps, role = null) {
   const analysis = analyzeCacheTelemetry(steps)
@@ -317,20 +478,39 @@ export class TelemetryStore {
     this.filePath = options.filePath || join(dir, 'telemetry.json')
     this.maxSessions = options.maxSessions || DEFAULT_MAX_TELEMETRY_SESSIONS
     this.maxStepsPerSession = options.maxStepsPerSession || DEFAULT_MAX_STEPS_PER_SESSION
-    this.data = { version: 1, sessions: {} }
+    this.logger = options.logger || null
+    this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     this._stepStarts = new Map()
+    this._summaryCache = new Map()
     this._writeQueue = Promise.resolve()
     this._saveTimer = null
+    this.corruptBackupPath = null
+    this.newerVersionDetected = false
+  }
+
+  getHealth() {
+    return {
+      corruptBackupPath: this.corruptBackupPath,
+      newerVersionDetected: this.newerVersionDetected,
+    }
   }
 
   async load() {
+    this.corruptBackupPath = null
+    this.newerVersionDetected = false
+    this._summaryCache.clear()
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw)
-      const sessions = {}
+      const prevVersion = typeof parsed?.version === 'number' ? parsed.version : 1
+      if (prevVersion > CURRENT_TELEMETRY_VERSION) {
+        this.newerVersionDetected = true
+        this.logger?.warn?.(`[dsh-orchestrator] telemetry.json version ${prevVersion} is newer than supported ${CURRENT_TELEMETRY_VERSION}; refusing to overwrite.`)
+      }
+      const sessions = Object.create(null)
       if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
         for (const [sid, val] of Object.entries(parsed.sessions)) {
-          if (sid && val && Array.isArray(val.steps)) {
+          if (isValidSessionId(sid) && val && Array.isArray(val.steps)) {
             sessions[sid] = {
               updatedAt: num(val.updatedAt) || Date.now(),
               steps: val.steps.slice(-this.maxStepsPerSession),
@@ -340,10 +520,20 @@ export class TelemetryStore {
           }
         }
       }
-      this.data = { version: 1, sessions }
+      this.data = { version: this.newerVersionDetected ? prevVersion : CURRENT_TELEMETRY_VERSION, sessions }
       this._prune()
-    } catch {
-      this.data = { version: 1, sessions: {} }
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') {
+        const backupPath = `${this.filePath}.corrupt-${Date.now()}`
+        try {
+          await rename(this.filePath, backupPath)
+          this.corruptBackupPath = backupPath
+          this.logger?.warn?.(`[dsh-orchestrator] Corrupt telemetry.json moved to ${backupPath}: ${err instanceof Error ? err.message : String(err)}`)
+        } catch (renameErr) {
+          this.logger?.warn?.(`[dsh-orchestrator] Failed to read telemetry.json (${err instanceof Error ? err.message : String(err)}); backup failed: ${renameErr instanceof Error ? renameErr.message : String(renameErr)}`)
+        }
+      }
+      this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     }
     return this.data
   }
@@ -351,7 +541,7 @@ export class TelemetryStore {
   recordSessionEvent(session, event, roleHint = 'single', routeHint = null, meta = null) {
     if (!session || !event) return null
     const sessionId = session.id
-    if (!sessionId) return null
+    if (!isValidSessionId(sessionId)) return null
 
     if (event.type === 'step/start') {
       const key = `${sessionId}:${event.data?.turn || 1}:${event.data?.step || 1}`
@@ -363,16 +553,17 @@ export class TelemetryStore {
       return null
     }
 
-    if (event.type !== 'assistant/message') return null
-    const usage = event.data?.usage
+    const isAttempt = event.type === 'assistant/attempt'
+    if (event.type !== 'assistant/message' && !isAttempt) return null
+    const usage = extractEventUsage(event)
     if (!usage) return null
 
     const turn = num(event.data?.turn) || 1
     const step = num(event.data?.step) || 1
     const key = `${sessionId}:${turn}:${step}`
     const startedAt = this._stepStarts.get(key)
-    this._stepStarts.delete(key)
-    const durationMs = startedAt ? Math.max(0, Date.now() - startedAt) : 0
+    if (!isAttempt) this._stepStarts.delete(key)
+    const durationMs = (!isAttempt && startedAt) ? Math.max(0, Date.now() - startedAt) : 0
 
     const source = event.data?.message?.source || {}
     const entry = extractStepUsage({
@@ -385,9 +576,10 @@ export class TelemetryStore {
       usage,
       durationMs,
       ts: Date.now(),
+      isAttempt,
     })
 
-    if (!this.data.sessions[sessionId]) {
+    if (!Object.hasOwn(this.data.sessions, sessionId)) {
       this.data.sessions[sessionId] = { updatedAt: entry.ts, steps: [] }
     }
     const rec = this.data.sessions[sessionId]
@@ -402,13 +594,26 @@ export class TelemetryStore {
       rec.steps.splice(0, rec.steps.length - this.maxStepsPerSession)
     }
     rec.updatedAt = entry.ts
-    this._prune()
+    this._summaryCache.delete(sessionId)
+    this._prune(sessionId)
     this.scheduleSave()
     return entry
   }
 
+  _getCachedSummary(sessionId, rec) {
+    const cached = this._summaryCache.get(sessionId)
+    if (cached && cached.updatedAt === rec.updatedAt && cached.len === rec.steps.length) {
+      return cached.summary
+    }
+    const summary = summarizeSteps(rec.steps)
+    this._summaryCache.set(sessionId, { updatedAt: rec.updatedAt, len: rec.steps.length, summary })
+    return summary
+  }
+
   getSessionTelemetry(sessionId) {
-    const rec = sessionId ? this.data.sessions[sessionId] : undefined
+    const rec = isValidSessionId(sessionId) && Object.hasOwn(this.data.sessions, sessionId)
+      ? this.data.sessions[sessionId]
+      : undefined
     if (!rec) {
       return {
         sessionId: sessionId || '',
@@ -421,7 +626,7 @@ export class TelemetryStore {
       sessionId,
       updatedAt: rec.updatedAt,
       steps: rec.steps.slice(),
-      summary: summarizeSteps(rec.steps),
+      summary: this._getCachedSummary(sessionId, rec),
     }
   }
 
@@ -431,7 +636,7 @@ export class TelemetryStore {
       out.push({
         sessionId,
         updatedAt: rec.updatedAt,
-        summary: summarizeSteps(rec.steps),
+        summary: this._getCachedSummary(sessionId, rec),
       })
     }
     out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
@@ -439,6 +644,7 @@ export class TelemetryStore {
   }
 
   getParentSessionId(sessionId) {
+    if (!isValidSessionId(sessionId) || !Object.hasOwn(this.data.sessions, sessionId)) return null
     return this.data.sessions[sessionId]?.parentSessionId || null
   }
 
@@ -452,28 +658,33 @@ export class TelemetryStore {
   }
 
   deleteSession(sessionId) {
-    if (sessionId && this.data.sessions[sessionId]) {
+    if (isValidSessionId(sessionId) && Object.hasOwn(this.data.sessions, sessionId)) {
       delete this.data.sessions[sessionId]
+      this._summaryCache.delete(sessionId)
       this.scheduleSave()
     }
   }
 
-  _prune() {
+  _prune(protectedSessionId = null) {
     const keys = Object.keys(this.data.sessions)
     if (keys.length <= this.maxSessions) return
-    keys.sort((a, b) => (this.data.sessions[a]?.updatedAt || 0) - (this.data.sessions[b]?.updatedAt || 0))
+    const candidates = protectedSessionId ? keys.filter((k) => k !== protectedSessionId) : keys
+    candidates.sort((a, b) => (this.data.sessions[a]?.updatedAt || 0) - (this.data.sessions[b]?.updatedAt || 0))
     const drop = keys.length - this.maxSessions
-    for (let i = 0; i < drop; i += 1) {
-      delete this.data.sessions[keys[i]]
+    for (let i = 0; i < drop && i < candidates.length; i += 1) {
+      const k = candidates[i]
+      delete this.data.sessions[k]
+      this._summaryCache.delete(k)
     }
   }
 
   /** Debounce persistence: many steps in one turn share a single atomic write. */
   scheduleSave(delayMs = 250) {
+    if (this.newerVersionDetected) return this._writeQueue
     if (this._saveTimer) clearTimeout(this._saveTimer)
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null
-      const payload = JSON.stringify(this.data, null, 2)
+      const payload = JSON.stringify(this.data)
       const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
       this._writeQueue = writePromise
       writePromise.catch(() => {})
@@ -483,25 +694,30 @@ export class TelemetryStore {
   }
 
   async flush() {
+    if (this.newerVersionDetected) {
+      throw new Error(`Refusing to overwrite newer telemetry.json (version ${this.data.version} > ${CURRENT_TELEMETRY_VERSION})`)
+    }
     if (this._saveTimer) {
       clearTimeout(this._saveTimer)
       this._saveTimer = null
-      const payload = JSON.stringify(this.data, null, 2)
+      const payload = JSON.stringify(this.data)
       const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
       this._writeQueue = writePromise
-      writePromise.catch(() => {})
+      await writePromise
+      return
     }
     await this._writeQueue
   }
 
   async _atomicWrite(payload) {
-    await mkdir(dirname(this.filePath), { recursive: true })
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+    const dir = dirname(this.filePath)
+    await mkdir(dir, { recursive: true })
+    const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    await writeFile(tmpPath, payload, 'utf8')
     try {
-      await writeFile(tmp, payload, 'utf8')
-      await rename(tmp, this.filePath)
+      await rename(tmpPath, this.filePath)
     } catch (err) {
-      try { await unlink(tmp) } catch { /* ignore */ }
+      await unlink(tmpPath).catch(() => {})
       throw err
     }
   }

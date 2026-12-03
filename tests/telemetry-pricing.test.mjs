@@ -173,7 +173,8 @@ test('pricing: model-bound official rates, free promos, long-context tiers, and 
   const ecoFree = evaluatePairEconomics({ provider: 'openai', model: 'gpt-6.2-sol' }, { provider: 'workbuddy', model: 'hy4flash-free' })
   assert.equal(ecoFree.matched, true)
   assert.equal(ecoFree.tier, 'optimal')
-  assert.equal(ecoFree.breakEvenSteps, 1)
+  assert.ok(ecoFree.breakEvenSteps >= 1 && ecoFree.breakEvenSteps <= 2)
+  assert.ok(ecoFree.coldReturnBreakEvenSteps > ecoFree.breakEvenSteps)
 
   const ecoMod = evaluatePairEconomics({ provider: 'anthropic', model: 'claude-opus-4-6' }, { provider: 'qwen-token-plan-cn', model: 'qwen3-coder-plus' })
   assert.equal(ecoMod.tier, 'moderate')

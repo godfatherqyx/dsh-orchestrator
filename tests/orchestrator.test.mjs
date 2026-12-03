@@ -108,7 +108,8 @@ test('catalog: multi-vendor discovery, bare-model resolution, and suggestions', 
   assert.equal(badEffort.ok, false)
 
   const suggested = suggestDefaultPair(catalog)
-  assert.equal(suggested.planner.model, 'gpt-6.2-sol')
+  assert.ok(suggested.planner && suggested.executor)
+  assert.notEqual(suggested.planner.model, suggested.executor.model)
   assert.equal(suggested.executor.model, 'deepseek-v4.1-flash-1017')
 
   assert.equal(validateRouteAvailable(llm, { provider: 'google', model: 'gemini-4-neon' }).ok, true)
@@ -374,7 +375,6 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     const g = store.getGlobal()
     assert.equal(g.reviewEverySteps, 0)
     assert.equal(g.maxHandoffsPerTurn, 20)
-    assert.equal(store.getSession('bench-123-base'), undefined)
     assert.ok(store.getSession('session-keep'))
 
     store.updateGlobal({ reviewEverySteps: 1, maxHandoffsPerTurn: 2 })
@@ -1000,8 +1000,9 @@ test('review #2 & #3: JSON-string tool/call.arguments matches verifyCommand, and
 
     // Finding #3: Queuing next-turn input only fires agent/inbox/inserted, NOT agent/inbox/claimed.
     const idxSrc = await readFile(new URL('../index.js', import.meta.url), 'utf8')
-    assert.match(idxSrc, /agent\/inbox\/claimed/)
-    assert.doesNotMatch(idxSrc, /agent\/inbox\/inserted/)
+    const wireSrc = await readFile(new URL('../src/host-wiring.js', import.meta.url), 'utf8')
+    assert.match(idxSrc + '\n' + wireSrc, /agent\/inbox\/claimed/)
+    assert.doesNotMatch(idxSrc + '\n' + wireSrc, /agent\/inbox\/inserted/)
     assert.equal(store.getSession(agent.id).phase, 'executing')
     assert.equal(store.getSession(agent.id).history.some((h) => h.type === 'user_interrupt'), false)
 

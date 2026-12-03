@@ -136,12 +136,37 @@ export function parseRouteInput(rawInput, catalog, optionalEffort, options = {})
   let model = ''
   let effort = typeof optionalEffort === 'string' && optionalEffort.trim() ? optionalEffort.trim() : undefined
 
-  // Allow optional "@effort" suffix as shorthand, e.g. openai/gpt-6.2-sol@high
+  // Allow optional "@effort" suffix when suffix is a known/intended effort,
+  // preserving versioned model IDs like Vertex AI "claude-3-7-sonnet@20250219".
+  const STANDARD_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'])
   let mainPart = trimmed
   const atIdx = trimmed.lastIndexOf('@')
   if (atIdx > 0 && !effort) {
-    mainPart = trimmed.slice(0, atIdx).trim()
-    effort = trimmed.slice(atIdx + 1).trim() || undefined
+    const candidateBase = trimmed.slice(0, atIdx).trim()
+    const candidateSuffix = trimmed.slice(atIdx + 1).trim()
+    const ciBase = candidateBase.toLowerCase()
+    const providersList = catalog?.providers || []
+    const exactFullMatch = providersList.some((p) => (p.models || []).some((m) => m.id.toLowerCase() === trimmed.toLowerCase() || `${p.id}/${m.id}`.toLowerCase() === trimmed.toLowerCase()))
+    if (!exactFullMatch) {
+      let matchedModel = null
+      const slashInBase = candidateBase.indexOf('/')
+      if (slashInBase > 0) {
+        const pId = candidateBase.slice(0, slashInBase).trim()
+        const mId = candidateBase.slice(slashInBase + 1).trim().toLowerCase()
+        matchedModel = providersList.find((p) => p.id === pId)?.models?.find((m) => m.id.toLowerCase() === mId) || null
+      } else {
+        for (const p of providersList) {
+          const hit = (p.models || []).find((m) => m.id.toLowerCase() === ciBase)
+          if (hit) { matchedModel = hit; break }
+        }
+      }
+      const supportedByModel = Boolean(matchedModel?.reasoningEfforts?.some((e) => e.id === candidateSuffix))
+      const looksLikeVersion = /^(?:\d{4,8}|v\d[\w.-]*|latest|preview)$/i.test(candidateSuffix)
+      if (supportedByModel || STANDARD_EFFORTS.has(candidateSuffix.toLowerCase()) || (matchedModel && !looksLikeVersion)) {
+        mainPart = candidateBase
+        effort = candidateSuffix || undefined
+      }
+    }
   }
 
   const slashIdx = mainPart.indexOf('/')
@@ -300,10 +325,25 @@ export function suggestDefaultPair(catalog) {
   const all = []
   for (const p of catalog?.providers || []) {
     for (const m of p.models || []) {
-      all.push({ provider: p.id, model: m.id, name: m.name })
+      const pr = m.pricing || null
+      const blended = pr?.matched
+        ? (pr.isFree ? 0 : (0.6 * (pr.output || 0) + 0.4 * (pr.input || 0)))
+        : null
+      all.push({ provider: p.id, model: m.id, name: m.name, blended })
     }
   }
   if (all.length === 0) return { planner: null, executor: null }
+
+  const priced = all.filter((x) => typeof x.blended === 'number')
+  let planner = null
+  let executor = null
+  if (priced.length >= 2) {
+    const sorted = [...priced].sort((a, b) => b.blended - a.blended)
+    if (sorted[0].blended > sorted[sorted.length - 1].blended) {
+      planner = { provider: sorted[0].provider, model: sorted[0].model }
+      executor = { provider: sorted[sorted.length - 1].provider, model: sorted[sorted.length - 1].model }
+    }
+  }
 
   const findPreferred = (patterns) => {
     for (const pat of patterns) {
@@ -313,23 +353,19 @@ export function suggestDefaultPair(catalog) {
     return null
   }
 
-  const planner = findPreferred([
-    /^openai\/gpt-6\.2-sol$/i,
-    /gemini-4-neon|neon/i,
-    /^openai\/gpt-6\.\d+-sol$/i,
-    /qwen4-max/i,
-    /deepseek-reasoner|r1|pro|max|sol|opus/i,
-  ]) || { provider: all[0].provider, model: all[0].model }
+  if (!planner) {
+    planner = findPreferred([
+      /\b(?:opus|pro|max|sol|neon|reasoner|r1)\b/i,
+    ]) || { provider: all[0].provider, model: all[0].model }
+  }
 
-  const executor = findPreferred([
-    /deepseek-v4\.1-flash-1017/i,
-    /deepseek.*flash/i,
-    /flash|mini|lite|fast|haiku|luna/i,
-  ]) || { provider: all[all.length - 1].provider, model: all[all.length - 1].model }
+  if (!executor) {
+    executor = findPreferred([
+      /deepseek.*flash/i,
+      /\b(?:flash|mini|lite|fast|haiku|luna|nano)\b/i,
+    ]) || { provider: all[all.length - 1].provider, model: all[all.length - 1].model }
+  }
 
-  // A one-model catalog would otherwise yield Planner === Executor, and the UI
-  // "apply suggested pair" button would silently enable a no-op orchestration.
-  // Return no suggestion unless the two routes actually differ.
   const plannerKey = `${planner.provider}/${planner.model}`
   const executorKey = `${executor.provider}/${executor.model}`
   if (plannerKey === executorKey) return { planner: null, executor: null }

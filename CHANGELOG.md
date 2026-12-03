@@ -2,6 +2,24 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.6.0 — Host-contract fixes, guard overhaul, telemetry & UI hardening
+
+- **Host-contract & Isolated Worker fixes**:
+  - Fixed `subagents.startActivation` parameter (`prompt` instead of `content`) so Isolated Workers launch cleanly on DSH `0.2.2-rc.2`.
+  - Isolated `origin: 'subagent'` children across **all** controller hooks (`checkGuard`, `onPreStep`, `onTurnStopping`, `onAgentStatus`, `isToolAdmitted`, `getPromptSection`, `stabilizePromptAssembly`) while keeping ordinary historical session forks (`origin` unset) orchestrable.
+  - Unified `stopReason` settlement (`completed`, `aborted`, `error`, `max-tokens`, `refusal`) with idempotent single-history-entry emission; `resumeWorkerId` now enforces `maxParallelWorkers` & target/modified-file overlap checks and updates `targetFiles`/`verifyCommand`; Isolated Worker turns now trigger parent final review and record `completedTurns`.
+  - `tools/post-execute` now captures structured foreground Bash `exitCode`, `signal`, and `timedOut` so nonzero exits (`isError: false`) fail verification, trigger `smart` review, and withhold `firstPassTurns`.
+- **Security, persistence & concurrency**:
+  - Hardened `sessions` & `telemetry.sessions` against `__proto__`/`constructor`/`prototype` pollution (`Object.create(null)`, `isValidSessionId`, `Object.hasOwn`).
+  - Fixed full-store eviction in `ensureSession`, backed up corrupt `state.json`/`telemetry.json` to `.corrupt-<ts>` (refusing to overwrite newer versions), added text length caps, and serialized per-session RPC mutations so concurrent save failures never cross-corrupt memory and disk.
+  - Made `forceHandback` select-before-commit atomic; added `Promise.race` timeout + `(turnSeq, configGen, expectedPhase)` re-validation to idle compaction; stopped running Workers on disable/dispose and required host interrupt support in `stopWorker`.
+  - Capped `maxFinalReviewRounds` for **both** dedicated Reviewer and Planner self-review; ensured switching execution mode does not interrupt active `executing`/`reviewing`.
+- **Read-only guard & telemetry/UI accuracy**:
+  - Upgraded `detectMutatingShellCommand` with structural segment/wrapper unwrapping (`if`/`for`/`(...)`/`{...}`/`env`/`command`/`nohup`/`timeout`), pipe-to-shell detection, and a read-only command allow-list; fail-closed unparseable shell tool args.
+  - Counted billed `assistant/attempt` retries and stream-only `assistant/message` usage while separating logical `stepCount` from `attemptCount`; unified `runtimeCostsByKey`, per-session cache/switch aggregation, round-trip break-even calculation (server-authoritative), `approximate` prefix-match flags, `/orchestrator usage` parent-child parity, `getTelemetry` `cacheMetrics`, and independent global vs per-session client refreshes.
+- **CI, host-wiring tests & docs**:
+  - Extracted `src/host-wiring.js` with FakeCordisHost contract tests (`tests/host-contract.test.mjs`), added per-file `scripts/check-syntax.mjs`, trimmed screenshots from npm `files`, expanded CI to Linux/macOS/Windows + `npm run smoke`, and synced all documentation.
+
 ## 0.5.1 — Cordis v4 `static inject` hotfix
 
 - **Fixed `/api/orchestrator/*` HTTP 404**: restored Cordis v4 array syntax (`static inject = ['agents', 'llm', 'tools', 'systemPrompt']`) in `index.js` — Cordis v4 `Inject.resolve()` treats object keys (`{ required, optional }`) as literal required service names, which stalled `OrchestratorService` startup. Optional services (`compaction`, `subagents`, `remoteAccess`, `userQuestions`) continue to resolve dynamically via `ctx.get(...)` and reactive `ctx.inject(['subagents'], ...)`.
@@ -11,7 +29,7 @@ All notable changes to DSH-Orchestrator are documented here. Versions follow sem
 
 - **Isolated Worker execution (`spawn` + warm rework)**: added `executionMode` (`auto` / `inline` / `isolated`) and `maxParallelWorkers` (`1..5`). In `isolated` mode, Planner delegates self-contained tasks to clean `ctx.subagents` (`spawn`) Workers without switching the parent model (zero Planner switch tax), enforces `maxParallelWorkers` and `targetFiles` overlap checks, supports `resumeWorkerId` follow-up fixes via `sendMessage` reusing the Worker's warm KV cache, and exposes `stopWorker` (RPC, UI button, and `/orchestrator stop-worker`).
 - **Parent-child telemetry merging**: `TelemetryStore` and `src/remote.js` automatically associate child sessions via `parentSession` and fold child Worker steps, cache metrics, and costs into the parent session's Impact & Sessions views.
-- **Fixed Cordis `optional inject` wiring**: declared `compaction`, `subagents`, `remoteAccess`, and `userQuestions` in `OrchestratorService.static inject.optional` so DSH 0.2.2 host services actually resolve at runtime, and surfaced live `hostCapabilities` in UI & `/orchestrator status`.
+- **Fixed Cordis `optional inject` wiring (superseded by `v0.5.1`)**: originally declared `compaction`, `subagents`, `remoteAccess`, and `userQuestions` in `static inject.optional` (reverted to array `static inject` + `ctx.get(...)` in `v0.5.1`), and surfaced live `hostCapabilities` in UI & `/orchestrator status`.
 - **Modified-file tracking & out-of-bounds review**: tracks files edited via `edit`/`write`/`apply_patch`, surfaces them in `[plan review]` and the right sidebar, and triggers `smart` final review automatically whenever edits fall outside `targetFiles`.
 - **Streamlined progressive-disclosure UI**: redesigned Control Center with a 3-step onboarding guide, 3 one-click scenario presets, execution mode cards, host capability health pills, and collapsible advanced drawers; simplified Composer popover; upgraded right sidebar with next-turn forecast, 200K+ switch-tax warning, and live Isolated Worker cards.
 - **Host smoke verification**: added `scripts/smoke-host.mjs` (`npm run smoke`) to verify optional host service wiring, all 9 Typert RPCs, and the full Isolated Worker lifecycle.

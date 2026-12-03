@@ -142,8 +142,11 @@ dsh plugin --profile desktop add "$(pwd)"
 | Command | Description |
 | :--- | :--- |
 | `/orchestrator status` | Show current session phase, Planner/Executor/Reviewer routes, and policies |
-| `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session |
+| `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session (including child Workers) |
 | `/orchestrator on` / `off` | Enable or disable orchestration for the current session |
+| `/orchestrator mode <auto\|inline\|isolated>` | Switch execution mode (`auto`, `inline`, or `isolated` Worker) |
+| `/orchestrator stop-worker <workerId>` | Stop a running Isolated Worker |
+| `/orchestrator set <role> <model> [effort]` | Alias form to configure a role route (`planner`/`executor`/`fallback`/`reviewer`) |
 | `/orchestrator exec [once]` | Switch to Direct Executor in the same session (`once` restores Orchestrated mode after one turn; escalates if stuck) |
 | `/orchestrator plan` | Return from Direct Executor to Orchestrated Planner mode |
 | `/orchestrator pair <planner> <executor> [--custom]` | Set both Planner and Executor models for the session |
@@ -177,7 +180,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.5.1` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Hotfix Cordis v4 `static inject` array syntax fixing `/api/orchestrator/*` HTTP 404; includes all `v0.5.0` Isolated Worker & UI upgrades |
+| `v0.6.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Host-contract fixes (`prompt`, `origin: 'subagent'`, `tools/post-execute` exit codes, `assistant/attempt`), allow-list read-only guard, `__proto__` & serialized persistence hardening, round-trip break-even, and cross-OS CI |
+| `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Hotfix Cordis v4 `static inject` array syntax fixing `/api/orchestrator/*` HTTP 404; includes all `v0.5.0` Isolated Worker & UI upgrades |
 | `v0.5.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Isolated Worker execution (`spawn` + `sendMessage` resume + parallel overlap guard), parent-child telemetry merging, out-of-bounds review & simplified UI |
 | `v0.4.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct mode, native host idle compaction, `fallbackExecutor` failover, per-session right sidebar, atomic model switches & hardened guards |
 | `v0.3.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Optional dedicated Reviewer loop + per-role-model token/cost breakdown & v0.3.2 follow-up hardening |

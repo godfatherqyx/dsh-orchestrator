@@ -2,14 +2,20 @@
  * Typert remote-method core, extracted from index.js so it can be unit-tested
  * without resolving host packages (@deepseek-ai/cordis, dsh-tools, typert).
  *
- * OrchestratorService keeps the 8 public methods with their simple signatures
+ * OrchestratorService keeps the 9 public methods with their simple signatures
  * (required by the typert gateway) and delegates here. All dependencies are
  * injected explicitly; no `ctx` or host service is imported.
  */
 import { classifyRoute, fetchModelCatalog, suggestDefaultPair } from './catalog.js'
-import { attachCatalogPricing, calculateOrchestratorSavings, calculateStepsCost } from './pricing.js'
-import { analyzeCacheTelemetry, computeSteadyStateHitRate, summarizeSteps } from './telemetry.js'
-import { normalizeRoute } from './storage.js'
+import {
+  attachCatalogPricing,
+  calculateOrchestratorSavings,
+  calculateStepsCost,
+  evaluatePairEconomics,
+  extractRuntimeCostsByKey,
+} from './pricing.js'
+import { aggregateCacheTelemetry, aggregateSessionTelemetry, summarizeSteps } from './telemetry.js'
+import { isValidSessionId, normalizeRoute } from './storage.js'
 
 export function createOrchestratorRemote({
   store,
@@ -22,6 +28,31 @@ export function createOrchestratorRemote({
   canAccessSession = () => true,
 } = {}) {
   let catalogCache = null
+  const mutationQueues = new Map()
+
+  function enqueueMutation(key, fn) {
+    const prev = mutationQueues.get(key) || Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    mutationQueues.set(key, next)
+    next.finally(() => {
+      if (mutationQueues.get(key) === next) mutationQueues.delete(key)
+    }).catch(() => {})
+    return next
+  }
+
+  function currentRuntimeCostsByKey() {
+    return catalogCache?.raw ? extractRuntimeCostsByKey(catalogCache.raw) : {}
+  }
+
+  function buildStorageHealth() {
+    const sh = typeof store.getHealth === 'function' ? store.getHealth() : {}
+    const th = typeof telemetry?.getHealth === 'function' ? telemetry.getHealth() : {}
+    return {
+      stateCorruptBackup: sh.corruptBackupPath || null,
+      telemetryCorruptBackup: th.corruptBackupPath || null,
+      newerVersionDetected: Boolean(sh.newerVersionDetected || th.newerVersionDetected),
+    }
+  }
 
   function snapshotGlobal() {
     const prev = structuredClone(store.data.global)
@@ -57,18 +88,14 @@ export function createOrchestratorRemote({
 
   function buildImpactAndSessions() {
     const overrides = store.getPricingOverrides()
-    const telMap = new Map(telemetry.listSessionSummaries().map((t) => [t.sessionId, t.summary]))
+    const runtimeCosts = currentRuntimeCostsByKey()
     const rawSessions = controller.listSessionsSummary().filter((s) => canAccessSession(s.sessionId))
     const rawSessionIds = new Set(rawSessions.map((s) => s.sessionId))
 
-    // Group child worker telemetry under their parent session when the parent exists.
-    const childrenByParent = new Map()
     const hiddenChildIds = new Set()
     for (const [cid, rec] of Object.entries(telemetry.data.sessions || {})) {
       const pid = rec?.parentSessionId
       if (!pid || !canAccessSession(cid) || !rawSessionIds.has(pid)) continue
-      if (!childrenByParent.has(pid)) childrenByParent.set(pid, [])
-      childrenByParent.get(pid).push(cid)
       hiddenChildIds.add(cid)
     }
 
@@ -98,24 +125,30 @@ export function createOrchestratorRemote({
     let totalSingleUsd = 0
     let totalSingleSteps = 0
     const unpricedModelSet = new Set()
+    const approximateModelSet = new Set()
 
     const sessions = rawSessions.filter((s) => !hiddenChildIds.has(s.sessionId)).map((s) => {
-      const childIds = childrenByParent.get(s.sessionId) || []
-      const baseSteps = telemetry.data.sessions?.[s.sessionId]?.steps || []
-      const childStepsList = childIds.flatMap((cid) => telemetry.data.sessions?.[cid]?.steps || [])
-      const steps = childStepsList.length > 0
-        ? [...baseSteps, ...childStepsList].sort((a, b) => (a.ts || 0) - (b.ts || 0))
-        : baseSteps
-      const tel = childStepsList.length > 0 ? summarizeSteps(steps) : (telMap.get(s.sessionId) || null)
+      const agg = aggregateSessionTelemetry(telemetry, s.sessionId, {
+        canAccessSession,
+        overrides,
+        runtimeCostsByKey: runtimeCosts,
+      })
+      const steps = agg.steps
+      const tel = steps.length > 0 ? agg.summary : null
       const orchSteps = steps.filter((st) => st?.role !== 'single')
       const singleSteps = steps.filter((st) => st?.role === 'single')
       const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || orchSteps.length > 0)
-      const savings = orchSteps.length > 0 && s.planner ? calculateOrchestratorSavings(steps, s.planner, overrides) : null
-      const cacheMetrics = orchSteps.length > 0 ? analyzeCacheTelemetry(orchSteps) : null
+      const orchGroups = agg.sessionStepGroups
+        .map((g) => g.filter((st) => st?.role !== 'single'))
+        .filter((g) => g.length > 0)
+      const savings = orchSteps.length > 0 && s.planner
+        ? calculateOrchestratorSavings(orchGroups, s.planner, overrides, runtimeCosts)
+        : null
+      const cacheMetrics = agg.cacheMetrics
 
       if (singleSteps.length > 0) {
-        totalSingleSteps += singleSteps.length
-        totalSingleUsd += calculateStepsCost(singleSteps, overrides).totalUsd
+        totalSingleSteps += singleSteps.filter((st) => !st?.isAttempt).length
+        totalSingleUsd += calculateStepsCost(singleSteps, overrides, runtimeCosts).totalUsd
       }
 
       if (isOrchestrated && (orchSteps.length > 0 || (s.completedTurns || 0) > 0)) {
@@ -146,6 +179,7 @@ export function createOrchestratorRemote({
           totalActualReviewerUsd += savings.byRole?.reviewer || 0
           totalSwitchTaxUsd += savings.switchTaxUsd || 0
           for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
+          for (const key of savings.approximateModels || []) approximateModelSet.add(key)
           if (typeof savings.plannerOnlyUsd === 'number') {
             totalPlannerOnlyUsd += savings.plannerOnlyUsd
             totalSavedUsd += savings.savedUsd || 0
@@ -156,22 +190,13 @@ export function createOrchestratorRemote({
 
       return {
         ...s,
-        childCount: childIds.length,
-        childSteps: childStepsList.length,
+        childCount: agg.childSessions.length,
+        childSteps: agg.childSessions.reduce((acc, c) => acc + (c.stepCount || 0), 0),
         telemetry: tel
           ? {
               ...tel,
               executorSteadyHitRate: cacheMetrics?.executorSteadyHitRate ?? null,
-              cacheMetrics: cacheMetrics
-                ? {
-                    overallHitRate: cacheMetrics.overallHitRate,
-                    sameModelSteadyHitRate: cacheMetrics.sameModelSteadyHitRate,
-                    executorSteadyHitRate: cacheMetrics.executorSteadyHitRate,
-                    switchCount: cacheMetrics.switchCount,
-                    switchHitRate: cacheMetrics.switchHitRate,
-                    switchUncachedTokens: cacheMetrics.switchUncachedTokens,
-                  }
-                : null,
+              cacheMetrics: tel.cacheMetrics || null,
             }
           : null,
         savings,
@@ -179,7 +204,7 @@ export function createOrchestratorRemote({
     })
 
     const impactSummary = summarizeSteps(orchestratedSteps)
-    const impactCost = calculateStepsCost(orchestratedSteps, overrides)
+    const impactCost = calculateStepsCost(orchestratedSteps, overrides, runtimeCosts)
     const firstPassRate = totalCompletedTurns > 0 ? totalFirstPassTurns / totalCompletedTurns : null
     const reworkTurns = Math.max(0, totalCompletedTurns - totalFirstPassTurns)
     const orchStepCount = (impactSummary.byRole?.planner?.stepCount || 0)
@@ -214,6 +239,7 @@ export function createOrchestratorRemote({
       savedUsd: pricedSessionCount > 0 ? totalSavedUsd : null,
       savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
       unpricedModels: [...unpricedModelSet].sort(),
+      approximateModels: [...approximateModelSet].sort(),
     }
     return { sessions, impact }
   }
@@ -226,13 +252,19 @@ export function createOrchestratorRemote({
       raw = await fetchModelCatalog(llm)
       catalogCache = { ts: Date.now(), raw }
     }
-    const enriched = attachCatalogPricing(raw, store.getPricingOverrides())
+    const overrides = store.getPricingOverrides()
+    const runtimeCosts = extractRuntimeCostsByKey(raw)
+    const enriched = attachCatalogPricing(raw, overrides)
     const suggestedPair = suggestDefaultPair(enriched)
     const g = store.getGlobal()
     const statusFor = (r) => (!r ? 'unconfigured' : classifyRoute(llm, r, raw).status)
+    const pairEconomics = (g.planner && g.executor)
+      ? evaluatePairEconomics(g.planner, g.executor, overrides, runtimeCosts)
+      : null
     return {
       ...enriched,
       suggestedPair,
+      pairEconomics,
       routeStatus: {
         planner: statusFor(g.planner),
         executor: statusFor(g.executor),
@@ -245,15 +277,31 @@ export function createOrchestratorRemote({
 
   async function getState(sessionId) {
     if (typeof sessionId === 'string' && sessionId.trim()) {
+      if (!isValidSessionId(sessionId)) {
+        throw new Error('Invalid sessionId.')
+      }
       if (!canAccessSession(sessionId)) {
         throw new Error('Forbidden: caller does not have access to this session.')
       }
-      return controller.getSnapshot(sessionId)
+      const snap = controller.getSnapshot(sessionId)
+      const overrides = store.getPricingOverrides()
+      const runtimeCosts = currentRuntimeCostsByKey()
+      const pairEconomics = (snap.effective?.planner && snap.effective?.executor)
+        ? evaluatePairEconomics(snap.effective.planner, snap.effective.executor, overrides, runtimeCosts, snap.session?.lastBilledInput || 100000)
+        : null
+      return { ...snap, pairEconomics, storageHealth: buildStorageHealth() }
     }
     const snap = controller.getSnapshot(undefined)
     const { sessions, impact } = buildImpactAndSessions()
+    const overrides = store.getPricingOverrides()
+    const runtimeCosts = currentRuntimeCostsByKey()
+    const pairEconomics = (snap.global?.planner && snap.global?.executor)
+      ? evaluatePairEconomics(snap.global.planner, snap.global.executor, overrides, runtimeCosts)
+      : null
     return {
       ...snap,
+      pairEconomics,
+      storageHealth: buildStorageHealth(),
       hostCapabilities: typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null,
       sessions,
       impact,
@@ -273,13 +321,13 @@ export function createOrchestratorRemote({
     const routeFields = ['planner', 'executor', 'fallbackExecutor', 'reviewer']
     const needsCatalog = routeFields.some((role) => patch[role])
     let catalog = null
-    if (needsCatalog) catalog = (await getCatalog(false)) // fresh/TTL catalog for writes
+    if (needsCatalog) catalog = (await getCatalog(false))
     const normalized = {}
     for (const role of routeFields) {
       if (!patch[role]) continue
       const r = normalizeRoute(patch[role])
       if (!r) return { ok: false, error: `Invalid ${role} route.` }
-      if (current && routeKey(current[role]) === routeKey(r)) continue // unchanged stored custom route
+      if (current && routeKey(current[role]) === routeKey(r)) continue
       const sameStoredModel = Boolean(current && current[role] && modelKey(current[role]) === modelKey(r))
       const av = classifyRoute(llm, r, catalog?.providers ? catalog : null)
       if (!av.ok) return { ok: false, error: av.error }
@@ -299,132 +347,144 @@ export function createOrchestratorRemote({
     return { ok: true, normalized }
   }
 
-  async function updateGlobal(patch) {
-    const checked = await validateRoutePatch(patch, store.getGlobal())
-    if (!checked.ok) return { ok: false, error: checked.error }
-    const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
-    const restore = snapshotGlobal()
-    const next = store.updateGlobal(effectivePatch)
-    const rollbackErr = await flushOrRollback(restore, 'Failed to persist global settings')
-    if (rollbackErr) return rollbackErr
-    for (const agent of getAgents()) {
-      if (agent.status === 'idle') syncAgentModelForPhase(agent)
-    }
-    return { ok: true, global: next }
+  function updateGlobal(patch) {
+    return enqueueMutation('__global__', async () => {
+      const checked = await validateRoutePatch(patch, store.getGlobal())
+      if (!checked.ok) return { ok: false, error: checked.error }
+      const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+      const restore = snapshotGlobal()
+      const next = store.updateGlobal(effectivePatch)
+      const rollbackErr = await flushOrRollback(restore, 'Failed to persist global settings')
+      if (rollbackErr) return rollbackErr
+      for (const agent of getAgents()) {
+        controller.bumpConfigGen?.(agent.id)
+        if (agent.status === 'idle') syncAgentModelForPhase(agent)
+      }
+      return { ok: true, global: next }
+    })
   }
 
-  async function updateSession(sessionId, patch) {
-    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
-    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    const current = store.getEffective(sessionId)
-    const checked = await validateRoutePatch(patch, current)
-    if (!checked.ok) return { ok: false, error: checked.error }
-    const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
-    const restore = snapshotSession(sessionId)
-    if (effectivePatch?.enabled === true) {
-      const state = store.ensureSession(sessionId)
-      state.entered = true
-      state.phase = 'planning'
-      state.directOnce = false
-      state.executorStepsSinceReview = 0
-    } else if (effectivePatch?.enabled === false) {
-      const state = store.getSession(sessionId)
-      if (state) {
+  function updateSession(sessionId, patch) {
+    if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
+    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    return enqueueMutation(sessionId, async () => {
+      const current = store.getEffective(sessionId)
+      const checked = await validateRoutePatch(patch, current)
+      if (!checked.ok) return { ok: false, error: checked.error }
+      const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
+      const restore = snapshotSession(sessionId)
+      if (effectivePatch?.enabled === true) {
+        const state = store.ensureSession(sessionId)
+        state.entered = true
         state.phase = 'planning'
         state.directOnce = false
         state.executorStepsSinceReview = 0
+      } else if (effectivePatch?.enabled === false) {
+        const state = store.getSession(sessionId)
+        if (state) {
+          state.phase = 'planning'
+          state.directOnce = false
+          state.executorStepsSinceReview = 0
+        }
       }
-    }
-    store.updateSession(sessionId, effectivePatch)
-    if (effectivePatch && 'executor' in effectivePatch && typeof controller.onExecutorRouteUpdated === 'function') {
-      controller.onExecutorRouteUpdated(sessionId)
-    }
-    if (effectivePatch && 'directExecutor' in effectivePatch) {
-      if (typeof controller.setDirectMode !== 'function') {
-        restore()
-        return { ok: false, error: 'Direct mode is not supported by controller.' }
+      store.updateSession(sessionId, effectivePatch)
+      controller.bumpConfigGen?.(sessionId)
+      if (effectivePatch && 'executor' in effectivePatch && typeof controller.onExecutorRouteUpdated === 'function') {
+        controller.onExecutorRouteUpdated(sessionId)
       }
-      const dm = controller.setDirectMode(sessionId, effectivePatch.directExecutor, getAgent(sessionId))
-      if (!dm?.ok) {
-        restore()
-        return { ok: false, error: dm?.error || 'Failed to update Direct Executor mode.' }
+      if (effectivePatch && 'directExecutor' in effectivePatch) {
+        if (typeof controller.setDirectMode !== 'function') {
+          restore()
+          return { ok: false, error: 'Direct mode is not supported by controller.' }
+        }
+        const dm = controller.setDirectMode(sessionId, effectivePatch.directExecutor, getAgent(sessionId))
+        if (!dm?.ok) {
+          restore()
+          return { ok: false, error: dm?.error || 'Failed to update Direct Executor mode.' }
+        }
       }
-    }
-    const rollbackErr = await flushOrRollback(restore, 'Failed to persist session settings')
-    if (rollbackErr) return rollbackErr
-    if (effectivePatch?.enabled === false && typeof controller.clearRuntime === 'function') {
-      controller.clearRuntime(sessionId)
-    }
-    const agent = getAgent(sessionId)
-    if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
-      syncAgentModelForPhase(agent)
-    }
-    return { ok: true, ...controller.getSnapshot(sessionId) }
+      const rollbackErr = await flushOrRollback(restore, 'Failed to persist session settings')
+      if (rollbackErr) return rollbackErr
+      if (effectivePatch?.enabled === false) {
+        if (typeof controller.stopAllWorkers === 'function') {
+          await controller.stopAllWorkers(sessionId)
+        }
+        if (typeof controller.clearRuntime === 'function') {
+          controller.clearRuntime(sessionId)
+        }
+      }
+      const agent = getAgent(sessionId)
+      if (agent && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
+        syncAgentModelForPhase(agent)
+      }
+      return { ok: true, ...controller.getSnapshot(sessionId) }
+    })
   }
 
-  async function resetSession(sessionId) {
-    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
-    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    const restore = snapshotSession(sessionId)
-    store.resetSessionOverrides(sessionId)
-    const rollbackErr = await flushOrRollback(restore, 'Failed to persist session reset')
-    if (rollbackErr) return rollbackErr
-    const agent = getAgent(sessionId)
-    if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
-    return { ok: true, ...controller.getSnapshot(sessionId) }
+  function resetSession(sessionId) {
+    if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
+    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    return enqueueMutation(sessionId, async () => {
+      const restore = snapshotSession(sessionId)
+      store.resetSessionOverrides(sessionId)
+      controller.bumpConfigGen?.(sessionId)
+      const rollbackErr = await flushOrRollback(restore, 'Failed to persist session reset')
+      if (rollbackErr) return rollbackErr
+      const agent = getAgent(sessionId)
+      if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
+      return { ok: true, ...controller.getSnapshot(sessionId) }
+    })
   }
 
-  async function forceHandback(sessionId) {
-    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
-    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    const restore = snapshotSession(sessionId)
-    const snap = controller.forceHandback(sessionId, getAgent(sessionId))
-    const rollbackErr = await flushOrRollback(restore, 'Failed to persist handback')
-    if (rollbackErr) return rollbackErr
-    return { ok: true, ...snap }
+  function forceHandback(sessionId) {
+    if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
+    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    return enqueueMutation(sessionId, async () => {
+      const restore = snapshotSession(sessionId)
+      const snap = controller.forceHandback(sessionId, getAgent(sessionId))
+      if (snap && snap.ok === false) {
+        restore()
+        return { ok: false, error: snap.error || 'Failed to hand back to Planner.' }
+      }
+      const rollbackErr = await flushOrRollback(restore, 'Failed to persist handback')
+      if (rollbackErr) return rollbackErr
+      return { ok: true, ...snap }
+    })
   }
 
   async function getTelemetry(sessionId) {
     if (typeof sessionId === 'string' && sessionId.trim()) {
+      if (!isValidSessionId(sessionId)) {
+        throw new Error('Invalid sessionId.')
+      }
       if (!canAccessSession(sessionId)) {
         throw new Error('Forbidden: caller does not have access to this session.')
       }
-      const sessionTel = telemetry.getSessionTelemetry(sessionId)
       const overrides = store.getPricingOverrides()
-      const childIds = typeof telemetry.getChildSessionIds === 'function'
-        ? telemetry.getChildSessionIds(sessionId).filter((cid) => canAccessSession(cid))
-        : []
-      const childSessions = []
-      if (childIds.length > 0) {
-        const mergedSteps = sessionTel.steps.slice()
-        for (const cid of childIds) {
-          const cTel = telemetry.getSessionTelemetry(cid)
-          if (cTel.steps.length > 0) {
-            mergedSteps.push(...cTel.steps)
-            const cCost = calculateStepsCost(cTel.steps, overrides)
-            childSessions.push({
-              sessionId: cid,
-              workerKind: telemetry.data.sessions?.[cid]?.workerKind || 'subagent',
-              stepCount: cTel.summary.stepCount,
-              total: cTel.summary.total,
-              cacheHitRate: cTel.summary.cacheHitRate,
-              costUsd: cCost.totalUsd,
-            })
-          }
-        }
-        mergedSteps.sort((a, b) => (a.ts || 0) - (b.ts || 0))
-        sessionTel.steps = mergedSteps
-        sessionTel.summary = summarizeSteps(mergedSteps)
+      const runtimeCosts = currentRuntimeCostsByKey()
+      const agg = aggregateSessionTelemetry(telemetry, sessionId, {
+        canAccessSession,
+        overrides,
+        runtimeCostsByKey: runtimeCosts,
+      })
+      const sessionTel = {
+        sessionId: agg.sessionId,
+        updatedAt: agg.updatedAt,
+        steps: agg.steps,
+        summary: agg.summary,
+        childSessions: agg.childSessions,
       }
-      if (sessionTel && sessionTel.steps.length > 0) {
+      if (agg.steps.length > 0) {
         const eff = store.getEffective(sessionId)
-        sessionTel.summary.executorSteadyHitRate = computeSteadyStateHitRate(sessionTel.steps, 'executor')
-        sessionTel.cost = calculateStepsCost(sessionTel.steps, overrides)
+        sessionTel.cost = calculateStepsCost(agg.steps, overrides, runtimeCosts)
+        const orchGroups = agg.sessionStepGroups
+          .map((g) => g.filter((st) => st?.role !== 'single'))
+          .filter((g) => g.length > 0)
         sessionTel.savings = eff?.planner
-          ? calculateOrchestratorSavings(sessionTel.steps, eff.planner, overrides)
+          ? calculateOrchestratorSavings(orchGroups, eff.planner, overrides, runtimeCosts)
           : null
       }
-      return { session: { ...sessionTel, childSessions } }
+      return { session: sessionTel }
     }
     return {
       session: null,
@@ -432,17 +492,19 @@ export function createOrchestratorRemote({
     }
   }
 
-  async function updatePricingOverride(modelKey, pricing) {
-    if (!modelKey || typeof modelKey !== 'string') return { ok: false, error: 'modelKey is required.' }
-    const restore = snapshotPricing()
-    const overrides = store.setPricingOverride(modelKey, pricing)
-    const rollbackErr = await flushOrRollback(restore, 'Failed to persist pricing override')
-    if (rollbackErr) return rollbackErr
-    return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
+  function updatePricingOverride(modelKeyParam, pricing) {
+    if (!modelKeyParam || typeof modelKeyParam !== 'string') return Promise.resolve({ ok: false, error: 'modelKey is required.' })
+    return enqueueMutation('__global__', async () => {
+      const restore = snapshotPricing()
+      const overrides = store.setPricingOverride(modelKeyParam, pricing)
+      const rollbackErr = await flushOrRollback(restore, 'Failed to persist pricing override')
+      if (rollbackErr) return rollbackErr
+      return { ok: true, pricingOverrides: overrides, catalog: await getCatalog(false) }
+    })
   }
 
   async function stopWorker(sessionId, workerId) {
-    if (!sessionId || typeof sessionId !== 'string') return { ok: false, error: 'sessionId is required.' }
+    if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
     if (!workerId || typeof workerId !== 'string') return { ok: false, error: 'workerId is required.' }
     if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
     if (typeof controller.stopWorker !== 'function') return { ok: false, error: 'Isolated workers are not supported.' }

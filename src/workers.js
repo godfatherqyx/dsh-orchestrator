@@ -1,11 +1,22 @@
+import { posix } from 'node:path'
 import { extractShellCommand, extractVerifySubcommands, MUTATING_TOOLS, SHELL_TOOLS } from './protocol.js'
 
 const MAX_FINISHED_WORKERS = 20
 
-/** Normalize a workspace/file path for consistent matching & overlap checks. */
-export function normalizeFilePath(p) {
+/** Normalize a workspace/file path using POSIX normalization (collapsing `..` segments cleanly). */
+export function normalizeFilePath(p, workspaceRoot = '') {
   if (typeof p !== 'string') return ''
-  return p.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+  let s = p.trim().replace(/\\/g, '/')
+  if (!s) return ''
+  if (workspaceRoot) {
+    const root = workspaceRoot.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    if (root && (s === root || s.startsWith(root + '/'))) {
+      s = s.slice(root.length + 1)
+    }
+  }
+  s = s.replace(/^\.\//, '')
+  const norm = posix.normalize(s).replace(/\/+$/, '')
+  return norm === '.' ? '' : norm
 }
 
 /** Extract modified file path(s) from a mutating tool call's arguments. */
@@ -34,23 +45,23 @@ export function extractModifiedFilePaths(toolName, rawArgs) {
   return [...new Set(found.filter(Boolean))]
 }
 
+/** Exact equality or true directory containment only (never bare filename suffix matching). */
 function pathsMatchOrNest(a, b) {
   if (!a || !b) return false
   if (a === b) return true
-  if (a.endsWith('/' + b) || b.endsWith('/' + a)) return true
   if (a.startsWith(b + '/') || b.startsWith(a + '/')) return true
   return false
 }
 
 /** Return modified files that fall outside the planned `targetFiles` list (empty if `targetFiles` is unset). */
-export function computeOutOfBoundsFiles(modifiedFiles, targetFiles) {
+export function computeOutOfBoundsFiles(modifiedFiles, targetFiles, workspaceRoot = '') {
   if (!Array.isArray(targetFiles) || targetFiles.length === 0) return []
   if (!Array.isArray(modifiedFiles) || modifiedFiles.length === 0) return []
-  const normTargets = targetFiles.map(normalizeFilePath).filter(Boolean)
+  const normTargets = targetFiles.map((t) => normalizeFilePath(t, workspaceRoot)).filter(Boolean)
   if (normTargets.length === 0) return []
   const out = []
   for (const m of modifiedFiles) {
-    const nm = normalizeFilePath(m)
+    const nm = normalizeFilePath(m, workspaceRoot)
     if (!nm) continue
     if (!normTargets.some((t) => pathsMatchOrNest(nm, t))) {
       out.push(nm)
@@ -59,23 +70,86 @@ export function computeOutOfBoundsFiles(modifiedFiles, targetFiles) {
   return [...new Set(out)]
 }
 
-/** Detect `targetFiles` overlaps between a new isolated request and currently running workers. */
-export function findOverlappingTargets(requestedFiles, runningWorkers) {
-  if (!Array.isArray(requestedFiles) || requestedFiles.length === 0) return []
-  if (!Array.isArray(runningWorkers) || runningWorkers.length === 0) return []
-  const normReq = requestedFiles.map(normalizeFilePath).filter(Boolean)
-  if (normReq.length === 0) return []
+/**
+ * Detect `targetFiles` overlaps (including live `modifiedFiles` and unscoped parallel workers)
+ * between a new isolated request and currently running workers.
+ */
+export function findOverlappingTargets(requestedFiles, runningWorkers, workspaceRoot = '') {
+  const active = (Array.isArray(runningWorkers) ? runningWorkers : []).filter((w) => w && w.status === 'running')
+  if (active.length === 0) return []
+
+  const normReq = (Array.isArray(requestedFiles) ? requestedFiles : [])
+    .map((f) => normalizeFilePath(f, workspaceRoot))
+    .filter(Boolean)
+
+  if (normReq.length === 0) {
+    return [{
+      unscoped: true,
+      file: '(all workspace files — targetFiles required while another Worker is running)',
+      workerId: active[0].workerId,
+      summary: active[0].summary,
+    }]
+  }
+
   const conflicts = []
-  for (const w of runningWorkers) {
-    if (!w || w.status !== 'running') continue
-    const wTargets = (w.targetFiles || []).map(normalizeFilePath).filter(Boolean)
+  for (const w of active) {
+    const wTargets = (w.targetFiles || []).map((t) => normalizeFilePath(t, workspaceRoot)).filter(Boolean)
+    const wModified = [...(w.modifiedFiles || [])].map((m) => normalizeFilePath(m, workspaceRoot)).filter(Boolean)
+    const wAll = [...new Set([...wTargets, ...wModified])]
+    if (wAll.length === 0) {
+      conflicts.push({
+        unscoped: true,
+        file: '(running Worker has no declared targetFiles)',
+        workerId: w.workerId,
+        summary: w.summary,
+      })
+      continue
+    }
     for (const rf of normReq) {
-      if (wTargets.some((wt) => pathsMatchOrNest(rf, wt))) {
+      if (wAll.some((wt) => pathsMatchOrNest(rf, wt))) {
         conflicts.push({ file: rf, workerId: w.workerId, summary: w.summary })
       }
     }
   }
   return conflicts
+}
+
+/** Map a DSH subagent `stopReason` + optional error into a canonical Worker status & history type. */
+export function mapStopReasonToWorkerStatus(stopReason, error = null) {
+  const r = typeof stopReason === 'string' ? stopReason.trim().toLowerCase() : ''
+  if (r === 'aborted' || r === 'cancelled' || r === 'interrupted') {
+    return { status: 'stopped', historyType: 'isolated_stopped' }
+  }
+  if (error || r === 'error' || r === 'failed' || r === 'max-tokens' || r === 'refusal') {
+    return { status: 'failed', historyType: 'isolated_failed' }
+  }
+  return { status: 'completed', historyType: 'isolated_complete' }
+}
+
+/** Parse foreground shell failure from structured outcome, event data, or rendered exit markers. */
+export function parseShellFailureFromToolResult(event, structuredOutcome = null) {
+  if (structuredOutcome) {
+    if (structuredOutcome.isError || structuredOutcome.timedOut || structuredOutcome.aborted) return true
+    if (structuredOutcome.signal != null) return true
+    if (typeof structuredOutcome.exitCode === 'number' && structuredOutcome.exitCode !== 0) return true
+  }
+  const data = event?.data
+  if (data) {
+    if (data.isError || data.error || data.message?.isError || data.result?.isError) return true
+    if (typeof data.meta?.exitCode === 'number' && data.meta.exitCode !== 0) return true
+    if (data.meta?.timedOut || data.meta?.aborted || data.meta?.signal != null) return true
+    const content = data.message?.content
+    if (Array.isArray(content)) {
+      for (const blk of content) {
+        if (blk?.type === 'text' && typeof blk.text === 'string') {
+          if (/\[(?:exit code:\s*[1-9]\d*|killed by signal:|timed out after )/i.test(blk.text)) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  return false
 }
 
 /** Build a clean, self-contained task brief for a spawned Isolated Worker. */
@@ -148,7 +222,7 @@ export class IsolatedWorkerRegistry {
       map = new Map()
       this.byParent.set(parentSessionId, map)
     }
-    const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map(normalizeFilePath).filter(Boolean) : []
+    const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f)).filter(Boolean) : []
     const verifyCmd = typeof record.verifyCommand === 'string' ? record.verifyCommand.trim() : ''
     const entry = {
       workerId: record.workerId,
@@ -156,6 +230,7 @@ export class IsolatedWorkerRegistry {
       summary: record.summary || 'Isolated task',
       executor: record.executor || '',
       status: record.status || 'running',
+      settled: false,
       startedAt: record.startedAt || Date.now(),
       endedAt: null,
       steps: 0,
@@ -164,12 +239,15 @@ export class IsolatedWorkerRegistry {
       reworkCount: 0,
       targetFiles,
       modifiedFiles: new Set(),
+      toolOutcomes: new Map(),
       verifyCommand: verifyCmd,
       requiredSubcommands: verifyCmd ? extractVerifySubcommands(verifyCmd) : [],
       matchedSubcommands: [],
       verifyPendingCalls: new Map(),
       verifyStatus: verifyCmd ? 'not-observed' : 'not-requested',
+      verifyNotStarted: false,
       lastError: null,
+      stopReason: null,
     }
     map.set(entry.workerId, entry)
     this.childToParent.set(entry.workerId, parentSessionId)
@@ -190,20 +268,46 @@ export class IsolatedWorkerRegistry {
     }
   }
 
-  markResumed(workerId, summary) {
+  markResumed(workerId, patchOrSummary) {
     const w = this.getWorker(workerId)
     if (!w) return null
+    const patch = typeof patchOrSummary === 'string'
+      ? { summary: patchOrSummary }
+      : (patchOrSummary && typeof patchOrSummary === 'object' ? patchOrSummary : {})
     w.status = 'running'
+    w.settled = false
     w.endedAt = null
     w.reworkCount += 1
     w.lastError = null
-    if (summary) w.summary = summary
+    w.stopReason = null
+    if (patch.summary) w.summary = patch.summary
+    if (Array.isArray(patch.targetFiles) && patch.targetFiles.length > 0) {
+      w.targetFiles = patch.targetFiles.map((f) => normalizeFilePath(f)).filter(Boolean)
+    }
+    if (typeof patch.verifyCommand === 'string') {
+      const nextVerify = patch.verifyCommand.trim()
+      if (nextVerify) {
+        w.verifyCommand = nextVerify
+        w.requiredSubcommands = extractVerifySubcommands(nextVerify)
+      }
+    }
     if (w.verifyCommand) {
       w.verifyStatus = 'not-observed'
+      w.verifyNotStarted = false
       w.matchedSubcommands = []
       w.verifyPendingCalls.clear()
     }
     return w
+  }
+
+  recordToolOutcome(childId, callId, outcome) {
+    const w = this.getWorker(childId)
+    if (!w || !callId || !outcome) return
+    w.toolOutcomes.set(callId, outcome)
+    if (w.toolOutcomes.size > 100) {
+      const first = w.toolOutcomes.keys().next().value
+      if (first) w.toolOutcomes.delete(first)
+    }
   }
 
   recordChildEvent(childId, event) {
@@ -231,7 +335,7 @@ export class IsolatedWorkerRegistry {
           const reqSet = new Set(w.requiredSubcommands)
           if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
             w.verifyPendingCalls.set(callId, execSubs)
-            if (w.verifyStatus !== 'unconfirmed') w.verifyStatus = 'observed-pending'
+            if (w.verifyStatus !== 'unconfirmed' && w.verifyStatus !== 'passed') w.verifyStatus = 'observed-pending'
           }
         }
       }
@@ -240,14 +344,23 @@ export class IsolatedWorkerRegistry {
     if (event.type === 'tool/result') {
       const callId = event.data?.callId ?? event.data?.toolCallId ?? event.data?.message?.toolCallId
       const repairCode = event.data?.error?.code
-      const unknown = repairCode === 'TOOL_OUTCOME_UNKNOWN' || repairCode === 'TOOL_NOT_STARTED'
-      const isErr = Boolean(event.data?.isError || event.data?.error || event.data?.message?.isError || event.data?.result?.isError)
-      if (isErr && !unknown) w.toolErrors += 1
+      const notStarted = repairCode === 'TOOL_NOT_STARTED'
+      const outcomeUnknown = repairCode === 'TOOL_OUTCOME_UNKNOWN'
+      const structured = callId ? w.toolOutcomes.get(callId) : null
+      if (callId) w.toolOutcomes.delete(callId)
+      const isErr = !notStarted && !outcomeUnknown && parseShellFailureFromToolResult(event, structured)
+      if (isErr) w.toolErrors += 1
       if (callId && w.verifyPendingCalls.has(callId)) {
         const subs = w.verifyPendingCalls.get(callId)
         w.verifyPendingCalls.delete(callId)
-        if (unknown) w.verifyStatus = 'unconfirmed'
-        else if (isErr) {
+        if (notStarted) {
+          w.verifyNotStarted = true
+          if (w.verifyPendingCalls.size === 0 && w.matchedSubcommands.length === 0) {
+            w.verifyStatus = 'not-observed'
+          }
+        } else if (outcomeUnknown) {
+          w.verifyStatus = 'unconfirmed'
+        } else if (isErr) {
           w.verifyStatus = 'failed'
           const failedSet = new Set(subs)
           w.matchedSubcommands = w.matchedSubcommands.filter((s) => !failedSet.has(s))
@@ -256,8 +369,12 @@ export class IsolatedWorkerRegistry {
             if (!w.matchedSubcommands.includes(s)) w.matchedSubcommands.push(s)
           }
           const allCovered = w.requiredSubcommands.length === 0 || w.requiredSubcommands.every((r) => w.matchedSubcommands.includes(r))
-          if (allCovered) w.verifyStatus = 'unconfirmed'
-          else if (w.verifyPendingCalls.size === 0) w.verifyStatus = 'not-observed'
+          if (allCovered) {
+            const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+            w.verifyStatus = cleanExitZero ? 'passed' : 'unconfirmed'
+          } else if (w.verifyPendingCalls.size === 0) {
+            w.verifyStatus = 'not-observed'
+          }
         }
       }
       return w
@@ -265,12 +382,14 @@ export class IsolatedWorkerRegistry {
     return w
   }
 
-  markSettled(workerId, { status = 'completed', error = null } = {}) {
+  /** Idempotent terminal settlement: returns the worker on the first settlement, or `null` if already settled. */
+  markSettled(workerId, { status = 'completed', error = null, stopReason = null } = {}) {
     const w = this.getWorker(workerId)
-    if (!w) return null
-    if (w.status === 'stopped') return w
+    if (!w || w.settled) return null
+    w.settled = true
     w.status = status
     w.endedAt = Date.now()
+    if (stopReason) w.stopReason = String(stopReason)
     if (error) w.lastError = String(error).slice(0, 220)
     return w
   }
@@ -285,10 +404,10 @@ export class IsolatedWorkerRegistry {
     return count
   }
 
-  findOverlaps(parentSessionId, targetFiles) {
+  findOverlaps(parentSessionId, targetFiles, workspaceRoot = '') {
     const map = this.byParent.get(parentSessionId)
     if (!map) return []
-    return findOverlappingTargets(targetFiles, [...map.values()])
+    return findOverlappingTargets(targetFiles, [...map.values()], workspaceRoot)
   }
 
   listForParent(parentSessionId) {
@@ -303,6 +422,7 @@ export class IsolatedWorkerRegistry {
           summary: w.summary,
           executor: w.executor,
           status: w.status,
+          stopReason: w.stopReason,
           startedAt: w.startedAt,
           endedAt: w.endedAt,
           steps: w.steps,

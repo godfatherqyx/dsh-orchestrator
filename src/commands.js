@@ -1,5 +1,6 @@
 import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
-import { calculateStepsCost } from './pricing.js'
+import { calculateStepsCost, extractRuntimeCostsByKey } from './pricing.js'
+import { aggregateSessionTelemetry } from './telemetry.js'
 
 /** Tokenize command arguments supporting single/double quoted strings. */
 function splitArgs(raw) {
@@ -39,7 +40,7 @@ function renderStatus(controller, sessionId) {
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
   if (eff.enabled && (!eff.planner || !eff.executor)) {
-    lines.push('Warning: Configure both Planner and Executor routes to activate orchestration (e.g. /orchestrator pair openai/gpt-6.2-sol qwen-token-plan-cn/deepseek-v4.1-flash-1017).')
+    lines.push('Warning: Configure both Planner and Executor routes to activate orchestration (e.g. /orchestrator pair openai/gpt-5 deepseek/deepseek-chat).')
   }
   return lines.join('\n')
 }
@@ -76,14 +77,17 @@ function fmtTokensShort(n) {
   return `${(n / 1_000_000).toFixed(2)}M`
 }
 
-function renderUsage(sessionTel, overrides) {
+function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
   if (!sessionTel || !Array.isArray(sessionTel.steps) || sessionTel.steps.length === 0) {
     return 'No step telemetry recorded yet for this session.'
   }
   const sum = sessionTel.summary
-  const cost = calculateStepsCost(sessionTel.steps, overrides)
+  const cost = calculateStepsCost(sessionTel.steps, overrides, runtimeCostsByKey)
+  const workerNote = Array.isArray(sessionTel.childSessions) && sessionTel.childSessions.length > 0
+    ? ` (includes ${sessionTel.childSessions.length} child worker(s))`
+    : ''
   const lines = [
-    `Session usage: ${sum.stepCount} step(s), ${fmtTokensShort(sum.total)} tokens, $${cost.totalUsd.toFixed(4)}`,
+    `Session usage: ${sum.stepCount} step(s)${workerNote}, ${fmtTokensShort(sum.total)} tokens, $${cost.totalUsd.toFixed(4)}`,
   ]
   const roleLabels = { planner: 'Planner', executor: 'Executor', reviewer: 'Reviewer', single: 'Single' }
   for (const roleKey of ['planner', 'executor', 'reviewer', 'single']) {
@@ -104,10 +108,19 @@ function renderUsage(sessionTel, overrides) {
 }
 
 /** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
-export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry }) {
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession = () => true, runtimeCostsByKey = null }) {
   const sessionId = agent?.id
   if (!sessionId) {
     return { kind: 'error', text: 'No active session.' }
+  }
+
+  const flushPersist = async () => {
+    try {
+      await store.flush()
+      return null
+    } catch (err) {
+      return `Failed to persist settings: ${err instanceof Error ? err.message : String(err)}`
+    }
   }
 
   const tokens = splitArgs(rawInput)
@@ -127,6 +140,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     state.executorStepsSinceReview = 0
     state.entered = true
     store.updateSession(sessionId, { enabled: true })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     if (!eff.planner || !eff.executor) {
       return {
@@ -149,6 +164,9 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       s.executorStepsSinceReview = 0
     }
     store.updateSession(sessionId, { enabled: false })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    await controller.stopAllWorkers?.(sessionId)
     controller.clearRuntime(sessionId)
     return { kind: 'success', text: 'Orchestrator OFF for this session.' }
   }
@@ -157,6 +175,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const once = (tokens[1] || '').toLowerCase() === 'once'
     const res = controller.setDirectMode(sessionId, once ? 'once' : true, agent)
     if (!res.ok) return { kind: 'error', text: res.error }
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     return {
       kind: 'success',
@@ -169,6 +189,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   if (sub === 'plan' || sub === 'auto') {
     const res = controller.setDirectMode(sessionId, false, agent)
     if (!res.ok) return { kind: 'error', text: res.error }
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     return {
       kind: 'success',
@@ -203,8 +225,23 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'usage') {
-    const sessionTel = telemetry?.getSessionTelemetry?.(sessionId) || null
-    return { kind: 'success', text: renderUsage(sessionTel, store.getPricingOverrides()) }
+    if (!telemetry) return { kind: 'success', text: 'No step telemetry recorded yet for this session.' }
+    let rtCosts = runtimeCostsByKey
+    if (!rtCosts && llm && typeof llm.listProviders === 'function') {
+      try {
+        const cat = await fetchModelCatalog(llm)
+        rtCosts = extractRuntimeCostsByKey(cat)
+      } catch {
+        rtCosts = {}
+      }
+    }
+    const overrides = store.getPricingOverrides()
+    const agg = aggregateSessionTelemetry(telemetry, sessionId, {
+      canAccessSession,
+      overrides,
+      runtimeCostsByKey: rtCosts || {},
+    })
+    return { kind: 'success', text: renderUsage(agg, overrides, rtCosts || {}) }
   }
 
   if (sub === 'planner' || sub === 'executor' || sub === 'reviewer' || sub === 'fallback' || sub === 'fallback-executor' || (sub === 'set' && ['planner', 'executor', 'reviewer', 'fallback', 'fallback-executor'].includes(tokens[1]))) {
@@ -248,6 +285,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       : ''
 
     store.updateSession(sessionId, { [role]: parsed.route })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     if (role === 'executor' && typeof controller.onExecutorRouteUpdated === 'function') {
       controller.onExecutorRouteUpdated(sessionId)
     }
@@ -297,6 +336,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       planner: pRes.route,
       executor: eRes.route,
     })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
     return {
       kind: 'success',
@@ -312,6 +353,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Review interval must be 0..100 or "off".' }
     }
     store.updateSession(sessionId, { reviewEverySteps: n })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return {
       kind: 'success',
       text: n === 0 ? 'Periodic checkpoint review turned off.' : `Periodic review set to every ${n} executor step(s).`,
@@ -326,6 +369,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       : null
     if (!mapped) return { kind: 'error', text: 'Usage: /orchestrator final-review <smart|always|off>' }
     store.updateSession(sessionId, { finalReview: mapped })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Final review set to ${mapped}.` }
   }
 
@@ -343,6 +388,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Usage: /orchestrator compact <120k|off> (e.g. 120k, 80k, off)' }
     }
     store.updateSession(sessionId, { compactBeforePlannerTokens: threshold })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     return {
       kind: 'success',
@@ -360,6 +407,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Failover threshold must be 0..10 or "off".' }
     }
     store.updateSession(sessionId, { failoverConsecutiveErrors: n })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return {
       kind: 'success',
       text: n === 0 ? 'Consecutive error auto-failover turned off.' : `Auto-failover set to ${n} consecutive tool errors.`,
@@ -370,6 +419,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const val = (tokens[1] || '').toLowerCase()
     if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator approve <on|off>' }
     store.updateSession(sessionId, { requireUserApproval: val === 'on' })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `User approval gate before handoff ${val}.` }
   }
 
@@ -379,6 +430,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Usage: /orchestrator mode <auto|inline|isolated>' }
     }
     store.updateSession(sessionId, { executionMode: val })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Execution mode set to ${val}.` }
   }
 
@@ -387,11 +440,18 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     if (!workerId) return { kind: 'error', text: 'Usage: /orchestrator stop-worker <workerId>' }
     const res = await controller.stopWorker(sessionId, workerId)
     if (!res?.ok) return { kind: 'error', text: res?.error || 'Failed to stop worker.' }
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Stopped Worker ${workerId}.` }
   }
 
   if (sub === 'handback') {
-    controller.forceHandback(sessionId, agent)
+    const res = controller.forceHandback(sessionId, agent)
+    if (res && res.ok === false) {
+      return { kind: 'error', text: res.error || 'Failed to hand back to Planner.' }
+    }
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     return {
       kind: 'success',
@@ -401,6 +461,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
 
   if (sub === 'reset') {
     store.resetSessionOverrides(sessionId)
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
     return { kind: 'success', text: `Session overrides cleared.\n${renderStatus(controller, sessionId)}` }
   }

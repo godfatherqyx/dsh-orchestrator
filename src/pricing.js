@@ -12,6 +12,8 @@ function numOr(v, fallback = 0) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback
 }
 
+export const PRICE_TABLE_VERIFIED_AT = '2026-12-03'
+
 function freezeRate(entry) {
   const rate = {
     input: numOr(entry.input, 0),
@@ -19,6 +21,7 @@ function freezeRate(entry) {
     cacheWrite: entry.cacheWrite !== undefined ? numOr(entry.cacheWrite, 0) : numOr(entry.input, 0),
     output: numOr(entry.output, 0),
     source: entry.source || 'Official API',
+    verifiedAt: entry.verifiedAt || PRICE_TABLE_VERIFIED_AT,
     ...(entry.isFree ? { isFree: true } : {}),
     ...(entry.note ? { note: entry.note } : {}),
     ...(Array.isArray(entry.tiers) && entry.tiers.length > 0
@@ -127,9 +130,13 @@ export const OFFICIAL_MODEL_PRICING = Object.freeze({
   'gpt-5.2': freezeRate({ input: 1.75, cacheRead: 0.175, cacheWrite: 1.75, output: 14.0, source: 'OpenAI Official' }),
   'gpt-5': freezeRate({ input: 1.25, cacheRead: 0.125, cacheWrite: 1.25, output: 10.0, source: 'OpenAI Official' }),
   'gpt-5-mini': freezeRate({ input: 0.25, cacheRead: 0.025, cacheWrite: 0.25, output: 2.0, source: 'OpenAI Official' }),
+  'gpt-5-nano': freezeRate({ input: 0.05, cacheRead: 0.005, cacheWrite: 0.05, output: 0.4, source: 'OpenAI Official' }),
   'gpt-4.1': freezeRate({ input: 2.0, cacheRead: 0.5, cacheWrite: 2.0, output: 8.0, source: 'OpenAI Official' }),
   'gpt-4.1-mini': freezeRate({ input: 0.4, cacheRead: 0.1, cacheWrite: 0.4, output: 1.6, source: 'OpenAI Official' }),
+  'gpt-4.1-nano': freezeRate({ input: 0.1, cacheRead: 0.025, cacheWrite: 0.1, output: 0.4, source: 'OpenAI Official' }),
   o3: freezeRate({ input: 2.0, cacheRead: 0.5, cacheWrite: 2.0, output: 8.0, source: 'OpenAI Official' }),
+  'o3-mini': freezeRate({ input: 1.1, cacheRead: 0.275, cacheWrite: 1.1, output: 4.4, source: 'OpenAI Official' }),
+  'o3-pro': freezeRate({ input: 20.0, cacheRead: 20.0, cacheWrite: 20.0, output: 80.0, source: 'OpenAI Official' }),
   'o4-mini': freezeRate({ input: 1.1, cacheRead: 0.275, cacheWrite: 1.1, output: 4.4, source: 'OpenAI Official' }),
 
   // ---- Google Gemini ----
@@ -158,7 +165,7 @@ export const OFFICIAL_MODEL_PRICING = Object.freeze({
   }),
 
   // ---- Anthropic Claude ----
-  'claude-fable-5-1': freezeRate({ input: 10.0, cacheRead: 0.25, cacheWrite: 12.5, output: 50.0, source: 'Anthropic Official' }),
+  'claude-fable-5-1': freezeRate({ input: 10.0, cacheRead: 1.0, cacheWrite: 12.5, output: 50.0, source: 'Anthropic Official' }),
   'claude-fable-5': freezeRate({ input: 10.0, cacheRead: 1.0, cacheWrite: 12.5, output: 50.0, source: 'Anthropic Official' }),
   'claude-opus-5': freezeRate({ input: 5.0, cacheRead: 0.5, cacheWrite: 6.25, output: 25.0, source: 'Anthropic Official' }),
   'claude-opus-4-8': freezeRate({ input: 5.0, cacheRead: 0.5, cacheWrite: 6.25, output: 25.0, source: 'Anthropic Official' }),
@@ -435,7 +442,13 @@ export function resolveModelPricing(provider, model, overrides = {}, runtimeCost
 
   for (const key of SORTED_OFFICIAL_KEYS) {
     if (rawLower === key || rawLower.startsWith(`${key}-`) || rawLower.startsWith(`${key}:`)) {
-      return { ...OFFICIAL_MODEL_PRICING[key], matched: true, isCustom: false }
+      return {
+        ...OFFICIAL_MODEL_PRICING[key],
+        matched: true,
+        isCustom: false,
+        approximate: rawLower !== key,
+        matchedKey: key,
+      }
     }
   }
 
@@ -446,6 +459,7 @@ export function resolveModelPricing(provider, model, overrides = {}, runtimeCost
     output: 0,
     matched: false,
     isCustom: false,
+    approximate: false,
     isFree: false,
     source: 'Unpriced',
   }
@@ -488,6 +502,7 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
   const byModel = {}
   const byRoleModel = { planner: {}, executor: {}, reviewer: {}, single: {} }
   const unpricedSet = new Set()
+  const approximateSet = new Set()
   const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
 
   for (const s of list) {
@@ -497,6 +512,7 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
     const key = unsafe.has(rawKey) ? 'unknown' : rawKey
     const pricing = resolveModelPricing(provider, model, overrides, runtimeCostsByKey[key] || null)
     if (!pricing.matched && key !== 'unknown') unpricedSet.add(key)
+    else if (pricing.approximate && key !== 'unknown') approximateSet.add(key)
 
     const usd = calculateStepCost(s, pricing)
     totalUsd += usd
@@ -536,6 +552,7 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
     byModel,
     byRoleModel,
     unpricedModels: [...unpricedSet],
+    approximateModels: [...approximateSet],
   }
 }
 
@@ -548,13 +565,29 @@ function stepRouteKeyForPricing(step) {
   return effort ? `${base}@${effort}` : base
 }
 
+/** Extract a flat `provider/model -> cost` lookup map from an enriched catalog. */
+export function extractRuntimeCostsByKey(catalog) {
+  const out = Object.create(null)
+  for (const p of catalog?.providers || []) {
+    for (const m of p?.models || []) {
+      if (m?.cost && typeof m.cost === 'object' && p?.id && m?.id) {
+        out[`${p.id}/${m.id}`] = m.cost
+      }
+    }
+  }
+  return out
+}
+
 /**
- * Quantify Orchestrator ROI for a session's recorded steps by comparing actual cost
- * (including all cold-start switch costs) against a cold-start-adjusted counterfactual
- * Planner-only run (where mid-session model switches wouldn't have caused cold prefills).
+ * Quantify Orchestrator ROI for a session's recorded steps (or an array of per-session
+ * step lists so independent worker caches are never interleaved) by comparing actual cost
+ * against a cold-start-adjusted counterfactual Planner-only run.
  */
-export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}, runtimeCostsByKey = {}) {
-  const list = Array.isArray(steps) ? steps : []
+export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overrides = {}, runtimeCostsByKey = {}) {
+  const sessionGroups = (Array.isArray(stepsOrGroups) && stepsOrGroups.length > 0 && Array.isArray(stepsOrGroups[0]))
+    ? stepsOrGroups.map((g) => (Array.isArray(g) ? g : []))
+    : [Array.isArray(stepsOrGroups) ? stepsOrGroups : []]
+  const list = sessionGroups.flat()
   const actual = calculateStepsCost(list, overrides, runtimeCostsByKey)
   const orchSteps = list.filter((s) => s?.role !== 'single')
   const orchActual = calculateStepsCost(orchSteps, overrides, runtimeCostsByKey)
@@ -581,22 +614,26 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
       byModel: actual.byModel,
       byRoleModel: actual.byRoleModel,
       unpricedModels: actual.unpricedModels,
+      approximateModels: actual.approximateModels,
     }
   }
 
   let sameBilled = 0
   let sameRead = 0
   let sameCacheWrite = 0
-  for (let i = 1; i < orchSteps.length; i += 1) {
-    const cur = orchSteps[i]
-    const prev = orchSteps[i - 1]
-    const ck = stepRouteKeyForPricing(cur)
-    const pk = stepRouteKeyForPricing(prev)
-    if (ck && pk && ck === pk) {
-      const bi = numOr(cur?.billedInput, numOr(cur?.uncachedInput, 0) + numOr(cur?.cacheRead, 0) + numOr(cur?.cacheWrite, 0))
-      sameBilled += bi
-      sameRead += numOr(cur?.cacheRead, 0)
-      sameCacheWrite += numOr(cur?.cacheWrite, 0)
+  for (const group of sessionGroups) {
+    const gOrch = group.filter((s) => s?.role !== 'single')
+    for (let i = 1; i < gOrch.length; i += 1) {
+      const cur = gOrch[i]
+      const prev = gOrch[i - 1]
+      const ck = stepRouteKeyForPricing(cur)
+      const pk = stepRouteKeyForPricing(prev)
+      if (ck && pk && ck === pk) {
+        const bi = numOr(cur?.billedInput, numOr(cur?.uncachedInput, 0) + numOr(cur?.cacheRead, 0) + numOr(cur?.cacheWrite, 0))
+        sameBilled += bi
+        sameRead += numOr(cur?.cacheRead, 0)
+        sameCacheWrite += numOr(cur?.cacheWrite, 0)
+      }
     }
   }
   const steadyHitEstimated = sameBilled === 0
@@ -605,39 +642,42 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
 
   let plannerOnlyUsd = 0
   let switchTaxUsd = 0
-  for (let i = 0; i < orchSteps.length; i += 1) {
-    const s = orchSteps[i]
-    const prev = i > 0 ? orchSteps[i - 1] : null
-    const prov = String(s?.provider || '').trim()
-    const mod = String(s?.model || '').trim()
-    const curModelKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
-    const curRouteKey = stepRouteKeyForPricing(s)
-    const prevRouteKey = stepRouteKeyForPricing(prev)
-    const hasBothKeys = Boolean(curRouteKey && prevRouteKey)
-    const isSwitch = i > 0 && (hasBothKeys ? curRouteKey !== prevRouteKey : Boolean(s?.role && prev?.role && s.role !== prev.role))
+  for (const group of sessionGroups) {
+    const gOrch = group.filter((s) => s?.role !== 'single')
+    for (let i = 0; i < gOrch.length; i += 1) {
+      const s = gOrch[i]
+      const prev = i > 0 ? gOrch[i - 1] : null
+      const prov = String(s?.provider || '').trim()
+      const mod = String(s?.model || '').trim()
+      const curModelKey = prov && mod ? `${prov}/${mod}` : (mod || prov || '')
+      const curRouteKey = stepRouteKeyForPricing(s)
+      const prevRouteKey = stepRouteKeyForPricing(prev)
+      const hasBothKeys = Boolean(curRouteKey && prevRouteKey)
+      const isSwitch = i > 0 && (hasBothKeys ? curRouteKey !== prevRouteKey : Boolean(s?.role && prev?.role && s.role !== prev.role))
 
-    const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
-    const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
+      const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
+      const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
 
-    if (isSwitch && bi > 0 && curHit < steadyHit) {
-      const cfCacheRead = Math.round(bi * steadyHit)
-      const cfCacheWrite = Math.round(bi * steadyWriteRatio)
-      const cfUncached = Math.max(0, bi - cfCacheRead - cfCacheWrite)
-      const cfStep = {
-        uncachedInput: cfUncached,
-        cacheRead: cfCacheRead,
-        cacheWrite: cfCacheWrite,
-        billedInput: bi,
-        output: numOr(s?.output, 0),
+      if (isSwitch && bi > 0 && curHit < steadyHit) {
+        const cfCacheRead = Math.round(bi * steadyHit)
+        const cfCacheWrite = Math.round(bi * steadyWriteRatio)
+        const cfUncached = Math.max(0, bi - cfCacheRead - cfCacheWrite)
+        const cfStep = {
+          uncachedInput: cfUncached,
+          cacheRead: cfCacheRead,
+          cacheWrite: cfCacheWrite,
+          billedInput: bi,
+          output: numOr(s?.output, 0),
+        }
+        plannerOnlyUsd += calculateStepCost(cfStep, plannerPricing)
+
+        const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
+        const actualStepUsd = calculateStepCost(s, actualStepPricing)
+        const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
+        switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
+      } else {
+        plannerOnlyUsd += calculateStepCost(s, plannerPricing)
       }
-      plannerOnlyUsd += calculateStepCost(cfStep, plannerPricing)
-
-      const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
-      const actualStepUsd = calculateStepCost(s, actualStepPricing)
-      const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
-      switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
-    } else {
-      plannerOnlyUsd += calculateStepCost(s, plannerPricing)
     }
   }
 
@@ -656,6 +696,7 @@ export function calculateOrchestratorSavings(steps, plannerRoute, overrides = {}
     byModel: actual.byModel,
     byRoleModel: actual.byRoleModel,
     unpricedModels: actual.unpricedModels,
+    approximateModels: actual.approximateModels,
   }
 }
 
@@ -678,9 +719,10 @@ export function attachCatalogPricing(catalog, overrides = {}) {
 }
 
 /**
- * Evaluate price-ratio economics and estimated break-even steps for a Planner ↔ Executor pair.
+ * Evaluate price-ratio economics and round-trip break-even steps (Planner -> Executor -> Planner)
+ * for a Planner <-> Executor pair.
  */
-export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {}, runtimeCostsByKey = {}, contextTokens = 100000) {
+export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {}, runtimeCostsByKey = {}, contextTokens = 100000, options = {}) {
   const pProv = String(plannerRoute?.provider || '').trim()
   const pModel = String(plannerRoute?.model || '').trim()
   const eProv = String(executorRoute?.provider || '').trim()
@@ -702,7 +744,9 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
       outputRatio: 1,
       blendedRatio: 1,
       breakEvenSteps: 1,
+      coldReturnBreakEvenSteps: 1,
       contextTokens,
+      assumptions: { contextTokens, executorDeltaTokens: 0, warmReturnUsd: 0, coldReturnUsd: 0 },
     }
   }
 
@@ -718,7 +762,14 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
     : (0.6 * outputRatio + 0.4 * inputRatio)
 
   const ctx = Math.max(1000, numOr(contextTokens, 100000))
-  const switchColdUsd = (ctx * numOr(ePrice.input, 0)) / 1_000_000
+  const executorDeltaTokens = Math.max(0, numOr(options.executorDeltaTokens, Math.round(ctx * 0.12)))
+  const eRate = activeRateForStep(ePrice, ctx)
+  const pRate = activeRateForStep(pPrice, ctx + executorDeltaTokens)
+
+  const outboundColdUsd = (ctx * Math.max(numOr(eRate.input, 0), numOr(eRate.cacheWrite, 0))) / 1_000_000
+  const warmReturnUsd = (executorDeltaTokens * Math.max(numOr(pRate.input, 0), numOr(pRate.cacheWrite, 0))) / 1_000_000
+  const coldReturnUsd = ((ctx + executorDeltaTokens) * Math.max(numOr(pRate.input, 0), numOr(pRate.cacheWrite, 0))) / 1_000_000
+
   const steadyStep = {
     cacheRead: Math.round(ctx * 0.95),
     uncachedInput: Math.round(ctx * 0.05),
@@ -727,9 +778,12 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
     output: 600,
   }
   const perStepSavingUsd = calculateStepCost(steadyStep, pPrice) - calculateStepCost(steadyStep, ePrice)
-  const breakEvenSteps = isFreeExecutor
-    ? 1
-    : (perStepSavingUsd > 0 ? Math.max(1, Math.ceil(switchColdUsd / perStepSavingUsd)) : null)
+  const breakEvenSteps = perStepSavingUsd > 0
+    ? Math.max(1, Math.ceil((outboundColdUsd + warmReturnUsd) / perStepSavingUsd))
+    : null
+  const coldReturnBreakEvenSteps = perStepSavingUsd > 0
+    ? Math.max(1, Math.ceil((outboundColdUsd + coldReturnUsd) / perStepSavingUsd))
+    : null
 
   const tier = (isFreeExecutor || blendedRatio >= 8)
     ? 'optimal'
@@ -744,6 +798,13 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
     outputRatio,
     blendedRatio,
     breakEvenSteps,
+    coldReturnBreakEvenSteps,
     contextTokens: ctx,
+    assumptions: {
+      contextTokens: ctx,
+      executorDeltaTokens,
+      warmReturnUsd,
+      coldReturnUsd,
+    },
   }
 }

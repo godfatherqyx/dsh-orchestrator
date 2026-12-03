@@ -1,11 +1,15 @@
 /**
- * Doc-vs-code consistency guard (ported from B/C practice, kept minimal).
+ * Doc-vs-code consistency guard.
  *
  * Enforces:
- *   1. Every policy key in src/config-fields.js appears in docs/CONFIG.md.
- *   2. README.md / README_en.md do not contain the stale config key name.
- *   3. locale/*.json expose meta.title / meta.description / meta.detail and the
- *      named detail file exists.
+ *   1. Every policy & host key in src/config-fields.js appears in docs/CONFIG.md,
+ *      index.js derives static Config via buildSchemasteryShape, and the 20,000
+ *      compact floor is documented.
+ *   2. Required docs exist and are included in package.json `files`.
+ *   3. All 9 REMOTE_METHODS exist in index.js and core slash subcommands
+ *      (`mode`, `stop-worker`, `usage`, `handback`, `reset`) are documented.
+ *   4. README.md / README_en.md do not contain stale config key names.
+ *   5. locale/*.json expose valid meta + detail paths.
  *
  * Usage: node scripts/check-docs.mjs (non-zero exit on mismatch).
  */
@@ -17,14 +21,19 @@ const ROOT = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
 const errors = []
 
-// 1. config keys documented and declared in index.js static Config
+// 1. config keys documented and index.js derives schema from config-fields.js
 const configFields = read('src/config-fields.js')
 const configDoc = read('docs/CONFIG.md')
 const indexJs = read('index.js')
 const keyMatches = [...configFields.matchAll(/key:\s*'([a-zA-Z][\w]*)'/g)].map((m) => m[1])
 for (const key of new Set(keyMatches)) {
   if (!configDoc.includes(`\`${key}\``)) errors.push(`docs/CONFIG.md is missing policy key \`${key}\``)
-  if (!new RegExp(`\\b${key}\\s*:`).test(indexJs)) errors.push(`index.js static Config is missing config key ${key}`)
+}
+if (!/buildSchemasteryShape\s*\(/.test(indexJs)) {
+  errors.push('index.js static Config must derive from buildSchemasteryShape() in src/config-fields.js')
+}
+if (!configDoc.includes('20,000') && !configDoc.includes('20000')) {
+  errors.push('docs/CONFIG.md must document the 20,000 minimum non-zero floor for compactBeforePlannerTokens')
 }
 
 // 1b. required contributor docs exist and are packaged
@@ -33,8 +42,20 @@ for (const doc of ['CONTRIBUTING.md', 'CHANGELOG.md', 'docs/CONFIG.md', 'docs/LI
   if (!existsSync(join(ROOT, doc))) errors.push(`missing required doc: ${doc}`)
   const pkgFiles = pkg.files || []
   const top = doc.split('/')[0]
-  if (!pkgFiles.some((f) => f === top || f === doc || (f.endsWith('/*') && doc.startsWith(f.slice(0, -1))))) {
+  if (!pkgFiles.some((f) => f === top || f === doc || (f.endsWith('/*') && doc.startsWith(f.slice(0, -1))) || (f.endsWith('/*.md') && doc.startsWith(f.slice(0, -4)) && doc.endsWith('.md')))) {
     errors.push(`package.json files must include ${doc}`)
+  }
+}
+
+// 1c. RPC methods & slash commands documented
+const rpcMatches = [...indexJs.matchAll(/direct\('([a-zA-Z0-9_]+)'\)/g)].map((m) => m[1])
+if (rpcMatches.length !== 9) {
+  errors.push(`expected 9 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
+}
+const detailDoc = read('docs/DETAIL.md')
+for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset']) {
+  for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
+    if (!text.includes(sub)) errors.push(`${label} is missing slash subcommand \`${sub}\``)
   }
 }
 
@@ -63,4 +84,4 @@ if (errors.length > 0) {
   for (const e of errors) console.error(`  - ${e}`)
   process.exit(1)
 }
-console.log(`check-docs: OK (${new Set(keyMatches).size} config keys, 2 locales)`)
+console.log(`check-docs: OK (${new Set(keyMatches).size} config keys, ${rpcMatches.length} RPCs, 2 locales)`)

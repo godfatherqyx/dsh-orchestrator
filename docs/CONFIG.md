@@ -17,7 +17,7 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `enforceReadOnlyInPlan` | `true` | boolean | yes | Block mutating file tools and shell writes during Planning and Final Review (`reviewing`). |
 | `blockShellInPlan` | `false` | boolean | yes | Block **all** shell tools during Planning and Final Review (`reviewing`), including read-only ones. |
 | `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner/Reviewer → Executor handoffs per turn (dedicated Reviewer is also capped at 2 review rounds per turn). |
-| `compactBeforePlannerTokens` | `120000` | 0–500000 (`0` = off) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
+| `compactBeforePlannerTokens` | `120000` | `0` (= off), or `20,000–500,000` (values `1–19,999` clamp to `20,000`) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
 
 ## Host-only config fields

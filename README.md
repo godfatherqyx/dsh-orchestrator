@@ -142,8 +142,11 @@ dsh plugin --profile desktop add "$(pwd)"
 | 命令 | 说明 |
 | :--- | :--- |
 | `/orchestrator status` | 查看当前会话的编排阶段、Planner/Executor/Reviewer 路由与策略状态 |
-| `/orchestrator usage` | 在聊天中直接输出当前会话分角色 × 分模型的 Token、缓存命中率与费用明细 |
+| `/orchestrator usage` | 在聊天中直接输出当前会话（含子 Worker）分角色 × 分模型的 Token、缓存命中率与费用明细 |
 | `/orchestrator on` / `off` | 开启或关闭当前会话的编排器 |
+| `/orchestrator mode <auto\|inline\|isolated>` | 切换执行模式（`auto` 自选、`inline` 同会话或 `isolated` 隔离 Worker） |
+| `/orchestrator stop-worker <workerId>` | 停止正在运行的 Isolated Worker |
+| `/orchestrator set <role> <model> [effort]` | 通过 `set` 形式设置指定角色路由（同 `planner`/`executor`/`fallback`/`reviewer`） |
 | `/orchestrator exec [once]` | 切换为同会话直连 Executor（`once` 仅下一轮有效，跑完自动恢复编排；卡住自动升回 Planner） |
 | `/orchestrator plan` | 从 Direct Executor 切回正常 Planner ↔ Executor 编排模式 |
 | `/orchestrator pair <planner> <executor> [--custom]` | 一键设置当前会话的 Planner 与 Executor 模型 |
@@ -177,7 +180,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.5.1`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复 Cordis v4 `static inject` 格式导致 `/api/orchestrator/*` 404 的热修复；完整包含 `v0.5.0` 隔离 Worker 与极简 UI |
+| `v0.6.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 宿主契约修复（`prompt` / `origin: 'subagent'` / `tools/post-execute` 退出码 / `assistant/attempt`）、只读白名单守卫升级、`__proto__` 与并发持久化加固、往返回本模型与全平台 CI |
+| `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复 Cordis v4 `static inject` 格式导致 `/api/orchestrator/*` 404 的热修复；完整包含 `v0.5.0` 隔离 Worker 与极简 UI |
 | `v0.5.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增 Isolated Worker 隔离执行（`spawn` + 复用返工 + 并行文件冲突护栏）、父子遥测归并、越界改动终审与极简引导 UI |
 | `v0.4.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Direct 模式、原生宿主空闲压缩、`fallbackExecutor` 故障切换、会话右侧边栏、原子切模与只读守卫加固 |
 | `v0.3.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增可选独立 Reviewer 终审闭环与分角色 × 分模型 Token/成本明细，含 v0.3.2 加固修复 |

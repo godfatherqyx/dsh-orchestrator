@@ -21,6 +21,14 @@ export const MUTATING_TOOLS = new Set([
   'apply_patch',
   'str_replace_editor',
   'notebook_edit',
+  'write_file',
+  'edit_file',
+  'create_file',
+  'delete_file',
+  'remove_file',
+  'patch_file',
+  'multi_edit',
+  'replace_file_content',
 ])
 
 export const SHELL_TOOLS = new Set([
@@ -28,6 +36,9 @@ export const SHELL_TOOLS = new Set([
   'pwsh',
   'terminal',
 ])
+
+const MUTATING_TOOL_NAME_RE = /^(?:write|edit|create|delete|remove|patch|replace|append|unlink|rename|move|copy|mkdir|rmdir)[_-](?:file|dir|directory|content|lines)|^(?:multi_edit|apply_patch|str_replace_editor|notebook_edit)$/i
+const SHELL_TOOL_NAME_RE = /(?:^|[_-])(?:bash|sh|zsh|pwsh|powershell|shell|terminal|exec_command|run_command)(?:$|[_-])/i
 
 export const REVIEW_BLOCKED_TOOLS = new Set([
   'compress',
@@ -77,29 +88,37 @@ function stripQuotedLiterals(cmd) {
   return out
 }
 
-export function extractShellCommand(toolArgs) {
-  if (!toolArgs) return ''
+export function extractShellCommandInfo(toolArgs) {
+  if (toolArgs === null || toolArgs === undefined || toolArgs === '') {
+    return { command: '', unparseable: false }
+  }
+  const pickFromObj = (obj) => {
+    for (const k of ['command', 'cmd', 'script', 'input', 'code']) {
+      if (typeof obj[k] === 'string') return { command: obj[k], unparseable: false }
+    }
+    return { command: '', unparseable: Object.keys(obj).length > 0 }
+  }
   if (typeof toolArgs === 'string') {
     const trimmed = toolArgs.trim()
-    if (!trimmed) return ''
+    if (!trimmed) return { command: '', unparseable: false }
     try {
       const parsed = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object') {
-        return typeof parsed.command === 'string'
-          ? parsed.command
-          : (typeof parsed.cmd === 'string' ? parsed.cmd : '')
-      }
+      if (parsed && typeof parsed === 'object') return pickFromObj(parsed)
+      if (typeof parsed === 'string') return { command: parsed, unparseable: false }
+      return { command: '', unparseable: true }
     } catch {
-      if (trimmed.startsWith('{')) return ''
-      return toolArgs
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) return { command: '', unparseable: true }
+      return { command: toolArgs, unparseable: false }
     }
-    return trimmed.startsWith('{') ? '' : toolArgs
   }
   if (typeof toolArgs === 'object') {
-    if (typeof toolArgs.command === 'string') return toolArgs.command
-    if (typeof toolArgs.cmd === 'string') return toolArgs.cmd
+    return pickFromObj(toolArgs)
   }
-  return ''
+  return { command: '', unparseable: true }
+}
+
+export function extractShellCommand(toolArgs) {
+  return extractShellCommandInfo(toolArgs).command
 }
 
 /** Split a compound shell command on top-level `&&` / `;` into normalized subcommands (dropping leading `cd`). */
@@ -160,12 +179,12 @@ export function extractVerifySubcommands(command) {
 }
 
 const MUTATING_SHELL_RULES = [
-  { label: 'file redirection (> / >>)', re: /(?:^|[^<])(?:>>?|&>|\|>)(?!\s*&\d)/ },
+  { label: 'file redirection (> / >>)', re: /(?:^|[^<])(?:>>?|&>|\|>|<>)(?!\s*&\d)/ },
   {
     label: 'file-mutating command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?(?:tee|touch|mkdir|rm|rmdir|mv|cp|chmod|chown|chgrp|ln|truncate|dd|install|patch|apply_patch|ed|ex)\b/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?(?:tee|touch|mkdir|rm|rmdir|unlink|shred|mv|cp|chmod|chown|chgrp|ln|truncate|dd|install|patch|apply_patch|ed|ex|gzip|gunzip|bzip2|xz)\b/,
   },
-  { label: 'in-place sed/perl/ruby/awk (-i)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl|ruby)\b[^\n;|&]*\s-[a-zA-Z]*i|(?:^|[;\n|&]{1,2})\s*awk\b[^\n;|&]*\bi\s+inplace\b/i },
+  { label: 'in-place sed/perl/ruby/awk (-i / --in-place)', re: /(?:^|[;\n|&]{1,2})\s*(?:sed|perl|ruby)\b[^\n;|&]*(?:\s-[a-zA-Z]*i\b|\s--in-place(?:=|\b))|(?:^|[;\n|&]{1,2})\s*awk\b[^\n;|&]*\bi\s+inplace\b/i },
   {
     label: 'archive/remote/deploy command',
     re: /(?:^|[;\n|&]{1,2})\s*(?:(?:tar\b[^\n;|&]*(?:\s-[a-zA-Z]*[cxr]|\s--(?:create|extract)))|zip\b|unzip\b|scp\b|rsync\b|sftp\b|docker\s+(?:exec|cp|run|build|compose)\b)/,
@@ -176,11 +195,11 @@ const MUTATING_SHELL_RULES = [
   },
   {
     label: 'mutating git/package command',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|pull|clone|stash(?!\s+(?:list|show)\b)|config\s+--(?:global|local|system))\b|(?:npm|pnpm|yarn)\s+(?:install|i|add|remove|uninstall|publish)\b|pip3?\s+install\b)/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:git\s+(?:commit|push|checkout|switch|reset|clean|rebase|merge|cherry-pick|apply|am|add|rm|mv|pull|clone|restore|init|stash(?!\s+(?:list|show)\b)|branch\s+-[dDmM]|worktree\s+(?:add|remove|prune)|config\s+--(?:global|local|system))\b|(?:npm|pnpm|yarn)\s+(?:install|ci|i|add|remove|uninstall|publish|version|init)\b|pip3?\s+install\b|python3?\s+-m\s+pip\s+install\b)/,
   },
   {
     label: 'mutating find (-delete)',
-    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?find\b[^\n;|&]*\s-delete\b/,
+    re: /(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?find\b[^\n;|&]*\s-(?:delete|fprint|fprintf|fls)\b/,
   },
 ]
 
@@ -471,15 +490,171 @@ function extractWrappedShellCommands(rawCommand) {
   return out
 }
 
+const SHELL_FLOW_KEYWORDS = new Set([
+  'if', 'then', 'elif', 'else', 'fi', 'for', 'in', 'do', 'done', 'while', 'until', 'case', 'esac', 'select', 'time', '!',
+  '(', ')', '{', '}',
+])
+
+const TRANSPARENT_WRAPPERS = new Set(['sudo', 'command', 'nohup', 'nice', 'ionice', 'exec', 'builtin', 'time'])
+const PIPE_TO_SHELL_EXECUTABLES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell', 'powershell.exe', 'python', 'python3', 'node', 'ruby', 'perl'])
+
+const READ_ONLY_SHELL_ALLOWLIST = new Set([
+  'ls', 'll', 'la', 'dir', 'pwd', 'cd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'fd',
+  'find', 'stat', 'file', 'which', 'where', 'whereis', 'type', 'readlink', 'realpath', 'dirname', 'basename',
+  'echo', 'printf', 'true', 'false', 'test', '[', '[[', 'sort', 'uniq', 'cut', 'tr', 'diff', 'cmp', 'comm',
+  'jq', 'yq', 'tree', 'du', 'df', 'env', 'printenv', 'uname', 'whoami', 'id', 'date', 'ps', 'lsof', 'uptime',
+  'sed', 'awk', 'git', 'gh', 'node', 'python', 'python3', 'ruby', 'perl', 'ssh', 'curl', 'wget', 'docker',
+  'npm', 'pnpm', 'yarn', 'tsc', 'eslint', 'prettier', 'vitest', 'jest', 'pytest', 'cargo', 'go',
+  'pwsh', 'powershell', 'powershell.exe', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'xargs', 'eval',
+  'get-childitem', 'get-content', 'get-item', 'get-location', 'select-object', 'select-string', 'where-object',
+  'measure-object', 'format-list', 'format-table', 'test-path', 'resolve-path', 'gci', 'gc', 'gl', 'sls',
+])
+
+const ALWAYS_MUTATING_COMMANDS = new Set([
+  'tee', 'touch', 'mkdir', 'rm', 'rmdir', 'unlink', 'shred', 'mv', 'cp', 'chmod', 'chown', 'chgrp', 'ln',
+  'truncate', 'dd', 'install', 'patch', 'apply_patch', 'ed', 'ex', 'gzip', 'gunzip', 'bzip2', 'xz',
+  'zip', 'unzip', 'scp', 'rsync', 'sftp', 'tar', 'mktemp',
+])
+
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'blame', 'rev-parse', 'ls-files', 'ls-tree', 'describe', 'shortlog', 'grep',
+  'cat-file', 'name-rev', 'for-each-ref', 'symbolic-ref', 'remote', 'fetch', 'version', '--version', 'help',
+])
+
+function stripCommandWord(rawTok) {
+  let s = String(rawTok || '').trim()
+  while ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1)
+  }
+  s = s.replace(/^\\+/, '')
+  const slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  if (slash >= 0) s = s.slice(slash + 1)
+  return s
+}
+
+/** Unwrap leading flow keywords, groupings, env vars, and transparent command wrappers (`sudo`, `env`, `command`, `nohup`, `timeout`). */
+function unwrapCommandTokens(rawTokens) {
+  const tokens = rawTokens.slice()
+  let idx = 0
+  while (idx < tokens.length) {
+    const raw = tokens[idx]
+    const bare = stripCommandWord(raw)
+    if (!bare || SHELL_FLOW_KEYWORDS.has(bare)) {
+      idx += 1
+      continue
+    }
+    if (bare.startsWith('(') || bare.startsWith('{')) {
+      tokens[idx] = bare.slice(1)
+      continue
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
+      idx += 1
+      continue
+    }
+    const low = bare.toLowerCase()
+    if (low === 'env') {
+      idx += 1
+      while (idx < tokens.length) {
+        const t = tokens[idx]
+        if (t === '--') { idx += 1; break }
+        if (t.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { idx += 1; continue }
+        break
+      }
+      continue
+    }
+    if (low === 'timeout') {
+      idx += 1
+      while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1
+      if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[idx])) idx += 1
+      continue
+    }
+    if (TRANSPARENT_WRAPPERS.has(low)) {
+      idx += 1
+      while (idx < tokens.length && tokens[idx].startsWith('-') && low !== 'time') idx += 1
+      continue
+    }
+    break
+  }
+  return tokens.slice(idx)
+}
+
+function checkSegmentMutating(segTokens, { shell = null } = {}) {
+  const unwrapped = unwrapCommandTokens(segTokens)
+  if (unwrapped.length === 0) return { mutating: false }
+  const cmdWord = stripCommandWord(unwrapped[0])
+  const cmdLow = cmdWord.toLowerCase()
+  const rest = unwrapped.slice(1)
+
+  if (ALWAYS_MUTATING_COMMANDS.has(cmdLow)) {
+    return { mutating: true, pattern: `file-mutating command (${cmdLow})` }
+  }
+  if (shell === 'pwsh' && /^(?:ri|rd|del|erase|sc|ac|ni|mi|ci|clc|rni|iex|saps|start)$/i.test(cmdLow)) {
+    return { mutating: true, pattern: `PowerShell mutating alias (${cmdWord})` }
+  }
+  if (/^(?:remove-item|set-content|add-content|out-file|move-item|copy-item|new-item|clear-content|rename-item|set-itemproperty|remove-itemproperty|new-itemproperty|start-process|invoke-expression)$/i.test(cmdLow)) {
+    return { mutating: true, pattern: `PowerShell mutating cmdlet (${cmdWord})` }
+  }
+  if ((cmdLow === 'sed' || cmdLow === 'perl' || cmdLow === 'ruby') && rest.some((t) => /^-[a-zA-Z]*i/.test(t) || t === '--in-place' || t.startsWith('--in-place='))) {
+    return { mutating: true, pattern: `in-place ${cmdLow} edit` }
+  }
+  if (cmdLow === 'git') {
+    const sub = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+    if (!sub) return { mutating: false }
+    if (sub === 'stash') {
+      const stashSub = rest.slice(rest.indexOf(sub) + 1).find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (stashSub !== 'list' && stashSub !== 'show') return { mutating: true, pattern: 'mutating git stash' }
+    } else if (sub === 'branch') {
+      if (rest.some((t) => /^-[dDmM]$/.test(t) || t === '--delete' || t === '--move' || t === '--copy')) {
+        return { mutating: true, pattern: 'mutating git branch' }
+      }
+    } else if (sub === 'tag') {
+      if (!rest.some((t) => t === '-l' || t === '--list' || t === '-v' || t === '--verify')) {
+        return { mutating: true, pattern: 'mutating git tag' }
+      }
+    } else if (sub === 'config') {
+      if (!rest.some((t) => t === '--get' || t === '--get-all' || t === '--list' || t === '-l')) {
+        return { mutating: true, pattern: 'mutating git config' }
+      }
+    } else if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
+      return { mutating: true, pattern: `mutating git ${sub}` }
+    }
+  }
+  if (cmdLow === 'npm' || cmdLow === 'pnpm' || cmdLow === 'yarn') {
+    const sub = rest[0]?.toLowerCase() || ''
+    if (/^(?:install|ci|i|add|remove|rm|uninstall|publish|version|init|update|upgrade|link|unlink)$/.test(sub)) {
+      return { mutating: true, pattern: `mutating ${cmdLow} ${sub}` }
+    }
+  }
+  if (cmdLow === 'pip' || cmdLow === 'pip3' || ((cmdLow === 'python' || cmdLow === 'python3') && rest.includes('-m') && rest.includes('pip'))) {
+    if (rest.some((t) => /^(?:install|uninstall|download)$/.test(t.toLowerCase()))) {
+      return { mutating: true, pattern: 'mutating pip command' }
+    }
+  }
+  if (cmdLow === 'find') {
+    if (rest.some((t) => /^-(?:delete|fprint|fprintf|fls)$/.test(t))) {
+      return { mutating: true, pattern: 'mutating find' }
+    }
+  }
+  if (cmdLow === 'docker') {
+    const sub = rest[0]?.toLowerCase() || ''
+    if (/^(?:exec|cp|run|build|compose|rm|rmi|push|pull|start|stop|kill)$/.test(sub)) {
+      return { mutating: true, pattern: `mutating docker ${sub}` }
+    }
+  }
+  if (!READ_ONLY_SHELL_ALLOWLIST.has(cmdLow)) {
+    return { mutating: true, pattern: `non-read-only command (${cmdWord})` }
+  }
+  return { mutating: false }
+}
+
 /**
  * Detect whether a shell/PowerShell command performs file writes, in-place edits, or remote deploys
- * so Planning/Review read-only guard closes common wrapper and inline-script bypasses.
+ * so Planning/Review read-only guard closes common wrapper, control-flow, and allow-list bypasses.
  */
 export function detectMutatingShellCommand(command, { shell = null, _depth = 0 } = {}) {
   if (typeof command !== 'string' || !command.trim()) return { mutating: false }
   if (_depth > 4) return { mutating: true, pattern: 'deeply nested shell evaluation' }
 
-  // Normalize harmless fd/null redirections (`2>/dev/null`, `2>&1`) and `curl -o /dev/null` status probes.
   const stripped = stripQuotedLiterals(command)
     .replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
     .replace(/(\s-[a-zA-Z]*)o\s+\/dev\/null\b/g, '$1 ')
@@ -516,7 +691,24 @@ export function detectMutatingShellCommand(command, { shell = null, _depth = 0 }
     }
   }
 
-  // Allow read-only `ssh` diagnostics while blocking interactive or mutating remote commands.
+  // Check pipe-to-shell (e.g. `echo ... | sh`) and segment-level read-only allow-list.
+  const rawSegments = splitShellSegments(command)
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const segTokens = tokenizeShellSegment(rawSegments[i])
+    const unwrapped = unwrapCommandTokens(segTokens)
+    if (unwrapped.length === 0) continue
+    const cmdLow = stripCommandWord(unwrapped[0]).toLowerCase()
+    if (i > 0 && PIPE_TO_SHELL_EXECUTABLES.has(cmdLow)) {
+      const prevIdx = command.indexOf(rawSegments[i])
+      const between = prevIdx > 0 ? command.slice(0, prevIdx).trimEnd() : ''
+      if (between.endsWith('|') && !between.endsWith('||')) {
+        return { mutating: true, pattern: `pipe to interpreter (${cmdLow})` }
+      }
+    }
+    const segCheck = checkSegmentMutating(segTokens, { shell })
+    if (segCheck.mutating) return segCheck
+  }
+
   if (/(?:^|[;\n|&]{1,2})\s*(?:sudo\s+)?ssh\b/.test(stripped)) {
     const remoteCmds = extractSshRemoteCommand(command)
     for (const remoteCmd of remoteCmds) {
@@ -529,7 +721,6 @@ export function detectMutatingShellCommand(command, { shell = null, _depth = 0 }
     }
   }
 
-  // Inspect raw command when running inline python/node/ruby/perl scripts for FS write or subprocess calls.
   for (const rule of INTERPRETER_WRITE_RULES) {
     if (rule.guard.test(command) && rule.re.test(command)) {
       return { mutating: true, pattern: rule.label }
@@ -696,10 +887,18 @@ export function buildExecutorFallbackNotice({ from = 'Executor', to = 'Fallback 
   })
 }
 
+function sanitizeUntrustedSnippet(raw, maxLen = 400) {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim().replace(/\[orchestrator:/gi, '[quoted-orchestrator:')
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen)}…` : trimmed
+}
+
 /** Build a durable [plan review] notice message injected when control returns to Planner. */
 export function buildReviewNotice(kind, info = {}) {
   let text = ''
   let summary = ''
+  const safePlanSummary = info.planSummary ? sanitizeUntrustedSnippet(info.planSummary, 220) : ''
+  const safeDetail = info.detail ? sanitizeUntrustedSnippet(info.detail, 400) : ''
   const verification = info.verification
   const verificationLine = verification && verification.command
     ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
@@ -713,11 +912,11 @@ export function buildReviewNotice(kind, info = {}) {
 
   if (kind === 'scheduled_checkpoint') {
     const steps = info.steps ?? 0
-    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     summary = `Scheduled plan review after ${steps} executor step(s)`
     text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${verificationLine}`
   } else if (kind === 'final_review') {
-    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     if (info.dedicatedReviewer) {
       summary = `Final code review (${info.reviewer || 'reviewer'})`
       const compactNote = info.compacted
@@ -729,25 +928,25 @@ export function buildReviewNotice(kind, info = {}) {
       text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${modifiedList}${oobList}${verificationLine}`
     }
   } else if (kind === 'error_failover') {
-    const planLabel = info.planSummary ? ` (${info.planSummary})` : ''
+    const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     const errCount = info.errors ?? 3
     summary = `Auto-failover after ${errCount} consecutive Executor tool errors`
-    text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause and either revise the plan and call ${HANDOFF_TOOL}, or explain the blocker directly.`
+    text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause and either revise the plan and call ${HANDOFF_TOOL}, or explain the blocker directly.`
   } else if (kind === 'direct_failover') {
     const errCount = info.errors ?? 3
     if (info.trigger === 'repeated_failure_loop') {
       summary = `Auto-escalated from Direct Executor after repeated failures on ${info.signature || 'tool'} (${errCount} failures)`
-      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after repeated failures on \`${info.signature || 'tool'}\` (${errCount} failures).${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after repeated failures on \`${info.signature || 'tool'}\` (${errCount} failures).${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
     } else {
       summary = `Auto-escalated from Direct Executor after ${errCount} consecutive tool errors`
-      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after ${errCount} consecutive tool errors.${info.detail ? ` Last error: ${info.detail}.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after ${errCount} consecutive tool errors.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
     }
   } else if (kind === 'user_interrupt') {
     summary = 'User input interrupted execution; returned to Planner'
     text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or call ${HANDOFF_TOOL} with a concise updated plan.`
   } else {
     summary = 'Returned to Planner for review'
-    text = `[orchestrator: phase -> planning] [plan review] Control returned to Planner (${info.detail || 'manual handback'}). Review progress and decide the next step.`
+    text = `[orchestrator: phase -> planning] [plan review] Control returned to Planner (${safeDetail || 'manual handback'}). Review progress and decide the next step.`
   }
 
   return freezeDeep({
@@ -762,43 +961,62 @@ export function buildReviewNotice(kind, info = {}) {
   })
 }
 
+function isMutatingTool(toolName, toolMeta = null) {
+  if (toolMeta && toolMeta.destructive === true) return true
+  if (toolMeta && toolMeta.readOnly === true) return false
+  return MUTATING_TOOLS.has(toolName) || MUTATING_TOOL_NAME_RE.test(String(toolName || ''))
+}
+
+function isShellTool(toolName) {
+  return SHELL_TOOLS.has(toolName) || SHELL_TOOL_NAME_RE.test(String(toolName || ''))
+}
+
 /** Check tool guard policy for the current Orchestrator phase. */
-export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null) {
+export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null, toolMeta = null) {
   if (!effective?.enabled) return undefined
   if (sessionState.phase === 'direct') return undefined
 
-  if (sessionState.phase === 'planning') {
-    if (toolName === 'compress') {
+  const isPlanning = sessionState.phase === 'planning'
+  const isReviewing = sessionState.phase === 'reviewing'
+  if (isPlanning || isReviewing) {
+    if (isPlanning && toolName === 'compress') {
       return {
         reason: `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
       }
     }
-    if ((activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
+    if ((isReviewing || activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
       return {
-        reason: `Tool "${toolName}" is blocked during Plan Review to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
+        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Plan Review'} to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
       }
     }
     if (toolName === HANDBACK_TOOL) {
       return {
-        reason: `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
+        reason: isReviewing
+          ? `${HANDBACK_TOOL} is only available during Execution phase. During Final Review, conclude directly if clean or call ${HANDOFF_TOOL} for fixes.`
+          : `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
       }
     }
-    if (effective.enforceReadOnlyInPlan && MUTATING_TOOLS.has(toolName)) {
+    if (effective.enforceReadOnlyInPlan && isMutatingTool(toolName, toolMeta)) {
       return {
-        reason: `Tool "${toolName}" is blocked during Planning phase (read-only mode). Finish your concise plan and call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) can apply edits.`,
+        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies edits.`,
       }
     }
-    if (effective.blockShellInPlan && SHELL_TOOLS.has(toolName)) {
+    if (effective.blockShellInPlan && isShellTool(toolName)) {
       return {
-        reason: `Shell tool "${toolName}" is blocked during Planning phase by orchestrator policy. Finish your plan and call ${HANDOFF_TOOL} to run commands in Execution phase.`,
+        reason: `Shell tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} by orchestrator policy.`,
       }
     }
-    if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
-      const cmd = extractShellCommand(toolArgs)
-      const det = detectMutatingShellCommand(cmd, { shell: toolName })
+    if (effective.enforceReadOnlyInPlan && isShellTool(toolName)) {
+      const { command: cmd, unparseable } = extractShellCommandInfo(toolArgs)
+      if (unparseable || (!cmd.trim() && toolArgs && typeof toolArgs === 'object' && Object.keys(toolArgs).length > 0)) {
+        return {
+          reason: `Shell command blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (unrecognized shell argument shape).`,
+        }
+      }
+      const det = detectMutatingShellCommand(cmd, { shell: toolName === 'pwsh' ? 'pwsh' : toolName })
       if (det.mutating) {
         return {
-          reason: `Shell command blocked during Planning phase (read-only mode: ${det.pattern}). Do NOT write files, edit code, or deploy via bash during Planning — finish your plan and call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
+          reason: `Shell command blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode: ${det.pattern}). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
         }
       }
     }
@@ -806,36 +1024,6 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     if (toolName === HANDOFF_TOOL) {
       return {
         reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
-      }
-    }
-  } else if (sessionState.phase === 'reviewing') {
-    if (REVIEW_BLOCKED_TOOLS.has(toolName)) {
-      return {
-        reason: `Tool "${toolName}" is blocked during Final Review to preserve KV cache and latency. Inspect changes and either conclude or call ${HANDOFF_TOOL} with targeted fixes.`,
-      }
-    }
-    if (toolName === HANDBACK_TOOL) {
-      return {
-        reason: `${HANDBACK_TOOL} is only available during Execution phase. During Final Review, conclude directly if clean or call ${HANDOFF_TOOL} for fixes.`,
-      }
-    }
-    if (effective.enforceReadOnlyInPlan && MUTATING_TOOLS.has(toolName)) {
-      return {
-        reason: `Tool "${toolName}" is blocked during Final Review (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies fixes.`,
-      }
-    }
-    if (effective.blockShellInPlan && SHELL_TOOLS.has(toolName)) {
-      return {
-        reason: `Shell tool "${toolName}" is blocked during Final Review by orchestrator policy.`,
-      }
-    }
-    if (effective.enforceReadOnlyInPlan && SHELL_TOOLS.has(toolName)) {
-      const cmd = extractShellCommand(toolArgs)
-      const det = detectMutatingShellCommand(cmd, { shell: toolName })
-      if (det.mutating) {
-        return {
-          reason: `Shell command blocked during Final Review (read-only mode: ${det.pattern}). Inspect diff/tests read-only, or call ${HANDOFF_TOOL} for fixes.`,
-        }
       }
     }
   }

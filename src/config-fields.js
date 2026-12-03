@@ -2,12 +2,12 @@
  * Single source of truth for DSH-Orchestrator policy fields.
  *
  * Derived by:
- *   - index.js  -> static Config (schemastery) shape
+ *   - index.js  -> static Config (schemastery) shape via buildSchemasteryShape()
  *   - storage.js -> DEFAULT_GLOBAL_CONFIG, normalization, session overrides, reset
  *   - scripts/check-docs.mjs -> docs/CONFIG.md completeness assertion
  *
  * Keep this file leaf-only (no imports) so every consumer can derive from it
- * without creating a module cycle. A field described here must be listed in
+ * without creating a module cycle. Every field described here must be listed in
  * docs/CONFIG.md; the CI doc guard enforces that.
  */
 
@@ -35,19 +35,19 @@ export function normalizeExecutionMode(value, fallback = 'auto') {
 
 /**
  * Policy fields persisted in global config and overridable per session.
- * `kind` drives normalization in storage.js; `min`/`max` drive both schema and UI.
+ * `kind` drives normalization in storage.js; `min`/`max`/`minNonZero`/`enum` drive schema, storage, and docs checks.
  */
 export const POLICY_FIELDS = Object.freeze([
   { key: 'defaultEnabled', kind: 'boolean', defaultValue: false, sessionOverridable: false, doc: 'Enable orchestration by default in new sessions.' },
-  { key: 'executionMode', kind: 'executionMode', defaultValue: 'auto', sessionOverridable: true, doc: 'Execution mode: auto (Planner picks inline or isolated), inline (same session), or isolated (clean spawn subagent worker).' },
+  { key: 'executionMode', kind: 'executionMode', enum: ['auto', 'inline', 'isolated'], defaultValue: 'auto', sessionOverridable: true, doc: 'Execution mode: auto (Planner picks inline or isolated), inline (same session), or isolated (clean spawn subagent worker).' },
   { key: 'maxParallelWorkers', kind: 'int', defaultValue: 3, min: 1, max: 5, sessionOverridable: true, doc: 'Maximum concurrent Isolated Workers per session (1–5).' },
   { key: 'reviewEverySteps', kind: 'int', defaultValue: 0, min: 0, max: 100, sessionOverridable: true, doc: 'Periodic Planner checkpoint every N Executor steps; 0 = event-driven.' },
-  { key: 'finalReview', kind: 'finalReview', defaultValue: 'smart', sessionOverridable: true, doc: 'Final Planner review: smart / always / off (legacy booleans accepted).' },
+  { key: 'finalReview', kind: 'finalReview', enum: ['smart', 'always', 'off'], defaultValue: 'smart', sessionOverridable: true, doc: 'Final Planner review: smart / always / off (legacy booleans accepted).' },
   { key: 'requireUserApproval', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Ask for user approval before handing off to Executor.' },
   { key: 'enforceReadOnlyInPlan', kind: 'boolean', defaultValue: true, sessionOverridable: true, doc: 'Block mutating file tools and shell writes during Planning.' },
   { key: 'blockShellInPlan', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Block all shell tools during Planning, including read-only ones.' },
   { key: 'maxHandoffsPerTurn', kind: 'int', defaultValue: 20, min: 1, max: 50, sessionOverridable: true, doc: 'Circuit breaker: max Planner→Executor handoffs per turn.' },
-  { key: 'compactBeforePlannerTokens', kind: 'compact', defaultValue: 120000, min: 0, max: 500000, sessionOverridable: true, doc: 'Pre-return compact threshold on Executor before returning to Planner; 0 = off.' },
+  { key: 'compactBeforePlannerTokens', kind: 'compact', defaultValue: 120000, min: 0, minNonZero: 20000, max: 500000, sessionOverridable: true, doc: 'Pre-return compact threshold on Executor before returning to Planner; 0 = off, non-zero values clamp to 20,000–500,000.' },
   { key: 'failoverConsecutiveErrors', kind: 'int', defaultValue: 3, min: 0, max: 10, sessionOverridable: true, doc: 'Auto-handback after N consecutive Executor tool errors; 0 = off.' },
 ])
 
@@ -71,6 +71,66 @@ export const HOST_FIELDS = Object.freeze([
 
 export const POLICY_KEYS = Object.freeze(POLICY_FIELDS.map((f) => f.key))
 export const SESSION_OVERRIDABLE_KEYS = Object.freeze(POLICY_FIELDS.filter((f) => f.sessionOverridable).map((f) => f.key))
+export const POLICY_FIELD_MAP = Object.freeze(Object.fromEntries(POLICY_FIELDS.map((f) => [f.key, f])))
+
+/** Normalize a single policy field value according to its field definition. */
+export function normalizePolicyValue(field, value, fallback = field?.defaultValue) {
+  if (!field) return value
+  if (field.kind === 'boolean') {
+    return typeof value === 'boolean' ? value : fallback
+  }
+  if (field.kind === 'int') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+    const n = Math.trunc(value)
+    if (typeof field.min === 'number' && n < field.min) return field.min
+    if (typeof field.max === 'number' && n > field.max) return field.max
+    return n
+  }
+  if (field.kind === 'compact') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+    const n = Math.trunc(value)
+    if (n <= 0) return 0
+    const floor = typeof field.minNonZero === 'number' ? field.minNonZero : 20000
+    const ceil = typeof field.max === 'number' ? field.max : 500000
+    if (n < floor) return floor
+    if (n > ceil) return ceil
+    return n
+  }
+  if (field.kind === 'executionMode') {
+    return normalizeExecutionMode(value, fallback)
+  }
+  if (field.kind === 'finalReview') {
+    return normalizeFinalReview(value, fallback)
+  }
+  return value
+}
+
+/** Build a schemastery Config object shape directly from POLICY_FIELDS and HOST_FIELDS. */
+export function buildSchemasteryShape(Schema) {
+  const shape = {}
+  for (const field of HOST_FIELDS) {
+    if (field.kind === 'boolean') {
+      shape[field.key] = Schema.boolean().default(Boolean(field.defaultValue)).description(field.doc)
+    } else {
+      shape[field.key] = Schema.string().default('').description(field.doc)
+    }
+  }
+  for (const field of POLICY_FIELDS) {
+    if (field.kind === 'boolean') {
+      shape[field.key] = Schema.boolean().default(Boolean(field.defaultValue)).description(field.doc)
+    } else if (field.kind === 'int' || field.kind === 'compact') {
+      let s = Schema.number().default(field.defaultValue)
+      if (typeof field.min === 'number') s = s.min(field.min)
+      if (typeof field.max === 'number') s = s.max(field.max)
+      shape[field.key] = s.description(field.doc)
+    } else if (Array.isArray(field.enum)) {
+      shape[field.key] = Schema.union(field.enum).default(field.defaultValue).description(field.doc)
+    } else {
+      shape[field.key] = Schema.string().default(String(field.defaultValue ?? '')).description(field.doc)
+    }
+  }
+  return shape
+}
 
 /** Default global policy object derived from POLICY_FIELDS. */
 export function defaultGlobalConfig() {

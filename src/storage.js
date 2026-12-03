@@ -4,11 +4,26 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { normalizePricingOverride } from './pricing.js'
-import { defaultGlobalConfig, normalizeExecutionMode as normalizeExecutionModeValue, normalizeFinalReview as normalizeFinalReviewValue, SESSION_OVERRIDABLE_KEYS } from './config-fields.js'
+import {
+  defaultGlobalConfig,
+  normalizeExecutionMode as normalizeExecutionModeValue,
+  normalizeFinalReview as normalizeFinalReviewValue,
+  normalizePolicyValue,
+  POLICY_FIELDS,
+  POLICY_FIELD_MAP,
+  SESSION_OVERRIDABLE_KEYS,
+} from './config-fields.js'
 
 export const DEFAULT_MAX_SESSIONS = 200
 export const DEFAULT_MAX_HISTORY = 50
 export const CURRENT_STORAGE_VERSION = 4
+
+export const MAX_ACTIVE_PLAN_CHARS = 8192
+export const MAX_PLAN_SUMMARY_CHARS = 300
+export const MAX_HISTORY_SUMMARY_CHARS = 300
+export const MAX_HISTORY_REASON_CHARS = 500
+
+const SESSION_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 
 /** Derived from src/config-fields.js — the single source of truth for policy defaults. */
 export const DEFAULT_GLOBAL_CONFIG = defaultGlobalConfig()
@@ -30,6 +45,20 @@ function safeMapKey(key) {
   return k && !UNSAFE_MAP_KEYS.has(k) ? k : ''
 }
 
+/** Validate a session ID to prevent prototype pollution and path/key injection. */
+export function isValidSessionId(sessionId) {
+  if (typeof sessionId !== 'string') return false
+  const trimmed = sessionId.trim()
+  if (!trimmed || trimmed !== sessionId) return false
+  if (UNSAFE_MAP_KEYS.has(trimmed)) return false
+  return SESSION_ID_RE.test(trimmed)
+}
+
+function capString(val, maxLen) {
+  if (typeof val !== 'string') return null
+  return val.length > maxLen ? val.slice(0, maxLen) : val
+}
+
 /** Normalize a route selection object or return null if invalid. */
 export function normalizeRoute(raw) {
   if (!raw || typeof raw !== 'object') return null
@@ -48,45 +77,31 @@ function normalizePositiveInt(value, fallback, min = 0, max = 100) {
   return n
 }
 
-function normalizeCompactThreshold(value, fallback = DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
-  const n = Math.trunc(value)
-  if (n <= 0) return 0
-  if (n < 20000) return 20000
-  if (n > 500000) return 500000
-  return n
-}
-
 function normalizeGlobal(raw) {
   const g = raw && typeof raw === 'object' ? raw : {}
-  return {
-    defaultEnabled: typeof g.defaultEnabled === 'boolean' ? g.defaultEnabled : DEFAULT_GLOBAL_CONFIG.defaultEnabled,
+  const out = {
     planner: normalizeRoute(g.planner),
     executor: normalizeRoute(g.executor),
     fallbackExecutor: normalizeRoute(g.fallbackExecutor),
     reviewer: normalizeRoute(g.reviewer),
-    executionMode: normalizeExecutionMode(g.executionMode, DEFAULT_GLOBAL_CONFIG.executionMode),
-    maxParallelWorkers: normalizePositiveInt(g.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5),
-    reviewEverySteps: normalizePositiveInt(g.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100),
-    finalReview: normalizeFinalReview(g.finalReview, DEFAULT_GLOBAL_CONFIG.finalReview),
-    requireUserApproval: typeof g.requireUserApproval === 'boolean' ? g.requireUserApproval : DEFAULT_GLOBAL_CONFIG.requireUserApproval,
-    enforceReadOnlyInPlan: typeof g.enforceReadOnlyInPlan === 'boolean' ? g.enforceReadOnlyInPlan : DEFAULT_GLOBAL_CONFIG.enforceReadOnlyInPlan,
-    blockShellInPlan: typeof g.blockShellInPlan === 'boolean' ? g.blockShellInPlan : DEFAULT_GLOBAL_CONFIG.blockShellInPlan,
-    maxHandoffsPerTurn: normalizePositiveInt(g.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50),
-    compactBeforePlannerTokens: normalizeCompactThreshold(g.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens),
-    failoverConsecutiveErrors: normalizePositiveInt(g.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10),
   }
+  for (const field of POLICY_FIELDS) {
+    out[field.key] = normalizePolicyValue(field, g[field.key], field.defaultValue)
+  }
+  return out
 }
 
 function normalizeHistoryEntry(raw) {
   if (!raw || typeof raw !== 'object') return null
+  const summary = typeof raw.summary === 'string' ? capString(raw.summary, MAX_HISTORY_SUMMARY_CHARS) : ''
+  const reason = typeof raw.reason === 'string' && raw.reason ? capString(raw.reason, MAX_HISTORY_REASON_CHARS) : null
   return {
     ts: typeof raw.ts === 'number' && Number.isFinite(raw.ts) ? raw.ts : Date.now(),
     type: typeof raw.type === 'string' ? raw.type : 'handoff',
     fromModel: typeof raw.fromModel === 'string' ? raw.fromModel : '',
     toModel: typeof raw.toModel === 'string' ? raw.toModel : '',
-    summary: typeof raw.summary === 'string' ? raw.summary : '',
-    ...(typeof raw.reason === 'string' && raw.reason ? { reason: raw.reason } : {}),
+    summary,
+    ...(reason ? { reason } : {}),
   }
 }
 
@@ -117,26 +132,17 @@ function normalizeSession(raw) {
   if (raw.executor !== undefined) base.executor = raw.executor === null ? null : normalizeRoute(raw.executor)
   if (raw.fallbackExecutor !== undefined) base.fallbackExecutor = raw.fallbackExecutor === null ? null : normalizeRoute(raw.fallbackExecutor)
   if (raw.reviewer !== undefined) base.reviewer = raw.reviewer === null ? null : normalizeRoute(raw.reviewer)
-  if (raw.executionMode !== undefined && raw.executionMode !== null) {
-    const em = normalizeExecutionMode(raw.executionMode, null)
-    if (em) base.executionMode = em
+  for (const key of SESSION_OVERRIDABLE_KEYS) {
+    if (raw[key] !== undefined && raw[key] !== null) {
+      const field = POLICY_FIELD_MAP[key]
+      const val = normalizePolicyValue(field, raw[key], undefined)
+      if (val !== undefined) base[key] = val
+    }
   }
-  if (raw.maxParallelWorkers !== undefined) base.maxParallelWorkers = normalizePositiveInt(raw.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5)
-  if (raw.reviewEverySteps !== undefined) base.reviewEverySteps = normalizePositiveInt(raw.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
-  if (raw.finalReview !== undefined && raw.finalReview !== null) {
-    const fr = normalizeFinalReview(raw.finalReview, null)
-    if (fr) base.finalReview = fr
-  }
-  if (typeof raw.requireUserApproval === 'boolean') base.requireUserApproval = raw.requireUserApproval
-  if (typeof raw.enforceReadOnlyInPlan === 'boolean') base.enforceReadOnlyInPlan = raw.enforceReadOnlyInPlan
-  if (typeof raw.blockShellInPlan === 'boolean') base.blockShellInPlan = raw.blockShellInPlan
-  if (raw.maxHandoffsPerTurn !== undefined) base.maxHandoffsPerTurn = normalizePositiveInt(raw.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
-  if (raw.compactBeforePlannerTokens !== undefined) base.compactBeforePlannerTokens = normalizeCompactThreshold(raw.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
-  if (raw.failoverConsecutiveErrors !== undefined) base.failoverConsecutiveErrors = normalizePositiveInt(raw.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
   base.phase = raw.phase === 'executing' || raw.phase === 'reviewing' || raw.phase === 'direct' ? raw.phase : 'planning'
   base.directOnce = base.phase === 'direct' ? Boolean(raw.directOnce) : false
-  base.activePlan = typeof raw.activePlan === 'string' ? raw.activePlan : null
-  base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? raw.activePlanSummary : null
+  base.activePlan = typeof raw.activePlan === 'string' ? capString(raw.activePlan, MAX_ACTIVE_PLAN_CHARS) : null
+  base.activePlanSummary = typeof raw.activePlanSummary === 'string' ? capString(raw.activePlanSummary, MAX_PLAN_SUMMARY_CHARS) : null
   base.executorStepsSinceReview = normalizePositiveInt(raw.executorStepsSinceReview, 0, 0, 10000)
   base.handoffsInTurn = normalizePositiveInt(raw.handoffsInTurn, 0, 0, 10000)
   base.totalHandoffs = normalizePositiveInt(raw.totalHandoffs, 0, 0, 1000000)
@@ -153,24 +159,25 @@ function normalizeSession(raw) {
 /** Merge global defaults with session-level overrides. */
 export function resolveEffectiveConfig(storeData, sessionId) {
   const globalCfg = storeData.global
-  const session = sessionId ? storeData.sessions[sessionId] : undefined
-  return {
+  const sessions = storeData.sessions
+  const session = (sessionId && sessions && Object.hasOwn(sessions, sessionId))
+    ? sessions[sessionId]
+    : undefined
+  const out = {
     enabled: session && typeof session.enabled === 'boolean' ? session.enabled : globalCfg.defaultEnabled,
     planner: session && session.planner !== undefined ? session.planner : globalCfg.planner,
     executor: session && session.executor !== undefined ? session.executor : globalCfg.executor,
     fallbackExecutor: session && session.fallbackExecutor !== undefined ? session.fallbackExecutor : globalCfg.fallbackExecutor,
     reviewer: session && session.reviewer !== undefined ? session.reviewer : globalCfg.reviewer,
-    executionMode: session && session.executionMode !== undefined ? normalizeExecutionMode(session.executionMode, globalCfg.executionMode) : globalCfg.executionMode,
-    maxParallelWorkers: session && typeof session.maxParallelWorkers === 'number' ? session.maxParallelWorkers : globalCfg.maxParallelWorkers,
-    reviewEverySteps: session && typeof session.reviewEverySteps === 'number' ? session.reviewEverySteps : globalCfg.reviewEverySteps,
-    finalReview: session && session.finalReview !== undefined ? normalizeFinalReview(session.finalReview, globalCfg.finalReview) : globalCfg.finalReview,
-    requireUserApproval: session && typeof session.requireUserApproval === 'boolean' ? session.requireUserApproval : globalCfg.requireUserApproval,
-    enforceReadOnlyInPlan: session && typeof session.enforceReadOnlyInPlan === 'boolean' ? session.enforceReadOnlyInPlan : globalCfg.enforceReadOnlyInPlan,
-    blockShellInPlan: session && typeof session.blockShellInPlan === 'boolean' ? session.blockShellInPlan : globalCfg.blockShellInPlan,
-    maxHandoffsPerTurn: session && typeof session.maxHandoffsPerTurn === 'number' ? session.maxHandoffsPerTurn : globalCfg.maxHandoffsPerTurn,
-    compactBeforePlannerTokens: session && typeof session.compactBeforePlannerTokens === 'number' ? session.compactBeforePlannerTokens : globalCfg.compactBeforePlannerTokens,
-    failoverConsecutiveErrors: session && typeof session.failoverConsecutiveErrors === 'number' ? session.failoverConsecutiveErrors : globalCfg.failoverConsecutiveErrors,
   }
+  for (const key of SESSION_OVERRIDABLE_KEYS) {
+    const field = POLICY_FIELD_MAP[key]
+    const gVal = globalCfg[key]
+    out[key] = (session && session[key] !== undefined)
+      ? normalizePolicyValue(field, session[key], gVal)
+      : gVal
+  }
+  return out
 }
 
 /** Default directory under $DSH_HOME/storages/dsh-orchestrator. */
@@ -198,36 +205,48 @@ export class OrchestratorStore {
     this.filePath = options.filePath || join(dir, 'state.json')
     this.maxSessions = options.maxSessions || DEFAULT_MAX_SESSIONS
     this.maxHistory = options.maxHistory || DEFAULT_MAX_HISTORY
+    this.logger = options.logger || null
     this.data = {
       version: CURRENT_STORAGE_VERSION,
       global: normalizeGlobal({}),
-      sessions: {},
+      sessions: Object.create(null),
       pricingOverrides: Object.create(null),
     }
     this._writeQueue = Promise.resolve()
+    this._saveTimer = null
     this._loaded = false
     this._persistedFileExists = false
+    this.corruptBackupPath = null
+    this.newerVersionDetected = false
+  }
+
+  getHealth() {
+    return {
+      corruptBackupPath: this.corruptBackupPath,
+      newerVersionDetected: this.newerVersionDetected,
+    }
   }
 
   async load() {
     let migrated = false
+    this.corruptBackupPath = null
+    this.newerVersionDetected = false
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw)
-      const sessions = {}
+      const prevVersion = typeof parsed?.version === 'number' ? parsed.version : 1
+      if (prevVersion > CURRENT_STORAGE_VERSION) {
+        this.newerVersionDetected = true
+        this.logger?.warn?.(`[dsh-orchestrator] state.json version ${prevVersion} is newer than supported ${CURRENT_STORAGE_VERSION}; refusing to overwrite.`)
+      }
+      const sessions = Object.create(null)
       if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
         for (const [sid, val] of Object.entries(parsed.sessions)) {
-          if (!sid) continue
-          // Auto-prune orphaned ephemeral benchmark sessions left behind by aborted runs.
-          if (sid.startsWith('bench-')) {
-            migrated = true
-            continue
-          }
+          if (!isValidSessionId(sid)) continue
           sessions[sid] = normalizeSession(val)
         }
       }
       const globalCfg = normalizeGlobal(parsed && parsed.global)
-      const prevVersion = parsed?.version || 1
       // Migrate legacy v1/v2 defaults -> v3 event-driven defaults (reviewEverySteps=0, maxHandoffsPerTurn=20)
       if (prevVersion < CURRENT_STORAGE_VERSION) {
         migrated = true
@@ -242,15 +261,9 @@ export class OrchestratorStore {
             globalCfg.maxHandoffsPerTurn = DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn
           }
         }
-        if (prevVersion < 4) {
-          if (globalCfg.finalReview === 'always') globalCfg.finalReview = 'smart'
-          for (const s of Object.values(sessions)) {
-            if (s && s.finalReview === 'always') s.finalReview = 'smart'
-          }
-        }
       }
       this.data = {
-        version: CURRENT_STORAGE_VERSION,
+        version: this.newerVersionDetected ? prevVersion : CURRENT_STORAGE_VERSION,
         global: globalCfg,
         sessions,
         pricingOverrides: normalizePricingOverridesMap(parsed && parsed.pricingOverrides),
@@ -258,19 +271,26 @@ export class OrchestratorStore {
       this._pruneSessions()
       this._persistedFileExists = true
     } catch (err) {
-      if (!err || err.code !== 'ENOENT') {
-        // Corrupted or unreadable file falls back cleanly without crashing host startup.
+      if (err && err.code !== 'ENOENT') {
+        const backupPath = `${this.filePath}.corrupt-${Date.now()}`
+        try {
+          await rename(this.filePath, backupPath)
+          this.corruptBackupPath = backupPath
+          this.logger?.warn?.(`[dsh-orchestrator] Corrupt state.json moved to ${backupPath}: ${err instanceof Error ? err.message : String(err)}`)
+        } catch (renameErr) {
+          this.logger?.warn?.(`[dsh-orchestrator] Failed to read state.json (${err instanceof Error ? err.message : String(err)}); backup failed: ${renameErr instanceof Error ? renameErr.message : String(renameErr)}`)
+        }
       }
       this._persistedFileExists = false
       this.data = {
         version: CURRENT_STORAGE_VERSION,
         global: normalizeGlobal({}),
-        sessions: {},
+        sessions: Object.create(null),
         pricingOverrides: Object.create(null),
       }
     }
     this._loaded = true
-    if (migrated) this.scheduleSave()
+    if (migrated && !this.newerVersionDetected) this.scheduleSave(0)
     return this.data
   }
 
@@ -313,30 +333,12 @@ export class OrchestratorStore {
       })
       if (reviewer) g.reviewer = reviewer
     }
-    if (typeof config.defaultEnabled === 'boolean' && canApplyPolicy) {
-      g.defaultEnabled = config.defaultEnabled
-    }
-    if (config.executionMode !== undefined && canApplyPolicy) {
-      g.executionMode = normalizeExecutionMode(config.executionMode, g.executionMode)
-    }
-    if (typeof config.maxParallelWorkers === 'number' && canApplyPolicy) {
-      g.maxParallelWorkers = normalizePositiveInt(config.maxParallelWorkers, g.maxParallelWorkers, 1, 5)
-    }
-    if (typeof config.reviewEverySteps === 'number' && canApplyPolicy) {
-      g.reviewEverySteps = normalizePositiveInt(config.reviewEverySteps, g.reviewEverySteps, 0, 100)
-    }
-    if (config.finalReview !== undefined && canApplyPolicy) g.finalReview = normalizeFinalReview(config.finalReview, g.finalReview)
-    if (typeof config.requireUserApproval === 'boolean' && canApplyPolicy) g.requireUserApproval = config.requireUserApproval
-    if (typeof config.enforceReadOnlyInPlan === 'boolean' && canApplyPolicy) g.enforceReadOnlyInPlan = config.enforceReadOnlyInPlan
-    if (typeof config.blockShellInPlan === 'boolean' && canApplyPolicy) g.blockShellInPlan = config.blockShellInPlan
-    if (typeof config.maxHandoffsPerTurn === 'number' && canApplyPolicy) {
-      g.maxHandoffsPerTurn = normalizePositiveInt(config.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
-    }
-    if (typeof config.compactBeforePlannerTokens === 'number' && canApplyPolicy) {
-      g.compactBeforePlannerTokens = normalizeCompactThreshold(config.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
-    }
-    if (typeof config.failoverConsecutiveErrors === 'number' && canApplyPolicy) {
-      g.failoverConsecutiveErrors = normalizePositiveInt(config.failoverConsecutiveErrors, g.failoverConsecutiveErrors, 0, 10)
+    if (canApplyPolicy) {
+      for (const field of POLICY_FIELDS) {
+        if (config[field.key] !== undefined) {
+          g[field.key] = normalizePolicyValue(field, config[field.key], g[field.key])
+        }
+      }
     }
   }
 
@@ -367,53 +369,50 @@ export class OrchestratorStore {
       if (!norm) return this.getPricingOverrides()
       this.data.pricingOverrides[key] = norm
     }
-    this.scheduleSave()
+    this.scheduleSave(0)
     return this.getPricingOverrides()
   }
 
   resetPricingOverrides() {
     this.data.pricingOverrides = Object.create(null)
-    this.scheduleSave()
+    this.scheduleSave(0)
     return Object.create(null)
   }
 
   getSession(sessionId) {
-    return this.data.sessions[sessionId]
+    if (!isValidSessionId(sessionId)) return undefined
+    return Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : undefined
   }
 
   ensureSession(sessionId) {
-    let s = this.data.sessions[sessionId]
+    if (!isValidSessionId(sessionId)) {
+      throw new Error(`Invalid sessionId: ${String(sessionId)}`)
+    }
+    let s = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : undefined
     if (!s) {
       s = createDefaultSessionState()
       this.data.sessions[sessionId] = s
-      this._pruneSessions()
     }
     return s
   }
 
   getEffective(sessionId) {
-    return resolveEffectiveConfig(this.data, sessionId)
+    return resolveEffectiveConfig(this.data, isValidSessionId(sessionId) ? sessionId : undefined)
   }
 
   updateGlobal(patch) {
     if (!patch || typeof patch !== 'object') return this.getGlobal()
     const g = this.data.global
-    if (typeof patch.defaultEnabled === 'boolean') g.defaultEnabled = patch.defaultEnabled
     if (patch.planner !== undefined) g.planner = patch.planner === null ? null : normalizeRoute(patch.planner)
     if (patch.executor !== undefined) g.executor = patch.executor === null ? null : normalizeRoute(patch.executor)
     if (patch.fallbackExecutor !== undefined) g.fallbackExecutor = patch.fallbackExecutor === null ? null : normalizeRoute(patch.fallbackExecutor)
     if (patch.reviewer !== undefined) g.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
-    if (patch.executionMode !== undefined) g.executionMode = normalizeExecutionMode(patch.executionMode, g.executionMode)
-    if (patch.maxParallelWorkers !== undefined) g.maxParallelWorkers = normalizePositiveInt(patch.maxParallelWorkers, g.maxParallelWorkers, 1, 5)
-    if (patch.reviewEverySteps !== undefined) g.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, g.reviewEverySteps, 0, 100)
-    if (patch.finalReview !== undefined) g.finalReview = normalizeFinalReview(patch.finalReview, g.finalReview)
-    if (typeof patch.requireUserApproval === 'boolean') g.requireUserApproval = patch.requireUserApproval
-    if (typeof patch.enforceReadOnlyInPlan === 'boolean') g.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
-    if (typeof patch.blockShellInPlan === 'boolean') g.blockShellInPlan = patch.blockShellInPlan
-    if (patch.maxHandoffsPerTurn !== undefined) g.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, g.maxHandoffsPerTurn, 1, 50)
-    if (patch.compactBeforePlannerTokens !== undefined) g.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, g.compactBeforePlannerTokens)
-    if (patch.failoverConsecutiveErrors !== undefined) g.failoverConsecutiveErrors = normalizePositiveInt(patch.failoverConsecutiveErrors, g.failoverConsecutiveErrors, 0, 10)
-    this.scheduleSave()
+    for (const field of POLICY_FIELDS) {
+      if (patch[field.key] !== undefined) {
+        g[field.key] = normalizePolicyValue(field, patch[field.key], g[field.key])
+      }
+    }
+    this.scheduleSave(0)
     return this.getGlobal()
   }
 
@@ -440,54 +439,20 @@ export class OrchestratorStore {
       if (patch.reviewer === undefined) delete s.reviewer
       else s.reviewer = patch.reviewer === null ? null : normalizeRoute(patch.reviewer)
     }
-    if ('executionMode' in patch) {
-      if (patch.executionMode === undefined || patch.executionMode === null) delete s.executionMode
-      else {
-        const em = normalizeExecutionMode(patch.executionMode, null)
-        if (em) s.executionMode = em
+    for (const key of SESSION_OVERRIDABLE_KEYS) {
+      if (!(key in patch)) continue
+      if (patch[key] === undefined || patch[key] === null) {
+        delete s[key]
+      } else {
+        const field = POLICY_FIELD_MAP[key]
+        const val = normalizePolicyValue(field, patch[key], undefined)
+        if (val !== undefined) s[key] = val
       }
     }
-    if ('maxParallelWorkers' in patch) {
-      if (patch.maxParallelWorkers === undefined || patch.maxParallelWorkers === null) delete s.maxParallelWorkers
-      else s.maxParallelWorkers = normalizePositiveInt(patch.maxParallelWorkers, DEFAULT_GLOBAL_CONFIG.maxParallelWorkers, 1, 5)
-    }
-    if ('reviewEverySteps' in patch) {
-      if (patch.reviewEverySteps === undefined || patch.reviewEverySteps === null) delete s.reviewEverySteps
-      else s.reviewEverySteps = normalizePositiveInt(patch.reviewEverySteps, DEFAULT_GLOBAL_CONFIG.reviewEverySteps, 0, 100)
-    }
-    if ('finalReview' in patch) {
-      if (patch.finalReview === undefined || patch.finalReview === null) delete s.finalReview
-      else {
-        const fr = normalizeFinalReview(patch.finalReview, null)
-        if (fr) s.finalReview = fr
-      }
-    }
-    if ('compactBeforePlannerTokens' in patch) {
-      if (patch.compactBeforePlannerTokens === undefined || patch.compactBeforePlannerTokens === null) delete s.compactBeforePlannerTokens
-      else s.compactBeforePlannerTokens = normalizeCompactThreshold(patch.compactBeforePlannerTokens, DEFAULT_GLOBAL_CONFIG.compactBeforePlannerTokens)
-    }
-    if ('failoverConsecutiveErrors' in patch) {
-      if (patch.failoverConsecutiveErrors === undefined || patch.failoverConsecutiveErrors === null) delete s.failoverConsecutiveErrors
-      else s.failoverConsecutiveErrors = normalizePositiveInt(patch.failoverConsecutiveErrors, DEFAULT_GLOBAL_CONFIG.failoverConsecutiveErrors, 0, 10)
-    }
-    if ('requireUserApproval' in patch) {
-      if (patch.requireUserApproval === undefined || patch.requireUserApproval === null) delete s.requireUserApproval
-      else if (typeof patch.requireUserApproval === 'boolean') s.requireUserApproval = patch.requireUserApproval
-    }
-    if ('enforceReadOnlyInPlan' in patch) {
-      if (patch.enforceReadOnlyInPlan === undefined || patch.enforceReadOnlyInPlan === null) delete s.enforceReadOnlyInPlan
-      else if (typeof patch.enforceReadOnlyInPlan === 'boolean') s.enforceReadOnlyInPlan = patch.enforceReadOnlyInPlan
-    }
-    if ('blockShellInPlan' in patch) {
-      if (patch.blockShellInPlan === undefined || patch.blockShellInPlan === null) delete s.blockShellInPlan
-      else if (typeof patch.blockShellInPlan === 'boolean') s.blockShellInPlan = patch.blockShellInPlan
-    }
-    if ('maxHandoffsPerTurn' in patch) {
-      if (patch.maxHandoffsPerTurn === undefined || patch.maxHandoffsPerTurn === null) delete s.maxHandoffsPerTurn
-      else s.maxHandoffsPerTurn = normalizePositiveInt(patch.maxHandoffsPerTurn, DEFAULT_GLOBAL_CONFIG.maxHandoffsPerTurn, 1, 50)
-    }
+    if (typeof s.activePlan === 'string') s.activePlan = capString(s.activePlan, MAX_ACTIVE_PLAN_CHARS)
+    if (typeof s.activePlanSummary === 'string') s.activePlanSummary = capString(s.activePlanSummary, MAX_PLAN_SUMMARY_CHARS)
     s.updatedAt = Date.now()
-    this.scheduleSave()
+    this.scheduleSave(0, sessionId)
     return s
   }
 
@@ -498,15 +463,14 @@ export class OrchestratorStore {
     delete s.executor
     delete s.fallbackExecutor
     delete s.reviewer
-    // Derived from SESSION_OVERRIDABLE_KEYS so newly added policy fields cannot
-    // be forgotten here (compactBeforePlannerTokens/failover used to leak).
     for (const key of SESSION_OVERRIDABLE_KEYS) delete s[key]
     s.updatedAt = Date.now()
-    this.scheduleSave()
+    this.scheduleSave(0)
     return s
   }
 
   pushHistory(sessionId, entry) {
+    if (!isValidSessionId(sessionId)) return
     const s = this.ensureSession(sessionId)
     const normalized = normalizeHistoryEntry({ ts: Date.now(), ...entry })
     if (!normalized) return
@@ -528,11 +492,11 @@ export class OrchestratorStore {
     return SESSION_OVERRIDABLE_KEYS.every((k) => s[k] === undefined)
   }
 
-  _pruneSessions() {
+  _pruneSessions(protectedSessionId = null) {
     const keys = Object.keys(this.data.sessions)
     if (keys.length <= this.maxSessions) return
-    // Evict unused empty sessions first so real orchestrated history is preserved.
-    keys.sort((a, b) => {
+    const candidates = protectedSessionId ? keys.filter((k) => k !== protectedSessionId) : keys
+    candidates.sort((a, b) => {
       const sa = this.data.sessions[a]
       const sb = this.data.sessions[b]
       const ea = this.isEmptyUnusedSession(sa) ? 0 : 1
@@ -541,36 +505,99 @@ export class OrchestratorStore {
       return (sa?.updatedAt || 0) - (sb?.updatedAt || 0)
     })
     const removeCount = keys.length - this.maxSessions
-    for (let i = 0; i < removeCount; i += 1) {
-      delete this.data.sessions[keys[i]]
+    for (let i = 0; i < removeCount && i < candidates.length; i += 1) {
+      delete this.data.sessions[candidates[i]]
     }
   }
 
-  scheduleSave() {
-    this._pruneSessions()
-    const payload = JSON.stringify(this.data, null, 2)
+  _enqueueWrite(payload) {
     const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
     this._writeQueue = writePromise
-    // Prevent unhandledRejection for fire-and-forget callers while letting await flush() / scheduleSave() reject.
     writePromise.catch(() => {})
     return writePromise
   }
 
+  scheduleSave(delayMs = 200, protectedSessionId = null) {
+    if (this.newerVersionDetected) {
+      return Promise.reject(new Error(`Refusing to overwrite newer state.json (version ${this.data.version} > ${CURRENT_STORAGE_VERSION})`))
+    }
+    this._pruneSessions(protectedSessionId)
+    if (delayMs <= 0) {
+      if (this._saveTimer) {
+        clearTimeout(this._saveTimer)
+        this._saveTimer = null
+      }
+      return this._enqueueWrite(JSON.stringify(this.data))
+    }
+    if (this._saveTimer) clearTimeout(this._saveTimer)
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null
+      this._pruneSessions(protectedSessionId)
+      this._enqueueWrite(JSON.stringify(this.data))
+    }, delayMs)
+    if (typeof this._saveTimer.unref === 'function') this._saveTimer.unref()
+    return this._writeQueue
+  }
+
   async flush() {
+    if (this.newerVersionDetected) {
+      throw new Error(`Refusing to overwrite newer state.json (version ${this.data.version} > ${CURRENT_STORAGE_VERSION})`)
+    }
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer)
+      this._saveTimer = null
+      this._pruneSessions()
+      await this._enqueueWrite(JSON.stringify(this.data))
+      return
+    }
     await this._writeQueue
   }
 
   async _atomicWrite(payload) {
     const dir = dirname(this.filePath)
     await mkdir(dir, { recursive: true })
-    const tmp = `${this.filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+    const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    await writeFile(tmpPath, payload, 'utf8')
     try {
-      await writeFile(tmp, payload, 'utf8')
-      await rename(tmp, this.filePath)
-      this._persistedFileExists = true
+      await rename(tmpPath, this.filePath)
     } catch (err) {
-      try { await unlink(tmp) } catch { /* ignore */ }
+      await unlink(tmpPath).catch(() => {})
       throw err
     }
+  }
+
+  listSessionsSummary() {
+    return Object.entries(this.data.sessions)
+      .map(([sessionId, s]) => ({
+        sessionId,
+        enabled: s.enabled,
+        phase: s.phase,
+        directOnce: Boolean(s.directOnce),
+        executionMode: s.executionMode,
+        maxParallelWorkers: s.maxParallelWorkers,
+        planner: s.planner,
+        executor: s.executor,
+        fallbackExecutor: s.fallbackExecutor,
+        reviewer: s.reviewer,
+        reviewEverySteps: s.reviewEverySteps,
+        finalReview: s.finalReview,
+        compactBeforePlannerTokens: s.compactBeforePlannerTokens,
+        failoverConsecutiveErrors: s.failoverConsecutiveErrors,
+        requireUserApproval: s.requireUserApproval,
+        enforceReadOnlyInPlan: s.enforceReadOnlyInPlan,
+        blockShellInPlan: s.blockShellInPlan,
+        maxHandoffsPerTurn: s.maxHandoffsPerTurn,
+        activePlanSummary: s.activePlanSummary,
+        executorStepsSinceReview: s.executorStepsSinceReview,
+        handoffsInTurn: s.handoffsInTurn,
+        totalHandoffs: s.totalHandoffs,
+        completedTurns: s.completedTurns || 0,
+        firstPassTurns: s.firstPassTurns || 0,
+        autoFailoverCount: s.autoFailoverCount || 0,
+        entered: s.entered,
+        updatedAt: s.updatedAt,
+        historyCount: Array.isArray(s.history) ? s.history.length : 0,
+      }))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
   }
 }

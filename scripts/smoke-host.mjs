@@ -2,10 +2,10 @@
  * Host contract & end-to-end smoke check for DSH-Orchestrator.
  *
  * Verifies:
- *   1. index.js Cordis `static inject.optional` includes compaction/subagents/remoteAccess/userQuestions.
+ *   1. index.js keeps Cordis v4 array `static inject` and accesses optional services via `ctx.get(...)`.
  *   2. All 9 Typert REMOTE_METHODS exist on OrchestratorService with gateway-safe signatures.
- *   3. Full Isolated Worker lifecycle (spawn -> child events -> sendMessage resume -> stopWorker)
- *      plus parent-child telemetry merging and compaction capability reporting.
+ *   3. Real DSH 0.2.2 subagent contract (`spec.prompt` iterable, NOT `spec.content`), `origin: 'subagent'`
+ *      vs ordinary fork isolation, `stopReason: 'error'`, and `tools/post-execute` foreground bash `exitCode: 9`.
  *
  * Usage: node scripts/smoke-host.mjs
  */
@@ -22,12 +22,13 @@ import { buildProtocolSection } from '../src/protocol.js'
 
 async function main() {
   const idx = await readFile(new URL('../index.js', import.meta.url), 'utf8')
+  const wire = await readFile(new URL('../src/host-wiring.js', import.meta.url), 'utf8')
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
   assert.match(idx, /static\s+inject\s*=\s*\[/, 'index.js must use Cordis v4 array static inject')
   assert.doesNotMatch(idx, /static\s+inject\s*=\s*\{\s*required\s*:/, 'index.js must NOT use { required, optional } in Cordis v4 static inject')
   for (const opt of ['compaction', 'subagents', 'remoteAccess', 'userQuestions']) {
-    assert.ok(idx.includes(`ctx.get('${opt}')`), `index.js must access optional service ${opt} via ctx.get(...)`)
+    assert.ok((idx + '\n' + wire).includes(`ctx.get('${opt}')`), `index.js / host-wiring.js must access optional service ${opt} via ctx.get(...)`)
   }
 
   const expectedRpcs = [
@@ -64,6 +65,8 @@ async function main() {
     const mockSubagents = {
       getProvider: (name) => (name === 'spawn' ? { name: 'spawn' } : null),
       startActivation: async (spec) => {
+        if ('content' in spec) throw new TypeError('DSH startActivation rejects spec.content; use spec.prompt')
+        if (!Array.isArray(spec.prompt) || spec.prompt.length === 0) throw new TypeError('prompt is not iterable')
         spawned.push(spec)
         return {
           childId: 'worker-smoke-1',
@@ -116,10 +119,27 @@ async function main() {
     }
     controller.onAgentCreated(parentAgent)
 
+    // Subagent with origin: 'subagent' must NOT be guarded or offered handoff tools
+    const childAgent = {
+      id: 'worker-smoke-1',
+      session: { id: 'worker-smoke-1', header: { parentSession: 'parent-smoke', origin: 'subagent' } },
+      model: { select() {} },
+    }
+    assert.equal(controller.checkGuard({ agent: childAgent, name: 'write', arguments: {} }), undefined)
+    assert.equal(controller.isToolAdmitted('orchestrator_handoff_to_executor', childAgent), false)
+
+    // Ordinary historical fork (no origin: 'subagent') IS still orchestrable
+    const forkAgent = {
+      id: 'fork-smoke-1',
+      session: { id: 'fork-smoke-1', header: { parentSession: 'parent-smoke' } },
+      model: { select() {} },
+    }
+    assert.equal(controller.isSubagentSession(forkAgent), false)
+
     const caps = controller.getHostCapabilities()
     assert.deepEqual(caps, { compaction: true, subagents: true, spawnProvider: true })
 
-    // 1. Isolated handoff keeps parent in planning (0 model switches)
+    // 1. Isolated handoff sends spec.prompt and keeps parent in planning
     const hRes = await controller.executeHandoff({
       summary: 'Wave 1 UI refactor',
       plan: '- Update app.js',
@@ -132,9 +152,10 @@ async function main() {
     assert.equal(hRes.workerId, 'worker-smoke-1')
     assert.equal(store.getSession('parent-smoke').phase, 'planning')
     assert.equal(spawned.length, 1)
+    assert.match(spawned[0].prompt[0].text, /Update app\.js/)
 
     // 2. Child events & parent-child telemetry merge
-    const childSess = { id: 'worker-smoke-1', header: { parentSession: 'parent-smoke' } }
+    const childSess = { id: 'worker-smoke-1', header: { parentSession: 'parent-smoke', origin: 'subagent' } }
     assert.equal(controller.resolveParentSessionId(childSess), 'parent-smoke')
     controller.onChildSessionEvent(childSess, {
       type: 'tool/call',
@@ -154,7 +175,7 @@ async function main() {
     assert.equal(stopRes.ok, true)
     assert.deepEqual(stopped, ['worker-smoke-1'])
 
-    // 4. Resume worker via sendMessage
+    // 4. Resume worker via sendMessage, then settle with stopReason: 'error'
     const rRes = await controller.executeHandoff({
       summary: 'Fix edge case',
       plan: '- Fix null check',
@@ -164,19 +185,40 @@ async function main() {
     assert.equal(rRes.resumed, true)
     assert.equal(sent.length, 1)
 
-    resolveWorker?.()
+    resolveWorker?.({ stopReason: 'error' })
     await new Promise((r) => setTimeout(r, 10))
+    const wView = controller.getSnapshot('parent-smoke').session.workers.find((w) => w.workerId === 'worker-smoke-1')
+    assert.equal(wView.status, 'failed')
+
+    // 5. Structured bash exitCode: 9 with isError: false marks verify failed
+    await controller.executeHandoff({
+      summary: 'Inline check',
+      plan: '- Run test',
+      verifyCommand: 'npm test',
+      mode: 'inline',
+    }, { agent: parentAgent, callId: 'c3', signal: new AbortController().signal })
+    controller.onSessionEvent(parentAgent.session || { id: 'parent-smoke' }, {
+      type: 'tool/call',
+      data: { callId: 'b9', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) },
+    })
+    controller.onToolPostExecute({ agent: parentAgent, callId: 'b9' }, { isError: false, output: { kind: 'foreground', exitCode: 9 } })
+    controller.onSessionEvent(parentAgent.session || { id: 'parent-smoke' }, {
+      type: 'tool/result',
+      data: { callId: 'b9', isError: false, message: { toolCallId: 'b9', content: [{ type: 'text', text: '[exit code: 9]' }] } },
+    })
+    assert.equal(controller._runtimeFor('parent-smoke').verifyEvidence.status, 'failed')
 
     const mergedTel = await remote.getTelemetry('parent-smoke')
     assert.equal(mergedTel.session.summary.stepCount, 1)
     assert.equal(mergedTel.session.childSessions.length, 1)
+    assert.ok(mergedTel.session.summary.cacheMetrics)
 
     const proto = buildProtocolSection({ effective: store.getEffective('parent-smoke') })
     assert.ok(proto.length < 1800, `protocol length ${proto.length} >= 1800`)
 
     await store.flush()
     await telemetry.flush()
-    console.log(`smoke-host: OK (v${pkg.version}, 9 RPCs, optional inject, isolated spawn/resume/stop, merged telemetry)`)
+    console.log(`smoke-host: OK (v${pkg.version}, 9 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry)`)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

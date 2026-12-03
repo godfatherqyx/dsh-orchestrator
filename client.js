@@ -418,28 +418,35 @@ window.__ModuleLoader__.load({
       return route.model
     }
 
-    function computeClientPairEconomics(planner, executor, catalog) {
-      if (!planner?.model || !executor?.model) return null
-      const pk = routeKey(planner)
-      const ek = routeKey(executor)
-      if (pk && ek && pk === ek && planner.reasoningEffort && executor.reasoningEffort && planner.reasoningEffort !== executor.reasoningEffort) {
-        return { mode: 'effort-tier', tier: 'optimal', breakEvenSteps: 1 }
+    function PairEconomicsBadge({ economics, planner, executor, catalog, t }) {
+      const eco = economics || catalog?.pairEconomics || null
+      if (!eco || !eco.matched || !planner?.model || !executor?.model) return null
+      let text = ''
+      let cls = 'exec'
+      if (eco.mode === 'effort-tier') {
+        text = t('pair.effortTier')
+      } else if (eco.isFreeExecutor) {
+        text = t('pair.freeExec')
+      } else {
+        const ratioVal = eco.blendedRatio ?? eco.ratio
+        const r = !Number.isFinite(ratioVal) ? '∞' : (ratioVal >= 10 ? Math.round(ratioVal) : ratioVal.toFixed(1))
+        const s = eco.breakEvenSteps != null ? String(eco.breakEvenSteps) : '∞'
+        const coldS = eco.coldReturnBreakEvenSteps != null && eco.coldReturnBreakEvenSteps !== eco.breakEvenSteps
+          ? ` (cold ~${eco.coldReturnBreakEvenSteps})`
+          : ''
+        if (eco.tier === 'optimal') {
+          text = t('pair.optimal', { ratio: r, steps: `${s}${coldS}` })
+        } else if (eco.tier === 'moderate') {
+          text = t('pair.moderate', { ratio: r, steps: `${s}${coldS}` })
+          cls = 'plan'
+        } else {
+          text = t('pair.weak', { ratio: r })
+          cls = 'warn'
+        }
       }
-      const pp = resolveClientPricing(planner.provider, planner.model, catalog)
-      const ep = resolveClientPricing(executor.provider, executor.model, catalog)
-      if (!pp.matched || !ep.matched) return null
-      if (ep.isFree) return { mode: 'model-tier', tier: 'optimal', isFreeExecutor: true, breakEvenSteps: 1 }
-      const inRatio = ep.input > 0 ? pp.input / ep.input : (pp.input > 0 ? Infinity : 1)
-      const outRatio = ep.output > 0 ? pp.output / ep.output : (pp.output > 0 ? Infinity : 1)
-      const ratio = (!Number.isFinite(inRatio) || !Number.isFinite(outRatio)) ? Infinity : (0.6 * outRatio + 0.4 * inRatio)
-      const ctx = 100000
-      const coldUsd = (ctx * (ep.input || 0)) / 1_000_000
-      const steadyP = ((ctx * 0.95 * (pp.cacheRead || 0)) + (ctx * 0.05 * (pp.input || 0)) + (600 * (pp.output || 0))) / 1_000_000
-      const steadyE = ((ctx * 0.95 * (ep.cacheRead || 0)) + (ctx * 0.05 * (ep.input || 0)) + (600 * (ep.output || 0))) / 1_000_000
-      const savePerStep = steadyP - steadyE
-      const breakEvenSteps = savePerStep > 0 ? Math.max(1, Math.ceil(coldUsd / savePerStep)) : null
-      const tier = ratio >= 8 ? 'optimal' : (ratio >= 3 ? 'moderate' : 'weak')
-      return { mode: 'model-tier', tier, ratio, breakEvenSteps }
+      return h('div', { style: { marginTop: 6 } },
+        h('span', { className: `dsho-badge ${cls}`, style: { fontSize: 11 } }, text),
+      )
     }
 
     /**
@@ -478,33 +485,6 @@ window.__ModuleLoader__.load({
         onBlur: commitNow,
         onKeyDown: (e) => { if (e.key === 'Enter') commitNow() },
       })
-    }
-
-    function PairEconomicsBadge({ planner, executor, catalog, t }) {
-      const eco = useMemo(() => computeClientPairEconomics(planner, executor, catalog), [planner, executor, catalog])
-      if (!eco) return null
-      let text = ''
-      let cls = 'exec'
-      if (eco.mode === 'effort-tier') {
-        text = t('pair.effortTier')
-      } else if (eco.isFreeExecutor) {
-        text = t('pair.freeExec')
-      } else {
-        const r = !Number.isFinite(eco.ratio) ? '∞' : (eco.ratio >= 10 ? Math.round(eco.ratio) : eco.ratio.toFixed(1))
-        const s = eco.breakEvenSteps != null ? String(eco.breakEvenSteps) : '∞'
-        if (eco.tier === 'optimal') {
-          text = t('pair.optimal', { ratio: r, steps: s })
-        } else if (eco.tier === 'moderate') {
-          text = t('pair.moderate', { ratio: r, steps: s })
-          cls = 'plan'
-        } else {
-          text = t('pair.weak', { ratio: r })
-          cls = 'warn'
-        }
-      }
-      return h('div', { style: { marginTop: 6 } },
-        h('span', { className: `dsho-badge ${cls}`, style: { fontSize: 11 } }, text),
-      )
     }
 
     function fmtTime(ts) {
@@ -593,6 +573,8 @@ window.__ModuleLoader__.load({
         catalog: { providers: [], failures: [], suggestedPair: { planner: null, executor: null } },
         global: null,
         hostCapabilities: null,
+        pairEconomics: null,
+        storageHealth: null,
         sessions: [],
         impact: null,
         sessionSnapshots: {},
@@ -602,8 +584,10 @@ window.__ModuleLoader__.load({
       }
       const listeners = new Set()
       let disposed = false
-      let inflight = null
-      let refreshSeq = 0
+      let globalInflight = null
+      let globalRefreshSeq = 0
+      const sessionInflight = Object.create(null)
+      const sessionRefreshSeq = Object.create(null)
       const telemetrySeq = Object.create(null)
 
       const emit = () => {
@@ -617,40 +601,73 @@ window.__ModuleLoader__.load({
 
       const refresh = async (sessionId, forceCatalog = false) => {
         if (disposed) return
-        if (inflight && !sessionId && !forceCatalog) return inflight
-        const seq = ++refreshSeq
+        if (sessionId) {
+          if (sessionInflight[sessionId] && !forceCatalog) return sessionInflight[sessionId]
+          const seq = (sessionRefreshSeq[sessionId] || 0) + 1
+          sessionRefreshSeq[sessionId] = seq
+          const p = (async () => {
+            try {
+              const [catalog, st] = await Promise.all([
+                callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }),
+                callRpc(ctx, 'getState', { sessionId }),
+              ])
+              if (disposed || sessionRefreshSeq[sessionId] !== seq) return
+              const nextSnaps = { ...state.sessionSnapshots }
+              if (st) {
+                nextSnaps[sessionId] = { effective: st.effective, session: st.session, pairEconomics: st.pairEconomics || null }
+              }
+              patchState({
+                loading: false,
+                error: null,
+                catalog: catalog || state.catalog,
+                storageHealth: st?.storageHealth || state.storageHealth,
+                sessionSnapshots: nextSnaps,
+              })
+            } catch (err) {
+              if (disposed || sessionRefreshSeq[sessionId] !== seq) return
+              patchState({
+                loading: false,
+                error: err instanceof Error ? err.message : String(err),
+              })
+            } finally {
+              if (sessionRefreshSeq[sessionId] === seq) delete sessionInflight[sessionId]
+            }
+          })()
+          sessionInflight[sessionId] = p
+          return p
+        }
+
+        if (globalInflight && !forceCatalog) return globalInflight
+        const seq = ++globalRefreshSeq
         const p = (async () => {
           try {
             const [catalog, st] = await Promise.all([
               callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }),
-              callRpc(ctx, 'getState', sessionId ? { sessionId } : {}),
+              callRpc(ctx, 'getState', {}),
             ])
-            if (disposed || seq !== refreshSeq) return // a newer refresh already landed
-            const nextSnaps = { ...state.sessionSnapshots }
-            if (sessionId && st) {
-              nextSnaps[sessionId] = { effective: st.effective, session: st.session }
-            }
+            if (disposed || seq !== globalRefreshSeq) return
             patchState({
               loading: false,
               error: null,
               catalog: catalog || state.catalog,
               global: st?.global || state.global,
+              pairEconomics: st?.pairEconomics || catalog?.pairEconomics || state.pairEconomics,
+              storageHealth: st?.storageHealth || state.storageHealth,
               hostCapabilities: st?.hostCapabilities || state.hostCapabilities,
               sessions: Array.isArray(st?.sessions) ? st.sessions : state.sessions,
               impact: st?.impact || state.impact,
-              sessionSnapshots: nextSnaps,
             })
           } catch (err) {
-            if (disposed || seq !== refreshSeq) return
+            if (disposed || seq !== globalRefreshSeq) return
             patchState({
               loading: false,
               error: err instanceof Error ? err.message : String(err),
             })
           } finally {
-            if (seq === refreshSeq) inflight = null
+            if (seq === globalRefreshSeq) globalInflight = null
           }
         })()
-        inflight = p
+        globalInflight = p
         return p
       }
 
@@ -1506,7 +1523,13 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dsho-strip-item' },
                 h('span', { className: 'dsho-strip-label' }, t('impact.cacheHit')),
                 h('span', { className: 'dsho-strip-val' }, fmtPct(tel.cacheHitRate)),
-                h('span', { className: 'dsho-strip-sub' }, `Steady ${fmtPct(tel.cacheMetrics?.sameModelSteadyHitRate ?? tel.executorSteadyHitRate)} · Switch ${tel.cacheMetrics?.switchCount || 0}× (${fmtNum(tel.cacheMetrics?.switchUncachedTokens || 0)} unc)`),
+                h('span', { className: 'dsho-strip-sub' }, (() => {
+                  const cm = tel.cacheMetrics || activeSession?.telemetry?.cacheMetrics || null
+                  const steady = fmtPct(cm?.sameModelSteadyHitRate ?? tel.executorSteadyHitRate)
+                  const swCnt = cm?.switchCount != null ? `${cm.switchCount}×` : '—'
+                  const swUnc = cm?.switchUncachedTokens != null ? `${fmtNum(cm.switchUncachedTokens)} unc` : '—'
+                  return `Steady ${steady} · Switch ${swCnt} (${swUnc})`
+                })()),
               ),
               h('div', { className: 'dsho-strip-item' },
                 h('span', { className: 'dsho-strip-label' }, t('impact.totalSaved')),
@@ -1910,9 +1933,27 @@ window.__ModuleLoader__.load({
           ready && sessionId && h('div', { style: { marginTop: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
-                { id: 'auto', label: t('execMode.auto'), active: activeModeId === 'orch' && execMode === 'auto', patch: { executionMode: 'auto', directExecutor: false }, opt: 'orch' },
-                { id: 'isolated', label: t('execMode.isolated'), active: activeModeId === 'orch' && execMode === 'isolated', patch: { executionMode: 'isolated', directExecutor: false }, opt: 'orch' },
-                { id: 'inline', label: t('execMode.inline'), active: activeModeId === 'orch' && execMode === 'inline', patch: { executionMode: 'inline', directExecutor: false }, opt: 'orch' },
+                {
+                  id: 'auto',
+                  label: t('execMode.auto'),
+                  active: activeModeId === 'orch' && execMode === 'auto',
+                  patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'auto', directExecutor: false } : { executionMode: 'auto' },
+                  opt: 'orch',
+                },
+                {
+                  id: 'isolated',
+                  label: t('execMode.isolated'),
+                  active: activeModeId === 'orch' && execMode === 'isolated',
+                  patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'isolated', directExecutor: false } : { executionMode: 'isolated' },
+                  opt: 'orch',
+                },
+                {
+                  id: 'inline',
+                  label: t('execMode.inline'),
+                  active: activeModeId === 'orch' && execMode === 'inline',
+                  patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'inline', directExecutor: false } : { executionMode: 'inline' },
+                  opt: 'orch',
+                },
                 { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
                 { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
               ].map((m) => h('button', {
@@ -2190,7 +2231,7 @@ window.__ModuleLoader__.load({
             className: 'dsho-sub',
             style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' },
           }, t('executor.effortHint')),
-          h(PairEconomicsBadge, { planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
+          h(PairEconomicsBadge, { economics: snap.sessionSnapshots?.[sessionId]?.pairEconomics, planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
           snap.catalog?.suggestedPair?.planner && !eff.planner && !eff.executor && h('div', {
             className: 'dsho-row',
             style: { marginTop: 8, justifyContent: 'space-between', padding: '6px 8px', borderRadius: 8, background: 'rgba(128,128,128,.08)' },
@@ -2388,6 +2429,14 @@ window.__ModuleLoader__.load({
             h('div', null,
               h('h1', { className: 'dsho-h1' }, h(OrchestratorIcon, { size: 20 }), t('panel')),
               h('p', { className: 'dsho-sub' }, t('tagline')),
+              (snap.storageHealth?.stateCorruptBackup || snap.storageHealth?.telemetryCorruptBackup || snap.storageHealth?.newerVersionDetected)
+                && h('div', { className: 'dsho-err', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+                  [
+                    snap.storageHealth.stateCorruptBackup ? `Corrupt state.json backed up to ${snap.storageHealth.stateCorruptBackup}.` : null,
+                    snap.storageHealth.telemetryCorruptBackup ? `Corrupt telemetry.json backed up to ${snap.storageHealth.telemetryCorruptBackup}.` : null,
+                    snap.storageHealth.newerVersionDetected ? 'Storage file was created by a newer plugin version; writes are paused to prevent data loss.' : null,
+                  ].filter(Boolean).join(' '),
+                ),
             ),
             h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
               h('div', { className: 'dsho-tabs' },
@@ -2500,7 +2549,7 @@ window.__ModuleLoader__.load({
                   className: 'dsho-sub',
                   style: { fontSize: 11, marginTop: -4, marginBottom: 10, color: 'var(--color-amber-500,#f59e0b)' },
                 }, t('executor.effortHint')),
-                h(PairEconomicsBadge, { planner: g.planner, executor: g.executor, catalog: snap.catalog, t }),
+                h(PairEconomicsBadge, { economics: snap.pairEconomics, planner: g.planner, executor: g.executor, catalog: snap.catalog, t }),
                 caps && h('div', { className: 'dsho-cap-strip' },
                   h('span', { className: 'dsho-cap-pill' },
                     h('span', { className: `dsho-dot ${caps.compaction ? 'plan' : 'warn'}` }),
