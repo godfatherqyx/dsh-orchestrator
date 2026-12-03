@@ -1474,7 +1474,6 @@ export class OrchestratorController {
           ac.abort()
           reject(new Error(`Idle compaction timed out after ${this.compactTimeoutMs}ms`))
         }, this.compactTimeoutMs)
-        if (typeof timer.unref === 'function') timer.unref()
       })
       try {
         compactResult = await Promise.race([

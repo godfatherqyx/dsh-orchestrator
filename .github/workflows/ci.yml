@@ -26,7 +26,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          package-manager-cache: false
       - name: Check syntax & docs consistency
         run: npm run check
       - name: Run unit & contract tests
