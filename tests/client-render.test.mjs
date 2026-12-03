@@ -228,7 +228,7 @@ test('client inject contract: factory services and manifest packages are both de
     'client.js must explain why factory inject and package.json inject differ')
 })
 
-test('client.js registers and renders per-session right sidebar pane and header utility button', () => {
+test('client.js registers and renders per-session right sidebar pane and header utility button', async () => {
   const factory = loadClientFactory()
   const state = makeState()
   const session = state.sessions[0]
@@ -237,6 +237,16 @@ test('client.js registers and renders per-session right sidebar pane and header 
   session.lastBilledInput = 240000
   session.modifiedFiles = ['src/app.js']
   session.outOfBoundsFiles = ['src/app.js']
+  session.contextHealth = {
+    billedInput: 240000,
+    plannerWarm: true,
+    plannerAgeSec: 30,
+    tierCliffTokens: 272000,
+    approachingCliff: true,
+    recommendSlim: true,
+    canCompact: true,
+    autoIsolatedActive: true,
+  }
   session.workers = [{
     workerId: 'w-1',
     summary: 'Wave 1 UI',
@@ -276,7 +286,19 @@ test('client.js registers and renders per-session right sidebar pane and header 
       register() { return () => {} },
     },
     layout: { selectPanel() {} },
-    connection: { rpc: { call: async () => ({ ok: true, value: {} }) } },
+    connection: {
+      rpc: {
+        call: async (_ns, method) => {
+          if (method === 'orchestrator/compactSession') {
+            return { ok: true, value: { ok: true, compacted: true, effective: session, session } }
+          }
+          if (method === 'orchestrator/updateSession') {
+            return { ok: true, value: { ok: true, preSwitchCompacted: true, effective: session, session } }
+          }
+          return { ok: true, value: {} }
+        },
+      },
+    },
     get: () => undefined,
     inject(deps, fn) {
       if (!Array.isArray(deps) || !deps.includes('sidebarRight')) return
@@ -340,4 +362,23 @@ test('client.js registers and renders per-session right sidebar pane and header 
   assert.ok(btn && typeof btn.props.onClick === 'function')
   btn.props.onClick()
   assert.deepEqual(opened, [{ sid: session.sessionId, kind: 'orchestrator' }])
+
+  // Verify SessionSidePane Slim History button invokes compactSession without ReferenceError: t is not defined
+  function findButtonByText(el, needle) {
+    if (!el || typeof el !== 'object') return null
+    if (el.type === 'button') {
+      const txt = []
+      renderElement(el.children, 0, txt)
+      if (txt.join(' ').includes(needle)) return el
+    }
+    if (typeof el.type === 'function') return findButtonByText(el.type({ ...(el.props || {}), children: el.children }), needle)
+    if (Array.isArray(el)) {
+      for (const x of el) { const hit = findButtonByText(x, needle); if (hit) return hit }
+      return null
+    }
+    return findButtonByText(el.children, needle)
+  }
+  const slimBtn = findButtonByText(paneReg.Component({ sessionId: session.sessionId }), 'slim.btn')
+  assert.ok(slimBtn && typeof slimBtn.props.onClick === 'function', 'SessionSidePane must render slim.btn when recommendSlim is true')
+  await slimBtn.props.onClick()
 })

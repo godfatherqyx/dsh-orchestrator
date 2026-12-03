@@ -598,7 +598,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function createStore(ctx) {
+    function createStore(ctx, t = (k) => k) {
       let state = {
         loading: true,
         error: null,
@@ -2909,7 +2909,7 @@ window.__ModuleLoader__.load({
 
         ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'dsh-orchestrator locale')
         const t = ctx.locale.bind(NS)
-        const store = createStore(ctx)
+        const store = createStore(ctx, t)
         ctx.effect(() => () => store.dispose(), 'dsh-orchestrator store')
 
         let sidebarRightRef = null
