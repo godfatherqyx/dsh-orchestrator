@@ -896,7 +896,36 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
   }
 
   const ePrice = resolveModelPricing(eProv, eModel, overrides, runtimeCostsByKey[eKey] || null)
-  if (!pPrice.matched || !ePrice.matched) return { matched: false }
+  const ctx = Math.max(1000, numOr(contextTokens, 100000))
+  if (ePrice.matched && ePrice.isFree && !pPrice.isFree && !pPrice.matched) {
+    return {
+      matched: true,
+      mode: 'model-tier',
+      tier: 'optimal',
+      isFreeExecutor: true,
+      inputRatio: Infinity,
+      outputRatio: Infinity,
+      blendedRatio: Infinity,
+      breakEvenSteps: 1,
+      reworkAdjustedBreakEvenSteps: 1,
+      coldReturnBreakEvenSteps: 1,
+      contextTokens: ctx,
+      empirical,
+      steadyHitRateUsed: steadyHit,
+      avgOutputTokensUsed: avgOut,
+      billingMode,
+      assumptions: { contextTokens: ctx, executorDeltaTokens: 0, warmReturnUsd: 0, coldReturnUsd: 0 },
+    }
+  }
+  if (!pPrice.matched || !ePrice.matched) {
+    return {
+      matched: false,
+      unpricedModels: [
+        ...(!pPrice.matched ? [pModel] : []),
+        ...(!ePrice.matched ? [eModel] : []),
+      ],
+    }
+  }
 
   const isFreeExecutor = Boolean(ePrice.isFree)
   const inputRatio = ePrice.input > 0 ? pPrice.input / ePrice.input : (pPrice.input > 0 ? Infinity : 1)
@@ -905,7 +934,6 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
     ? Infinity
     : (0.6 * outputRatio + 0.4 * inputRatio)
 
-  const ctx = Math.max(1000, numOr(contextTokens, 100000))
   const executorDeltaTokens = Math.max(0, numOr(options.executorDeltaTokens, Math.round(ctx * 0.12)))
   const eRate = activeRateForStep(ePrice, ctx)
   const pRate = activeRateForStep(pPrice, ctx + executorDeltaTokens)

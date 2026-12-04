@@ -223,6 +223,7 @@
     "pair.measuredTag": "实测口径",
     "pair.defaultTag": "默认估算",
     "pair.reworkBreakEven": " · 含返工约 {steps} 步",
+    "pair.unpriced": "未定价（{models}）— 可在「模型」页补充单价以计算价差",
     "cooling.banner": "对话停顿已超 {mins} 分钟（{k}K 上下文），缓存可能已冷却，发消息前点一下瘦身更省钱。",
     "stall.banner": "检测到反复卡顿（{reason}），建议提纯事实后开新会话一轮收口。",
     "brief.btn": "提纯交接简报",

@@ -32,7 +32,73 @@ export function createOrchestratorRemote({
   canAccessSession = () => true,
 } = {}) {
   let catalogCache = null
+  let catalogInflight = null
   const mutationQueues = new Map()
+
+  async function ensureCatalogRaw(force = false) {
+    const now = Date.now()
+    if (!force && catalogCache && (now - catalogCache.ts) < 15000) {
+      return catalogCache.raw
+    }
+    if (!force && catalogInflight) {
+      return catalogInflight
+    }
+    const p = (async () => {
+      const raw = await fetchModelCatalog(llm)
+      catalogCache = { ts: Date.now(), raw }
+      return raw
+    })()
+    if (!force) catalogInflight = p
+    try {
+      return await p
+    } finally {
+      if (catalogInflight === p) catalogInflight = null
+    }
+  }
+
+  async function ensureRuntimeCostsByKey() {
+    if (catalogCache?.raw) return extractRuntimeCostsByKey(catalogCache.raw)
+    if (llm && typeof llm.listProviders === 'function') {
+      try {
+        const raw = await ensureCatalogRaw(false)
+        return raw ? extractRuntimeCostsByKey(raw) : {}
+      } catch {
+        return {}
+      }
+    }
+    return {}
+  }
+
+  function computeSessionPairEconomics(sessionId, snap, overrides, runtimeCosts) {
+    if (!snap?.effective?.planner || !snap?.effective?.executor) return null
+    const agg = aggregateSessionTelemetry(telemetry, sessionId, {
+      canAccessSession,
+      overrides,
+      runtimeCostsByKey: runtimeCosts,
+    })
+    const sessionTelSteps = agg.steps.filter((st) => st?.role !== 'single')
+    const sessionHit = agg.cacheMetrics?.sameModelSteadyHitRate ?? null
+    const sessionFirstPass = (snap.session?.completedTurns || 0) > 0
+      ? (snap.session.firstPassTurns || 0) / snap.session.completedTurns
+      : null
+    const sessionAvgOut = sessionTelSteps.length > 0
+      ? Math.max(100, Math.round(sessionTelSteps.reduce((a, st) => a + (st.output || 0), 0) / sessionTelSteps.length))
+      : undefined
+    return evaluatePairEconomics(
+      snap.effective.planner,
+      snap.effective.executor,
+      overrides,
+      runtimeCosts,
+      snap.session?.lastBilledInput || 100000,
+      {
+        empirical: Boolean(sessionTelSteps.length > 0 || (snap.session?.lastBilledInput || 0) > 0),
+        ...(sessionHit !== null ? { steadyHitRate: sessionHit } : {}),
+        ...(sessionAvgOut ? { avgOutputTokens: sessionAvgOut } : {}),
+        ...(sessionFirstPass !== null ? { firstPassRate: sessionFirstPass } : {}),
+        billingMode: snap.effective?.billingMode || 'auto',
+      },
+    )
+  }
 
   function enqueueMutation(key, fn) {
     const prev = mutationQueues.get(key) || Promise.resolve()
@@ -308,13 +374,7 @@ export function createOrchestratorRemote({
   }
 
   async function getCatalog(force) {
-    let raw
-    if (!force && catalogCache && (Date.now() - catalogCache.ts) < 15000) {
-      raw = catalogCache.raw
-    } else {
-      raw = await fetchModelCatalog(llm)
-      catalogCache = { ts: Date.now(), raw }
-    }
+    const raw = await ensureCatalogRaw(Boolean(force))
     const overrides = store.getPricingOverrides()
     const runtimeCosts = extractRuntimeCostsByKey(raw)
     const enriched = attachCatalogPricing(raw, overrides)
@@ -348,36 +408,14 @@ export function createOrchestratorRemote({
       }
       const snap = controller.getSnapshot(sessionId)
       const overrides = store.getPricingOverrides()
-      const runtimeCosts = currentRuntimeCostsByKey()
+      const runtimeCosts = await ensureRuntimeCostsByKey()
       const agg = aggregateSessionTelemetry(telemetry, sessionId, {
         canAccessSession,
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
       const sessionTelSteps = agg.steps.filter((st) => st?.role !== 'single')
-      const sessionHit = agg.cacheMetrics?.sameModelSteadyHitRate ?? null
-      const sessionFirstPass = (snap.session?.completedTurns || 0) > 0
-        ? (snap.session.firstPassTurns || 0) / snap.session.completedTurns
-        : null
-      const sessionAvgOut = sessionTelSteps.length > 0
-        ? Math.max(100, Math.round(sessionTelSteps.reduce((a, st) => a + (st.output || 0), 0) / sessionTelSteps.length))
-        : undefined
-      const pairEconomics = (snap.effective?.planner && snap.effective?.executor)
-        ? evaluatePairEconomics(
-            snap.effective.planner,
-            snap.effective.executor,
-            overrides,
-            runtimeCosts,
-            snap.session?.lastBilledInput || 100000,
-            {
-              empirical: Boolean(sessionTelSteps.length > 0 || (snap.session?.lastBilledInput || 0) > 0),
-              ...(sessionHit !== null ? { steadyHitRate: sessionHit } : {}),
-              ...(sessionAvgOut ? { avgOutputTokens: sessionAvgOut } : {}),
-              ...(sessionFirstPass !== null ? { firstPassRate: sessionFirstPass } : {}),
-              billingMode: snap.effective?.billingMode || 'auto',
-            },
-          )
-        : null
+      const pairEconomics = computeSessionPairEconomics(sessionId, snap, overrides, runtimeCosts)
       const sessSavings = (sessionTelSteps.length > 0 && snap.effective?.planner)
         ? calculateOrchestratorSavings(agg.sessionStepGroups.map((g) => g.filter((st) => st?.role !== 'single')).filter((g) => g.length > 0), snap.effective.planner, overrides, runtimeCosts)
         : null
@@ -405,9 +443,9 @@ export function createOrchestratorRemote({
       return { ...snap, pairEconomics, storageHealth: buildStorageHealth() }
     }
     const snap = controller.getSnapshot(undefined)
+    const runtimeCosts = await ensureRuntimeCostsByKey()
     const { sessions, impact } = buildImpactAndSessions()
     const overrides = store.getPricingOverrides()
-    const runtimeCosts = currentRuntimeCostsByKey()
     const emp = impact?.empiricalDefaults || {}
     const pairEconomics = (snap.global?.planner && snap.global?.executor)
       ? evaluatePairEconomics(
@@ -575,11 +613,15 @@ export function createOrchestratorRemote({
       if (agent && !preSwitchCompactQueued && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
         syncAgentModelForPhase(agent)
       }
+      const nextSnap = controller.getSnapshot(sessionId)
+      const runtimeCosts = await ensureRuntimeCostsByKey()
+      const pairEconomics = computeSessionPairEconomics(sessionId, nextSnap, store.getPricingOverrides(), runtimeCosts)
       return {
         ok: true,
         ...(preSwitchCompacted ? { preSwitchCompacted: true } : {}),
         ...(preSwitchCompactQueued ? { preSwitchCompactQueued: true } : {}),
-        ...controller.getSnapshot(sessionId),
+        ...nextSnap,
+        pairEconomics,
       }
     })
   }
@@ -595,7 +637,10 @@ export function createOrchestratorRemote({
       if (rollbackErr) return rollbackErr
       const agent = getAgent(sessionId)
       if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
-      return { ok: true, ...controller.getSnapshot(sessionId) }
+      const nextSnap = controller.getSnapshot(sessionId)
+      const runtimeCosts = await ensureRuntimeCostsByKey()
+      const pairEconomics = computeSessionPairEconomics(sessionId, nextSnap, store.getPricingOverrides(), runtimeCosts)
+      return { ok: true, ...nextSnap, pairEconomics }
     })
   }
 
@@ -611,7 +656,9 @@ export function createOrchestratorRemote({
       }
       const rollbackErr = await flushOrRollback(restore, 'Failed to persist handback')
       if (rollbackErr) return rollbackErr
-      return { ok: true, ...snap }
+      const runtimeCosts = await ensureRuntimeCostsByKey()
+      const pairEconomics = computeSessionPairEconomics(sessionId, snap, store.getPricingOverrides(), runtimeCosts)
+      return { ok: true, ...snap, pairEconomics }
     })
   }
 

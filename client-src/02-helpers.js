@@ -8,9 +8,17 @@
       return route.model
     }
 
-    function PairEconomicsBadge({ economics, planner, executor, catalog, t }) {
-      const eco = economics || catalog?.pairEconomics || null
-      if (!eco || !eco.matched || !planner?.model || !executor?.model) return null
+    function PairEconomicsBadge({ economics, planner, executor, catalog, allowCatalogFallback = true, t }) {
+      const eco = economics !== undefined ? economics : (allowCatalogFallback ? (catalog?.pairEconomics || null) : null)
+      if (!eco || !planner?.model || !executor?.model) return null
+      if (!eco.matched) {
+        if (Array.isArray(eco.unpricedModels) && eco.unpricedModels.length > 0) {
+          return h('div', { style: { marginTop: 6 } },
+            h('span', { className: 'dsho-badge', style: { fontSize: 11 } }, t('pair.unpriced', { models: eco.unpricedModels.join(', ') })),
+          )
+        }
+        return null
+      }
       let text = ''
       let cls = 'exec'
       if (eco.mode === 'effort-tier') {

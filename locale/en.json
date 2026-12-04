@@ -223,6 +223,7 @@
     "pair.measuredTag": "measured",
     "pair.defaultTag": "default",
     "pair.reworkBreakEven": " · rework-adj ~{steps}s",
+    "pair.unpriced": "Unpriced ({models}) — set rates in Models tab to calculate gap",
     "cooling.banner": "KV-cache cooled ({mins}m idle at {k}K ctx) — slimming before next message avoids cold re-read.",
     "stall.banner": "Stall detected ({reason}) — consider generating a clean-slate brief for a fresh session.",
     "brief.btn": "Clean-Slate Brief",

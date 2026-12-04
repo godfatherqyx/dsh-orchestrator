@@ -235,6 +235,7 @@ window.__ModuleLoader__.load({
       "pair.measuredTag": "measured",
       "pair.defaultTag": "default",
       "pair.reworkBreakEven": " · rework-adj ~{steps}s",
+      "pair.unpriced": "Unpriced ({models}) — set rates in Models tab to calculate gap",
       "cooling.banner": "KV-cache cooled ({mins}m idle at {k}K ctx) — slimming before next message avoids cold re-read.",
       "stall.banner": "Stall detected ({reason}) — consider generating a clean-slate brief for a fresh session.",
       "brief.btn": "Clean-Slate Brief",
@@ -476,6 +477,7 @@ window.__ModuleLoader__.load({
       "pair.measuredTag": "实测口径",
       "pair.defaultTag": "默认估算",
       "pair.reworkBreakEven": " · 含返工约 {steps} 步",
+      "pair.unpriced": "未定价（{models}）— 可在「模型」页补充单价以计算价差",
       "cooling.banner": "对话停顿已超 {mins} 分钟（{k}K 上下文），缓存可能已冷却，发消息前点一下瘦身更省钱。",
       "stall.banner": "检测到反复卡顿（{reason}），建议提纯事实后开新会话一轮收口。",
       "brief.btn": "提纯交接简报",
@@ -632,9 +634,17 @@ window.__ModuleLoader__.load({
       return route.model
     }
 
-    function PairEconomicsBadge({ economics, planner, executor, catalog, t }) {
-      const eco = economics || catalog?.pairEconomics || null
-      if (!eco || !eco.matched || !planner?.model || !executor?.model) return null
+    function PairEconomicsBadge({ economics, planner, executor, catalog, allowCatalogFallback = true, t }) {
+      const eco = economics !== undefined ? economics : (allowCatalogFallback ? (catalog?.pairEconomics || null) : null)
+      if (!eco || !planner?.model || !executor?.model) return null
+      if (!eco.matched) {
+        if (Array.isArray(eco.unpricedModels) && eco.unpricedModels.length > 0) {
+          return h('div', { style: { marginTop: 6 } },
+            h('span', { className: 'dsho-badge', style: { fontSize: 11 } }, t('pair.unpriced', { models: eco.unpricedModels.join(', ') })),
+          )
+        }
+        return null
+      }
       let text = ''
       let cls = 'exec'
       if (eco.mode === 'effort-tier') {
@@ -1281,7 +1291,14 @@ window.__ModuleLoader__.load({
         try {
           const res = await callRpc(ctx, 'updateSession', { sessionId, patch })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to update session config')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           const autoMsg = res.preSwitchCompacted
             ? t('slim.preSwitchDone')
             : (res.preSwitchCompactQueued ? t('slim.preSwitchQueued') : flashMsg)
@@ -1304,7 +1321,14 @@ window.__ModuleLoader__.load({
         try {
           const res = await callRpc(ctx, 'resetSession', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to reset session')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : null,
+            },
+          }
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -1320,7 +1344,14 @@ window.__ModuleLoader__.load({
         try {
           const res = await callRpc(ctx, 'forceHandback', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Handback failed')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -1342,6 +1373,10 @@ window.__ModuleLoader__.load({
             flash: { text: `${modelKey} pricing updated`, ts: Date.now() },
           })
           await refresh()
+          const sids = Object.keys(state.sessionSnapshots || {})
+          if (sids.length > 0) {
+            await Promise.all(sids.map((sid) => refresh(sid, false)))
+          }
           return res
         } catch (err) {
           patchState({ error: err instanceof Error ? err.message : String(err) })
@@ -1353,7 +1388,14 @@ window.__ModuleLoader__.load({
         try {
           const res = await callRpc(ctx, 'stopWorker', { sessionId, workerId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to stop worker')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           patchState({
             error: null,
             hostCapabilities: res.hostCapabilities || state.hostCapabilities,
@@ -1368,7 +1410,14 @@ window.__ModuleLoader__.load({
         try {
           const res = await callRpc(ctx, 'compactSession', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to slim session history')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           const msg = res.queued ? t('slim.queued') : t('slim.done')
           patchState({
             error: null,
@@ -2612,7 +2661,14 @@ window.__ModuleLoader__.load({
             className: 'dsho-sub',
             style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' },
           }, t('executor.effortHint')),
-          h(PairEconomicsBadge, { economics: snap.sessionSnapshots?.[sessionId]?.pairEconomics, planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
+          h(PairEconomicsBadge, {
+            economics: sessSnap ? sessSnap.pairEconomics : undefined,
+            allowCatalogFallback: !sessSnap,
+            planner: eff.planner,
+            executor: eff.executor,
+            catalog: snap.catalog,
+            t,
+          }),
           snap.catalog?.suggestedPair?.planner && !eff.planner && !eff.executor && h('div', {
             className: 'dsho-row',
             style: { marginTop: 8, justifyContent: 'space-between', padding: '6px 8px', borderRadius: 8, background: 'rgba(128,128,128,.08)' },

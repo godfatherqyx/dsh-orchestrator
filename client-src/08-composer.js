@@ -208,7 +208,14 @@
             className: 'dsho-sub',
             style: { fontSize: 11, marginTop: -4, marginBottom: 8, color: 'var(--color-amber-500,#f59e0b)' },
           }, t('executor.effortHint')),
-          h(PairEconomicsBadge, { economics: snap.sessionSnapshots?.[sessionId]?.pairEconomics, planner: eff.planner, executor: eff.executor, catalog: snap.catalog, t }),
+          h(PairEconomicsBadge, {
+            economics: sessSnap ? sessSnap.pairEconomics : undefined,
+            allowCatalogFallback: !sessSnap,
+            planner: eff.planner,
+            executor: eff.executor,
+            catalog: snap.catalog,
+            t,
+          }),
           snap.catalog?.suggestedPair?.planner && !eff.planner && !eff.executor && h('div', {
             className: 'dsho-row',
             style: { marginTop: 8, justifyContent: 'space-between', padding: '6px 8px', borderRadius: 8, background: 'rgba(128,128,128,.08)' },

@@ -168,7 +168,14 @@
         try {
           const res = await callRpc(ctx, 'updateSession', { sessionId, patch })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to update session config')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           const autoMsg = res.preSwitchCompacted
             ? t('slim.preSwitchDone')
             : (res.preSwitchCompactQueued ? t('slim.preSwitchQueued') : flashMsg)
@@ -191,7 +198,14 @@
         try {
           const res = await callRpc(ctx, 'resetSession', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to reset session')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : null,
+            },
+          }
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -207,7 +221,14 @@
         try {
           const res = await callRpc(ctx, 'forceHandback', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Handback failed')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -229,6 +250,10 @@
             flash: { text: `${modelKey} pricing updated`, ts: Date.now() },
           })
           await refresh()
+          const sids = Object.keys(state.sessionSnapshots || {})
+          if (sids.length > 0) {
+            await Promise.all(sids.map((sid) => refresh(sid, false)))
+          }
           return res
         } catch (err) {
           patchState({ error: err instanceof Error ? err.message : String(err) })
@@ -240,7 +265,14 @@
         try {
           const res = await callRpc(ctx, 'stopWorker', { sessionId, workerId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to stop worker')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           patchState({
             error: null,
             hostCapabilities: res.hostCapabilities || state.hostCapabilities,
@@ -255,7 +287,14 @@
         try {
           const res = await callRpc(ctx, 'compactSession', { sessionId })
           if (res && res.ok === false) throw new Error(res.error || 'Failed to slim session history')
-          const nextSnaps = { ...state.sessionSnapshots, [sessionId]: { effective: res.effective, session: res.session } }
+          const nextSnaps = {
+            ...state.sessionSnapshots,
+            [sessionId]: {
+              effective: res.effective,
+              session: res.session,
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+            },
+          }
           const msg = res.queued ? t('slim.queued') : t('slim.done')
           patchState({
             error: null,

@@ -12,6 +12,9 @@ import {
   evaluateExecutionEfficiency,
   resolveExecutionMode,
 } from '../src/policy.js'
+import { evaluatePairEconomics } from '../src/pricing.js'
+import { TelemetryStore } from '../src/telemetry.js'
+import { createOrchestratorRemote } from '../src/remote.js'
 
 function createMockLlm() {
   return {
@@ -330,4 +333,76 @@ test('Protocol length stays strictly < 1800 chars even with long model IDs and d
     },
   })
   assert.ok(txt.length < 1800, `Expected <1800 chars, got ${txt.length}`)
+})
+
+test('Capsule pairEconomics: handles free Executor with unpriced Planner, reports unpricedModels, deduplicates runtimeCosts race, and returns pairEconomics on updateSession/resetSession', async () => {
+  // 1. Unpriced Planner + Free Executor -> optimal free-executor badge instead of hidden
+  const freeEco = evaluatePairEconomics(
+    { provider: 'workbuddy', model: 'unlisted-pro-model' },
+    { provider: 'workbuddy', model: 'hy4flash-free' },
+  )
+  assert.equal(freeEco.matched, true)
+  assert.equal(freeEco.isFreeExecutor, true)
+  assert.equal(freeEco.tier, 'optimal')
+
+  // 2. Unpriced paid pair -> matched: false with diagnostic unpricedModels
+  const unpricedEco = evaluatePairEconomics(
+    { provider: 'custom', model: 'mystery-planner' },
+    { provider: 'custom', model: 'mystery-exec' },
+  )
+  assert.equal(unpricedEco.matched, false)
+  assert.deepEqual(unpricedEco.unpricedModels, ['mystery-planner', 'mystery-exec'])
+
+  // 3. Remote RPCs: parallel getCatalog + getState gets runtimeCosts, and updateSession/resetSession return fresh pairEconomics
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-eco-rpc-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const telemetry = new TelemetryStore({ storageDir: dir })
+    await telemetry.load()
+
+    const mockLlm = {
+      listProviders: () => [{ id: 'custom-host', name: 'Custom Host' }],
+      listModels: async () => [
+        { id: 'host-planner', cost: { input: 10, cacheRead: 1, output: 40 } },
+        { id: 'host-exec', cost: { input: 0.5, cacheRead: 0.05, output: 2 } },
+      ],
+    }
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'custom-host', model: 'host-planner' },
+      executor: { provider: 'custom-host', model: 'host-exec' },
+      confirmPlannerCustom: true,
+      confirmExecutorCustom: true,
+    })
+
+    const controller = new OrchestratorController({ store, llm: mockLlm })
+    const remote = createOrchestratorRemote({ store, telemetry, controller, llm: mockLlm })
+
+    // Simulate first capsule open: getCatalog & getState fired in parallel before cache is populated
+    const [catRes, stRes] = await Promise.all([remote.getCatalog(false), remote.getState('sess-eco-1')])
+    assert.equal(catRes.pairEconomics.matched, true)
+    assert.equal(stRes.pairEconomics.matched, true)
+    assert.equal(stRes.pairEconomics.tier, 'optimal')
+
+    // Session override via updateSession returns fresh pairEconomics immediately
+    const upRes = await remote.updateSession('sess-eco-1', {
+      planner: { provider: 'custom-host', model: 'unpriced-local' },
+      executor: { provider: 'custom-host', model: 'host-exec' },
+      confirmPlannerCustom: true,
+    })
+    assert.equal(upRes.ok, true)
+    assert.equal(upRes.pairEconomics.matched, false)
+    assert.deepEqual(upRes.pairEconomics.unpricedModels, ['unpriced-local'])
+
+    // resetSession restores global pairEconomics immediately
+    const rstRes = await remote.resetSession('sess-eco-1')
+    assert.equal(rstRes.ok, true)
+    assert.equal(rstRes.pairEconomics.matched, true)
+    assert.equal(rstRes.pairEconomics.tier, 'optimal')
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
 })
