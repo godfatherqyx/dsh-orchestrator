@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const CHECK_ONLY = process.argv.includes('--check')
+const normalizeLf = (s) => String(s).replace(/\r\n/g, '\n')
 
 function loadUiLocale(lang) {
   const raw = JSON.parse(readFileSync(join(ROOT, 'locale', `${lang}.json`), 'utf8'))
@@ -33,7 +34,7 @@ const srcDir = join(ROOT, 'client-src')
 const parts = readdirSync(srcDir)
   .filter((f) => f.endsWith('.js'))
   .sort()
-  .map((f) => `    // --- ${f} ---\n${readFileSync(join(srcDir, f), 'utf8').trimEnd()}\n`)
+  .map((f) => `    // --- ${f} ---\n${normalizeLf(readFileSync(join(srcDir, f), 'utf8')).trimEnd()}\n`)
 
 const header = `/**
  * DSH-Orchestrator — Client UI (Operate-mode web bundle).
@@ -73,7 +74,7 @@ if (CHECK_ONLY) {
     console.error('build-client --check: client.js is missing. Run `node scripts/build-client.mjs`.')
     process.exit(1)
   }
-  if (existing !== output) {
+  if (normalizeLf(existing) !== normalizeLf(output)) {
     console.error('build-client --check: client.js is out of sync with client-src/ or locale/*.json. Run `node scripts/build-client.mjs`.')
     process.exit(1)
   }
