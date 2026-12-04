@@ -1,0 +1,333 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { OrchestratorStore } from '../src/storage.js'
+import { OrchestratorController } from '../src/state-machine.js'
+import { buildProtocolSection } from '../src/protocol.js'
+import {
+  classifyVerifyCommand,
+  evaluateExecutionEfficiency,
+  resolveExecutionMode,
+} from '../src/policy.js'
+
+function createMockLlm() {
+  return {
+    listProviders: () => [
+      { id: 'anthropic', name: 'Anthropic' },
+      { id: 'qwen-token-plan-cn', name: 'Qwen Token Plan' },
+      { id: 'workbuddy', name: 'WorkBuddy' },
+    ],
+    listModels: async () => [],
+  }
+}
+
+function createMockAgent(id, cwd = '/workspace/app') {
+  let current = { provider: 'qwen-token-plan-cn', model: 'qwen4-max' }
+  const steered = []
+  return {
+    id,
+    status: 'idle',
+    session: { id, header: { cwd } },
+    model: {
+      current: () => current,
+      select: (sel) => { current = { ...sel } },
+    },
+    steer: (msg) => steered.push(msg),
+    followup: () => {},
+    steered,
+  }
+}
+
+test('Goal 1: resolveExecutionMode routes compact vs multi-file/large-plan/high-context accurately', () => {
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: '', targetFilesCount: 2, planLength: 400 }),
+    { mode: 'inline', reason: 'compact_scope' },
+  )
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: '', targetFilesCount: 5, planLength: 400 }),
+    { mode: 'isolated', reason: 'multi_file_scope' },
+  )
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: '', targetFilesCount: 2, planLength: 2600 }),
+    { mode: 'isolated', reason: 'large_plan_scope' },
+  )
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: '', lastBilledInput: 110000, autoIsolatedContextTokens: 100000 }),
+    { mode: 'isolated', reason: 'high_context' },
+  )
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: 'inline', targetFilesCount: 10 }),
+    { mode: 'inline', reason: 'planner_inline' },
+  )
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'isolated', requestedMode: 'self' }),
+    { mode: 'self', reason: 'planner_self' },
+  )
+})
+
+test('Goal 2: mode "self" unlocks Planner edits for current turn only, suppresses planning nudge, and enforces bounds', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-self-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      enforceReadOnlyInPlan: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    const controller = new OrchestratorController({ store, llm: createMockLlm(), planNudgeAfterSteps: 2 })
+    const agent = createMockAgent('sess-self')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    // Before self-execute: mutating edit and mutating bash are blocked
+    assert.ok(controller.checkGuard({ agent, name: 'edit', arguments: {} }))
+    assert.ok(controller.checkGuard({ agent, name: 'bash', arguments: { command: 'rm -rf tmp.txt' } }))
+
+    // Rejects mode: "self" when > 5 targetFiles
+    const tooBig = await controller.executeHandoff({
+      mode: 'self',
+      summary: 'Too broad',
+      plan: '- Edit 6 files',
+      targetFiles: ['a.js', 'b.js', 'c.js', 'd.js', 'e.js', 'f.js'],
+    }, { agent, callId: 's0', signal: new AbortController().signal })
+    assert.equal(tooBig.handedOff, false)
+    assert.match(tooBig.error, /<=5-file/)
+
+    // Valid mode: "self" for aesthetic/UI polish
+    const selfRes = await controller.executeHandoff({
+      mode: 'self',
+      summary: 'Refine homepage typography and palette',
+      plan: '- Adjust CSS tokens and spacing directly',
+      targetFiles: ['public/css/theme.css'],
+    }, { agent, callId: 's1', signal: new AbortController().signal })
+    assert.equal(selfRes.handedOff, true)
+    assert.equal(selfRes.mode, 'self')
+    assert.equal(agent.model.current().model, 'qwen4-max')
+    assert.equal(store.getSession('sess-self').phase, 'planning')
+
+    // Unlocked on Planner for this turn (compress still blocked)
+    assert.equal(controller.checkGuard({ agent, name: 'edit', arguments: {} }), undefined)
+    assert.equal(controller.checkGuard({ agent, name: 'bash', arguments: { command: 'cp a b' } }), undefined)
+    assert.ok(controller.checkGuard({ agent, name: 'compress', arguments: {} }))
+
+    // Planning nudges suppressed while self-executing
+    for (let s = 1; s <= 4; s += 1) {
+      const dec = await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(dec.messages.length, 0)
+    }
+
+    // Next user turn automatically restores Read-Only Guard
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    assert.ok(controller.checkGuard({ agent, name: 'edit', arguments: {} }))
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Goal 3a: classifyVerifyCommand separates prose criteria from shell commands and evaluateExecutionEfficiency flags thrashing', () => {
+  assert.equal(classifyVerifyCommand('').kind, 'none')
+  assert.equal(classifyVerifyCommand('npm test && npm run build').kind, 'executable')
+  assert.equal(classifyVerifyCommand('ssh prod "php artisan route:list"').kind, 'executable')
+  assert.equal(classifyVerifyCommand('Playwright 线上三视口断言全绿 + 对比度抽样通过 + 视觉复核').kind, 'criteria')
+
+  const eff = evaluateExecutionEfficiency({
+    steps: 32,
+    toolCalls: 34,
+    fileEditCounts: { 'index.html': 14 },
+    toolErrors: 0,
+  })
+  assert.equal(eff.thrashing, true)
+  assert.equal(eff.severity, 'critical')
+  assert.equal(eff.hottestFile.path, 'index.html')
+  assert.equal(eff.hottestFile.edits, 14)
+  assert.ok(eff.signals.some((s) => s.includes('14×')))
+  assert.ok(eff.signals.some((s) => s.includes('1-tool serial loop')))
+})
+
+test('Goal 3b: Inline anti-thrashing nudge, 45-step efficiency checkpoint, and prose verifyCommand criteria-only review', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-inline-gov-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'smart',
+      reviewEverySteps: 0,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    const controller = new OrchestratorController({
+      store,
+      llm: createMockLlm(),
+      inlineMaxStepsBeforeReview: 20,
+      executorNudgeAfterSteps: 30,
+    })
+    const agent = createMockAgent('sess-inline-gov')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    const hRes = await controller.executeHandoff({
+      mode: 'inline',
+      summary: 'Update template',
+      plan: '- Update sections',
+      targetFiles: ['docs/index.html'],
+      verifyCommand: '所有页面视觉排版整齐且无横向溢出',
+    }, { agent, callId: 'ih1', signal: new AbortController().signal })
+    assert.equal(hRes.handedOff, true)
+    assert.match(hRes.advisory, /prose acceptance criteria/i)
+    assert.equal(controller._runtimeFor('sess-inline-gov').verifyEvidence.status, 'criteria-only')
+
+    // Simulate 15 steps with 8 edits on the same file -> triggers thrash nudge
+    let sawThrashNudge = false
+    for (let s = 1; s <= 15; s += 1) {
+      const dec = await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      if (dec.messages.some((m) => /was edited \d+× already/.test(m.content?.[0]?.text || ''))) {
+        sawThrashNudge = true
+      }
+      controller.onSessionEvent(agent.session, {
+        type: 'tool/call',
+        data: { callId: `ed-${s}`, name: 'edit', arguments: JSON.stringify({ filePath: '/workspace/app/docs/index.html' }) },
+      })
+    }
+    const dec16 = await controller.onPreStep({ agent, messages: [], step: 16, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    if (dec16.messages.some((m) => /was edited \d+× already/.test(m.content?.[0]?.text || ''))) {
+      sawThrashNudge = true
+    }
+    assert.equal(sawThrashNudge, true)
+
+    // Step 20 hits inlineMaxStepsBeforeReview -> triggers efficiency_checkpoint back to Planner
+    for (let s = 17; s <= 20; s += 1) {
+      await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    }
+    controller.onSessionEvent(agent.session, { type: 'step/end', data: { step: 20 } })
+    assert.equal(store.getSession('sess-inline-gov').phase, 'planning')
+    assert.equal(agent.model.current().model, 'qwen4-max')
+
+    const reviewDec = await controller.onPreStep({ agent, messages: [], step: 21, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(reviewDec.messages.length, 1)
+    assert.match(reviewDec.messages[0].content[0].text, /Efficiency checkpoint/)
+    assert.match(reviewDec.messages[0].content[0].text, /THRASHING WARNING/)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Goal 3c: Isolated Worker governance (pacing, wrap-up, hard step cap, nudge reset, anti-blind-trust review)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-worker-gov-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'smart',
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    const sentMsgs = []
+    const interrupted = []
+    const subagents = {
+      getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async () => ({ childId: 'w-gov-1', name: 'w-gov-1', result: new Promise(() => {}) }),
+      sendMessage: async (_parent, wid, content) => {
+        sentMsgs.push({ wid, text: content?.[0]?.text || '' })
+        return { messageId: `m-${sentMsgs.length}` }
+      },
+      interruptByUser: async (wid) => {
+        interrupted.push(wid)
+        return { accepted: true }
+      },
+    }
+
+    const controller = new OrchestratorController({
+      store,
+      llm: createMockLlm(),
+      getSubagents: () => subagents,
+      planNudgeAfterSteps: 5,
+      workerNudgeSteps: 4,
+      workerWrapSteps: 7,
+      workerMaxSteps: 9,
+    })
+    const agent = createMockAgent('sess-wgov')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    // Advance Planner 4 steps before handoff
+    for (let s = 1; s <= 4; s += 1) {
+      await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    }
+
+    const hRes = await controller.executeHandoff({
+      mode: 'isolated',
+      summary: 'Refactor styles',
+      plan: '- Update CSS and views',
+      targetFiles: ['app.css', 'view.html'],
+    }, { agent, callId: 'wh1', signal: new AbortController().signal })
+    assert.equal(hRes.handedOff, true)
+    assert.equal(hRes.mode, 'isolated')
+    assert.equal(controller._runtimeFor('sess-wgov').planningStepsInPhase, 0)
+
+    const childSession = { id: 'w-gov-1', header: { parentSessionId: 'sess-wgov', origin: 'subagent' } }
+    for (let s = 1; s <= 9; s += 1) {
+      controller.onChildSessionEvent(childSession, {
+        type: 'tool/call',
+        data: { callId: `wc-${s}`, name: 'edit', arguments: JSON.stringify({ filePath: '/workspace/app/app.css' }) },
+      }, 'sess-wgov')
+      controller.onChildSessionEvent(childSession, {
+        type: 'assistant/message',
+        data: { step: s },
+      }, 'sess-wgov')
+    }
+
+    assert.ok(sentMsgs.some((m) => m.text.includes('worker pacing')))
+    assert.ok(sentMsgs.some((m) => m.text.includes('worker wrap-up')))
+    assert.deepEqual(interrupted, ['w-gov-1'])
+
+    controller.onSubagentEnd({ childId: 'w-gov-1', stopReason: 'aborted' })
+    assert.equal(controller._runtimeFor('sess-wgov').planningStepsInPhase, 0)
+
+    controller.onTurnStopping({ agent })
+    assert.equal(agent.steered.length, 1)
+    const reviewText = agent.steered[0].content[0].text
+    assert.match(reviewText, /UNTRUSTED self-report/)
+    assert.match(reviewText, /Execution audit:/)
+    assert.match(reviewText, /THRASHING WARNING/)
+    assert.match(reviewText, /Unmodified targetFiles \(1\): view\.html/)
+
+    // Next Planner step after final_review must NOT fire a contradictory [planning nudge]
+    const postReviewDec = await controller.onPreStep({ agent, messages: [], step: 5, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(postReviewDec.messages.length, 0)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Protocol length stays strictly < 1800 chars even with long model IDs and dedicated reviewer', () => {
+  const txt = buildProtocolSection({
+    effective: {
+      enabled: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'deepseek-v4.1-flash-1017' },
+      reviewer: { provider: 'anthropic', model: 'claude-opus-4-6-thinking' },
+      enforceReadOnlyInPlan: true,
+      blockShellInPlan: true,
+      reviewEverySteps: 10,
+      finalReview: 'smart',
+      failoverConsecutiveErrors: 3,
+    },
+  })
+  assert.ok(txt.length < 1800, `Expected <1800 chars, got ${txt.length}`)
+})

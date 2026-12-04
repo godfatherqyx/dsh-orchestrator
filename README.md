@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.1-f59e0b?style=flat-square" alt="Version 0.8.0" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 

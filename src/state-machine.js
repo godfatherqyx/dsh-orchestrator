@@ -3,11 +3,14 @@ import { getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
   buildCleanSlateBrief,
+  classifyVerifyCommand,
   detectSuggestedVerifyCommand,
   detectTouchedTestFiles,
   evaluateContextCooling,
+  evaluateExecutionEfficiency,
   evaluateStallRisk,
   evaluateWorkerSplitAdvice,
+  resolveExecutionMode,
 } from './policy.js'
 import {
   HANDBACK_TOOL,
@@ -47,7 +50,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = 100000 }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = 100000, inlineMaxStepsBeforeReview = 45, workerMaxSteps = 50, workerNudgeSteps = 25, workerWrapSteps = 40, plannerSelfMaxFiles = 5 }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -62,6 +65,11 @@ export class OrchestratorController {
     this.directRepeatFailThreshold = directRepeatFailThreshold
     this.compactTimeoutMs = compactTimeoutMs
     this.autoIsolatedContextTokens = autoIsolatedContextTokens
+    this.inlineMaxStepsBeforeReview = inlineMaxStepsBeforeReview
+    this.workerMaxSteps = workerMaxSteps
+    this.workerNudgeSteps = workerNudgeSteps
+    this.workerWrapSteps = workerWrapSteps
+    this.plannerSelfMaxFiles = plannerSelfMaxFiles
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
@@ -112,6 +120,12 @@ export class OrchestratorController {
         pendingPhaseAnchor: false,
         executorStepsInTurn: 0,
         executorWriteCallsInTurn: 0,
+        executorToolCallsInTurn: 0,
+        executorFileEditCounts: new Map(),
+        inlineThrashNudgeSent: false,
+        scheduledReviewKind: null,
+        scheduledReviewEfficiency: null,
+        plannerSelfExecuting: false,
         handoffReviewHint: 'auto',
         hadHandbackInTurn: false,
         toolErrorsInTurn: 0,
@@ -150,6 +164,9 @@ export class OrchestratorController {
         isolatedWorkerTargetFiles: [],
         isolatedWorkerVerifyFailed: false,
         isolatedWorkerVerifyMissed: false,
+        isolatedWorkerCriteriaOnly: false,
+        isolatedWorkerHadThrashing: false,
+        isolatedWorkerHardCapped: false,
         isolatedBatchReviewed: false,
         verifyNotStartedInTurn: false,
         configGen: 0,
@@ -206,6 +223,12 @@ export class OrchestratorController {
     rt.pendingPhaseAnchor = false
     rt.executorStepsInTurn = 0
     rt.executorWriteCallsInTurn = 0
+    rt.executorToolCallsInTurn = 0
+    rt.executorFileEditCounts.clear()
+    rt.inlineThrashNudgeSent = false
+    rt.scheduledReviewKind = null
+    rt.scheduledReviewEfficiency = null
+    rt.plannerSelfExecuting = false
     rt.handoffReviewHint = 'auto'
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
@@ -232,6 +255,9 @@ export class OrchestratorController {
     rt.isolatedWorkerTargetFiles = []
     rt.isolatedWorkerVerifyFailed = false
     rt.isolatedWorkerVerifyMissed = false
+    rt.isolatedWorkerCriteriaOnly = false
+    rt.isolatedWorkerHadThrashing = false
+    rt.isolatedWorkerHardCapped = false
     rt.isolatedBatchReviewed = false
     rt.verifyNotStartedInTurn = false
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
@@ -304,9 +330,71 @@ export class OrchestratorController {
     return this.workers.isManagedWorker(sessionId)
   }
 
-  onChildSessionEvent(session, event, _parentSessionId) {
+  onChildSessionEvent(session, event, parentSessionId) {
     if (!session?.id || !event) return
-    this.workers.recordChildEvent(session.id, event)
+    const w = this.workers.recordChildEvent(session.id, event)
+    if (!w || w.status !== 'running' || event.type !== 'assistant/message') return
+    const pid = parentSessionId || this.workers.getParentSessionId(session.id)
+    if (!pid) return
+    const rt = this._runtimeFor(pid)
+    const effective = this.store.getEffective(pid)
+    const eff = evaluateExecutionEfficiency({
+      steps: w.steps,
+      toolCalls: w.toolCalls,
+      fileEditCounts: w.fileEditCounts,
+      toolErrors: w.toolErrors,
+      hardCapped: w.hardCapped,
+    })
+    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    const parentAgent = this._agents.get(pid)
+
+    if (this.workerMaxSteps > 0 && w.steps >= this.workerMaxSteps && !w.hardCapped) {
+      w.hardCapped = true
+      w.hardCapReason = `Exceeded hard step ceiling (${w.steps}/${this.workerMaxSteps} steps)`
+      rt.isolatedWorkerHardCapped = true
+      rt.isolatedWorkerHadThrashing = true
+      this.store.pushHistory(pid, {
+        type: 'worker_hard_cap',
+        fromModel: w.executor || formatRoute(effective.executor),
+        toModel: formatRoute(effective.planner),
+        summary: `Worker ${w.workerId.slice(0, 12)} hit ${w.steps}-step ceiling`,
+        reason: eff.signals.join('; ') || w.hardCapReason,
+      })
+      this.store.scheduleSave()
+      if (subagents) {
+        if (typeof subagents.interruptByUser === 'function') {
+          void Promise.resolve(subagents.interruptByUser(w.workerId)).catch(() => {})
+        } else if (typeof subagents.interrupt === 'function') {
+          void Promise.resolve(subagents.interrupt(w.workerId, { kind: 'user' })).catch(() => {})
+        } else if (parentAgent && typeof subagents.sendMessage === 'function') {
+          void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
+            type: 'text',
+            text: `[orchestrator: hard stop] ${w.steps} steps reached. Stop immediately and return your factual status report now.`,
+          }])).catch(() => {})
+        }
+      }
+      return
+    }
+
+    if (parentAgent && subagents && typeof subagents.sendMessage === 'function') {
+      const hottest = eff.hottestFile
+      if (w.pacingNudgesSent === 0 && (w.steps >= this.workerNudgeSteps || (w.steps >= 15 && hottest && hottest.edits >= 8))) {
+        w.pacingNudgesSent = 1
+        const hotMsg = hottest && hottest.edits >= 8
+          ? ` File "${hottest.path}" has been edited ${hottest.edits}× already — use a whole-block edit or script.`
+          : ''
+        void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
+          type: 'text',
+          text: `[orchestrator: worker pacing] ${w.steps} steps reached.${hotMsg} Batch remaining reads/edits in parallel, run verification in ONE \`&&\` command, and conclude cleanly.`,
+        }])).catch(() => {})
+      } else if (w.pacingNudgesSent === 1 && w.steps >= this.workerWrapSteps) {
+        w.pacingNudgesSent = 2
+        void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
+          type: 'text',
+          text: `[orchestrator: worker wrap-up] ${w.steps} steps reached (hard stop at ${this.workerMaxSteps}). Finish verification and send your final report within 2–3 steps.`,
+        }])).catch(() => {})
+      }
+    }
   }
 
   _settleWorker(sessionId, workerId, { stopReason = null, error = null } = {}) {
@@ -319,6 +407,9 @@ export class OrchestratorController {
     if (!settled) return null
     const effective = this.store.getEffective(sessionId)
     const rt = this._runtimeFor(sessionId)
+    rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
+    rt.pendingPlanningNudge = null
     if (mapped.status === 'failed' || mapped.status === 'stopped') {
       rt.isolatedWorkerHadFailureInTurn = true
     }
@@ -328,9 +419,20 @@ export class OrchestratorController {
     }
     if (settled.verifyStatus === 'failed') {
       rt.isolatedWorkerVerifyFailed = true
+    } else if (settled.verifyStatus === 'criteria-only') {
+      rt.isolatedWorkerCriteriaOnly = true
     } else if (settled.verifyNotStarted || (settled.verifyCommand && (settled.verifyStatus === 'not-observed' || settled.verifyStatus === 'unknown' || settled.verifyStatus === 'observed-pending'))) {
       rt.isolatedWorkerVerifyMissed = true
     }
+    const wEff = evaluateExecutionEfficiency({
+      steps: settled.steps,
+      toolCalls: settled.toolCalls,
+      fileEditCounts: settled.fileEditCounts,
+      toolErrors: settled.toolErrors,
+      hardCapped: settled.hardCapped,
+    })
+    if (wEff.thrashing) rt.isolatedWorkerHadThrashing = true
+    if (settled.hardCapped) rt.isolatedWorkerHardCapped = true
     if (settled.toolErrors > 0) {
       rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
     }
@@ -872,6 +974,10 @@ export class OrchestratorController {
         rt.pendingReview = null
         rt.pendingPlanningNudge = null
         rt.activeReviewKind = review.kind || null
+        const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
+        const tgtFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
+        const cov = analyzePlanCoverage(tgtFiles, modFiles, rt.workspaceRoot)
+        const testAudit = detectTouchedTestFiles(modFiles, tgtFiles, rt.workspaceRoot)
         const notice = buildReviewNotice(review.kind, {
           steps: review.steps,
           errors: review.errors,
@@ -881,8 +987,17 @@ export class OrchestratorController {
           planSummary: state.activePlanSummary,
           detail: review.detail,
           verification: rt.verifyEvidence,
+          efficiency: review.efficiency || null,
+          modifiedFiles: modFiles,
+          outOfBoundsFiles: cov.outOfBoundsFiles,
+          missedTargetFiles: cov.missedTargetFiles,
+          touchedTestFiles: testAudit.touchedTestFiles,
         })
         return { ...decision, messages: [...decision.messages, notice] }
+      }
+
+      if (rt.plannerSelfExecuting || rt.activeReviewKind !== null) {
+        return decision
       }
 
       rt.planningStepsInPhase += 1
@@ -927,6 +1042,13 @@ export class OrchestratorController {
     rt.executorStepsInTurn += 1
     state.updatedAt = Date.now()
 
+    const inlineEff = evaluateExecutionEfficiency({
+      steps: rt.executorStepsInTurn,
+      toolCalls: rt.executorToolCallsInTurn,
+      fileEditCounts: rt.executorFileEditCounts,
+      toolErrors: rt.toolErrorsInTurn,
+    })
+
     if (
       effective.reviewEverySteps > 0
       && state.executorStepsSinceReview >= effective.reviewEverySteps
@@ -937,6 +1059,19 @@ export class OrchestratorController {
       // runs on Executor while the next step will see Planner.
       if (this._trySelectModel(agent, effective.planner).ok) {
         rt.scheduledReviewAfterStep = step
+        rt.scheduledReviewKind = 'scheduled_checkpoint'
+        rt.scheduledReviewEfficiency = inlineEff
+      }
+    } else if (
+      effective.reviewEverySteps === 0
+      && this.inlineMaxStepsBeforeReview > 0
+      && state.executorStepsSinceReview >= this.inlineMaxStepsBeforeReview
+      && state.handoffsInTurn < effective.maxHandoffsPerTurn
+    ) {
+      if (this._trySelectModel(agent, effective.planner).ok) {
+        rt.scheduledReviewAfterStep = step
+        rt.scheduledReviewKind = 'efficiency_checkpoint'
+        rt.scheduledReviewEfficiency = inlineEff
       }
     }
 
@@ -958,6 +1093,22 @@ export class OrchestratorController {
         steps: rt.executorStepsInTurn,
         executor: formatRoute(effective.executor),
         planSummary: state.activePlanSummary,
+        thrashFile: inlineEff.hottestFile?.path || '',
+        thrashEdits: inlineEff.hottestFile?.edits || 0,
+      }))
+    } else if (
+      !rt.inlineThrashNudgeSent
+      && rt.executorStepsInTurn >= 15
+      && inlineEff.hottestFile
+      && inlineEff.hottestFile.edits >= 8
+    ) {
+      rt.inlineThrashNudgeSent = true
+      extraMessages.push(buildExecutionNudge({
+        steps: rt.executorStepsInTurn,
+        executor: formatRoute(effective.executor),
+        planSummary: state.activePlanSummary,
+        thrashFile: inlineEff.hottestFile.path,
+        thrashEdits: inlineEff.hottestFile.edits,
       }))
     }
     if (extraMessages.length > 0) {
@@ -1015,10 +1166,14 @@ export class OrchestratorController {
       } else if (name === 'compress' && state?.phase === 'executing') {
         rt.compressCallId = callId || null
       } else if (state?.phase === 'executing') {
+        rt.executorToolCallsInTurn = (rt.executorToolCallsInTurn || 0) + 1
         const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
         for (const fp of extractModifiedFilePaths(name, rawArgs)) {
           const norm = normalizeFilePath(fp, rt.workspaceRoot)
-          if (norm) rt.modifiedFiles.add(norm)
+          if (norm) {
+            rt.modifiedFiles.add(norm)
+            rt.executorFileEditCounts.set(norm, (rt.executorFileEditCounts.get(norm) || 0) + 1)
+          }
         }
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
@@ -1303,7 +1458,11 @@ export class OrchestratorController {
     if (event.type !== 'step/end') return
     if (rt.scheduledReviewAfterStep !== event.data?.step) return
 
+    const reviewKind = rt.scheduledReviewKind || 'scheduled_checkpoint'
+    const reviewEff = rt.scheduledReviewEfficiency || null
     rt.scheduledReviewAfterStep = null
+    rt.scheduledReviewKind = null
+    rt.scheduledReviewEfficiency = null
     rt.planningStepsInPhase = 0
     rt.pendingPlanningNudge = null
     rt.compressCallId = null
@@ -1317,13 +1476,16 @@ export class OrchestratorController {
     state.updatedAt = Date.now()
 
     rt.pendingReview = {
-      kind: 'scheduled_checkpoint',
+      kind: reviewKind,
       steps: stepsCompleted,
-      detail: `Scheduled review after ${stepsCompleted} executor step(s).`,
+      efficiency: reviewEff,
+      detail: reviewKind === 'efficiency_checkpoint'
+        ? `Efficiency checkpoint after ${stepsCompleted} executor step(s).`
+        : `Scheduled review after ${stepsCompleted} executor step(s).`,
     }
 
     this.store.pushHistory(sessionId, {
-      type: 'scheduled_review',
+      type: reviewKind === 'efficiency_checkpoint' ? 'efficiency_review' : 'scheduled_review',
       fromModel: formatRoute(effective.executor),
       toModel: formatRoute(effective.planner),
       summary: `Checkpoint after ${stepsCompleted} step(s)`,
@@ -1345,16 +1507,39 @@ export class OrchestratorController {
       )
       const modFiles = [...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])]
       const targetFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
-      const outOfBounds = computeOutOfBoundsFiles(modFiles, targetFiles, rt.workspaceRoot)
+      const cov = analyzePlanCoverage(targetFiles, modFiles, rt.workspaceRoot)
+      const testAudit = detectTouchedTestFiles(modFiles, targetFiles, rt.workspaceRoot)
+      const inlineEff = evaluateExecutionEfficiency({
+        steps: rt.executorStepsInTurn,
+        toolCalls: rt.executorToolCallsInTurn,
+        fileEditCounts: rt.executorFileEditCounts,
+        toolErrors: rt.toolErrorsInTurn,
+      })
+      const sessionWorkers = (rt.isolatedWorkersDispatchedInTurn || 0) > 0
+        ? this.workers.listForParent(state.sessionId)
+        : []
+      const isolatedUnverifiedEdits = Boolean(
+        rt.isolatedWorkersDispatchedInTurn > 0
+        && rt.isolatedWorkerModifiedFiles.size > 0
+        && !sessionWorkers.some((w) => w.verifyStatus === 'passed'),
+      )
       const hardRisk = Boolean(
         rt.hadHandbackInTurn
         || rt.toolErrorsInTurn > 0
         || rt.isolatedWorkerHadFailureInTurn
         || rt.isolatedWorkerVerifyFailed
         || rt.isolatedWorkerVerifyMissed
+        || rt.isolatedWorkerHadThrashing
+        || rt.isolatedWorkerHardCapped
+        || inlineEff.thrashing
+        || (rt.verifyEvidence?.status === 'criteria-only' && modFiles.length > 0)
+        || (rt.isolatedWorkerCriteriaOnly && modFiles.length > 0)
+        || isolatedUnverifiedEdits
+        || (cov.missedTargetFiles.length > 0 && modFiles.length > 0)
+        || testAudit.undeclaredTestFiles.length > 0
         || (state.handoffsInTurn > 1 && (rt.reviewRoundsInTurn || 0) === 0)
         || verifyMissedOrFailed
-        || outOfBounds.length > 0,
+        || cov.outOfBoundsFiles.length > 0,
       )
       if (hardRisk) return true
       if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) return true
@@ -1401,6 +1586,12 @@ export class OrchestratorController {
     rt.compactedBeforeFinalReview = false
     rt.executorStepsInTurn = 0
     rt.executorWriteCallsInTurn = 0
+    rt.executorToolCallsInTurn = 0
+    rt.executorFileEditCounts.clear()
+    rt.inlineThrashNudgeSent = false
+    rt.scheduledReviewKind = null
+    rt.scheduledReviewEfficiency = null
+    rt.plannerSelfExecuting = false
     rt.handoffReviewHint = 'auto'
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
@@ -1416,6 +1607,9 @@ export class OrchestratorController {
     rt.isolatedWorkerTargetFiles = []
     rt.isolatedWorkerVerifyFailed = false
     rt.isolatedWorkerVerifyMissed = false
+    rt.isolatedWorkerCriteriaOnly = false
+    rt.isolatedWorkerHadThrashing = false
+    rt.isolatedWorkerHardCapped = false
     rt.isolatedBatchReviewed = false
   }
 
@@ -1470,6 +1664,31 @@ export class OrchestratorController {
       rt.activeReviewKind = 'final_review'
       rt.compactedBeforeFinalReview = false
       const fromExecRoute = rt.activeExecutorRoute || effective.executor
+      const fromIsolated = Boolean(rt.isolatedWorkersDispatchedInTurn > 0 && state.phase !== 'executing')
+      rt.planningStepsInPhase = 0
+      rt.planNudgesSentInPhase = 0
+      rt.pendingPlanningNudge = null
+      let reviewEfficiency = null
+      if (fromIsolated) {
+        const wList = this.workers.listForParent(sessionId)
+        const worst = wList[0]
+        if (worst) {
+          reviewEfficiency = evaluateExecutionEfficiency({
+            steps: worst.steps,
+            toolCalls: worst.toolCalls,
+            fileEditCounts: worst.fileEditCounts,
+            toolErrors: worst.toolErrors,
+            hardCapped: worst.hardCapped,
+          })
+        }
+      } else if (rt.executorStepsInTurn > 0) {
+        reviewEfficiency = evaluateExecutionEfficiency({
+          steps: rt.executorStepsInTurn,
+          toolCalls: rt.executorToolCallsInTurn,
+          fileEditCounts: rt.executorFileEditCounts,
+          toolErrors: rt.toolErrorsInTurn,
+        })
+      }
       this.store.pushHistory(sessionId, {
         type: 'final_review',
         fromModel: formatRoute(fromExecRoute),
@@ -1486,6 +1705,8 @@ export class OrchestratorController {
         executor: formatRoute(fromExecRoute),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
         dedicatedReviewer: dedicated,
+        fromIsolated,
+        efficiency: reviewEfficiency,
         compacted: Boolean(wasCompacted),
         planSummary: state.activePlanSummary,
         verification: rt.verifyEvidence,
@@ -1532,7 +1753,7 @@ export class OrchestratorController {
     if (state.phase !== 'executing') {
       const withinReviewCap = (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
       const targetOk = useDedicatedReviewer || plannerAvailable
-      if (rt.pendingReview?.kind === 'scheduled_checkpoint') {
+      if (rt.pendingReview?.kind === 'scheduled_checkpoint' || rt.pendingReview?.kind === 'efficiency_checkpoint') {
         rt.pendingReview = null
         if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
           enterFinalReview(false)
@@ -1892,10 +2113,13 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) return undefined
     const state = this.store.ensureSession(sessionId)
-    const activeReviewKind = this.runtime.get(sessionId)?.activeReviewKind || null
+    const rt = this.runtime.get(sessionId)
+    const activeReviewKind = rt?.activeReviewKind || null
     const toolArgs = execution?.arguments ?? execution?.args ?? null
     const toolMeta = execution?.tool?.metadata ?? execution?.metadata ?? null
-    return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta)
+    return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
+      plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
+    })
   }
 
   isToolAdmitted(toolName, agent) {
@@ -2021,13 +2245,17 @@ export class OrchestratorController {
     const normFiles = Array.isArray(args?.targetFiles)
       ? args.targetFiles.map((f) => String(f || '').trim()).filter(Boolean)
       : []
-    const normVerify = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
+    const rawVerify = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
+    const verifyClass = classifyVerifyCommand(rawVerify)
+    const normVerify = verifyClass.kind === 'executable' ? verifyClass.command : ''
+    const verifyCriteria = verifyClass.kind === 'criteria' ? verifyClass.command : ''
     const normReplan = Array.isArray(args?.replanIf)
       ? args.replanIf.map((r) => String(r || '').trim()).filter(Boolean)
       : []
     const sections = [planText]
     if (normFiles.length > 0) sections.push(`Target files:\n${normFiles.map((f) => `- ${f}`).join('\n')}`)
     if (normVerify) sections.push(`Verify:\n\`${normVerify}\``)
+    if (verifyCriteria) sections.push(`Acceptance criteria:\n${verifyCriteria}`)
     if (normReplan.length > 0) sections.push(`Re-plan if:\n${normReplan.map((r) => `- ${r}`).join('\n')}`)
     const enrichedPlan = sections.join('\n\n')
 
@@ -2038,19 +2266,64 @@ export class OrchestratorController {
     const policyMode = effective.executionMode || 'auto'
     const reqMode = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : ''
     const resumeWorkerId = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
-    const autoHighContext = Boolean(
-      policyMode === 'auto'
-      && reqMode !== 'inline'
-      && !resumeWorkerId
-      && this.autoIsolatedContextTokens > 0
-      && (rt.lastBilledInput || 0) >= this.autoIsolatedContextTokens,
-    )
-    const wantIsolated = Boolean(
-      resumeWorkerId
-      || policyMode === 'isolated'
-      || (policyMode === 'auto' && reqMode === 'isolated')
-      || autoHighContext,
-    )
+    const modeDecision = resolveExecutionMode({
+      policyMode,
+      requestedMode: reqMode,
+      resumeWorkerId,
+      lastBilledInput: rt.lastBilledInput || 0,
+      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
+      targetFilesCount: normFiles.length,
+      planLength: planText.length,
+    })
+
+    if (modeDecision.mode === 'self') {
+      if (sourcePhase === 'reviewing') {
+        return {
+          handedOff: false,
+          executor: formatRoute(effective.planner),
+          summary,
+          error: 'Dedicated Reviewer cannot use mode: "self"; approve concisely or hand off concrete fixes to Executor.',
+        }
+      }
+      if (normFiles.length > this.plannerSelfMaxFiles) {
+        return {
+          handedOff: false,
+          executor: formatRoute(effective.planner),
+          summary,
+          error: `mode: "self" is reserved for subjective aesthetic/UI taste, exploratory design, or tiny <=${this.plannerSelfMaxFiles}-file changes; split larger work and delegate to Executor via inline/isolated.`,
+        }
+      }
+      rt.plannerSelfExecuting = true
+      rt.planningStepsInPhase = 0
+      rt.planNudgesSentInPhase = 0
+      rt.pendingPlanningNudge = null
+      rt.activeReviewKind = null
+      rt.pendingReview = null
+      state.activePlan = enrichedPlan
+      state.activePlanSummary = summary
+      state.entered = true
+      state.updatedAt = Date.now()
+      this.store.pushHistory(sessionId, {
+        type: 'planner_self_execute',
+        fromModel: formatRoute(effective.planner),
+        toModel: formatRoute(effective.planner),
+        summary,
+      })
+      this.store.scheduleSave()
+      const advisory = verifyCriteria
+        ? 'verifyCommand looked like prose acceptance criteria rather than an executable shell command; folded into plan criteria.'
+        : ''
+      return {
+        handedOff: true,
+        mode: 'self',
+        executor: formatRoute(effective.planner),
+        summary,
+        ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
+        ...(advisory ? { advisory } : {}),
+      }
+    }
+
+    const wantIsolated = modeDecision.mode === 'isolated'
     let fallbackReason = ''
 
     if (wantIsolated) {
@@ -2122,8 +2395,12 @@ export class OrchestratorController {
             ...(rt.workspaceRoot ? { workspaceRoot: rt.workspaceRoot } : {}),
             ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
             ...(normVerify ? { verifyCommand: normVerify } : {}),
+            ...(verifyCriteria ? { verifyCriteria } : {}),
           })
           this._syncPersistedWorkers(sessionId)
+          rt.planningStepsInPhase = 0
+          rt.planNudgesSentInPhase = 0
+          rt.pendingPlanningNudge = null
           state.activePlan = enrichedPlan
           state.activePlanSummary = summary
           state.handoffsInTurn += 1
@@ -2190,6 +2467,7 @@ export class OrchestratorController {
                 plan: planText,
                 targetFiles: normFiles,
                 verifyCommand: normVerify,
+                criteriaText: verifyCriteria,
                 replanIf: normReplan,
               }),
             }],
@@ -2218,6 +2496,7 @@ export class OrchestratorController {
           workspaceRoot: rt.workspaceRoot,
           targetFiles: normFiles,
           verifyCommand: normVerify,
+          verifyCriteria,
         })
         this._syncPersistedWorkers(sessionId)
         if (receipt?.result && typeof receipt.result.then === 'function') {
@@ -2232,6 +2511,9 @@ export class OrchestratorController {
 
         // Parent stays in `planning` with zero model switches and zero switch tax!
         state.phase = 'planning'
+        rt.planningStepsInPhase = 0
+        rt.planNudgesSentInPhase = 0
+        rt.pendingPlanningNudge = null
         state.activePlan = enrichedPlan
         state.activePlanSummary = summary
         state.handoffsInTurn += 1
@@ -2256,11 +2538,13 @@ export class OrchestratorController {
 
         const splitAdvice = evaluateWorkerSplitAdvice({
           targetFiles: normFiles,
+          planLength: planText.length,
           mode: 'isolated',
           maxParallelWorkers: effective.maxParallelWorkers || 3,
         })
-        const suggestedVerify = !normVerify ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
+        const suggestedVerify = !normVerify && !verifyCriteria ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
         const advisoryParts = []
+        if (verifyCriteria) advisoryParts.push('verifyCommand looked like prose acceptance criteria rather than an executable shell command; folded into plan criteria. Pass an actual shell command in verifyCommand when possible.')
         if (splitAdvice) advisoryParts.push(splitAdvice)
         if (suggestedVerify?.command) advisoryParts.push(`No verifyCommand provided; suggested for this repo: \`${suggestedVerify.command}\`.`)
         const advisory = advisoryParts.join(' ')
@@ -2317,11 +2601,19 @@ export class OrchestratorController {
     rt.modifiedFiles.clear()
     rt.verifyPendingCalls.clear()
     rt.executorWriteCallsInTurn = 0
+    rt.executorToolCallsInTurn = 0
+    rt.executorFileEditCounts.clear()
+    rt.inlineThrashNudgeSent = false
+    rt.scheduledReviewKind = null
+    rt.scheduledReviewEfficiency = null
+    rt.plannerSelfExecuting = false
     rt.handoffReviewHint = normReview
     const reqSubs = normVerify ? extractVerifySubcommands(normVerify) : []
     rt.verifyEvidence = normVerify
       ? { status: 'not-observed', command: normVerify, requiredSubcommands: reqSubs, matchedSubcommands: [], callId: null, detail: null }
-      : { status: 'not-requested', command: null, callId: null, detail: null }
+      : (verifyCriteria
+        ? { status: 'criteria-only', command: null, criteria: verifyCriteria, callId: null, detail: null }
+        : { status: 'not-requested', command: null, callId: null, detail: null })
     rt.hadExecutedInTurn = true
 
     state.phase = 'executing'
@@ -2346,10 +2638,11 @@ export class OrchestratorController {
 
     this.store.scheduleSave()
 
-    const suggestedVerify = !normVerify ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
-    const advisory = suggestedVerify?.command
-      ? `No verifyCommand provided; suggested for this repo: \`${suggestedVerify.command}\`.`
-      : ''
+    const suggestedVerify = !normVerify && !verifyCriteria ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
+    const inlineAdvisories = []
+    if (verifyCriteria) inlineAdvisories.push('verifyCommand looked like prose acceptance criteria rather than an executable shell command; folded into plan criteria. Pass an actual shell command in verifyCommand when possible.')
+    if (suggestedVerify?.command) inlineAdvisories.push(`No verifyCommand provided; suggested for this repo: \`${suggestedVerify.command}\`.`)
+    const advisory = inlineAdvisories.join(' ')
 
     return {
       handedOff: true,

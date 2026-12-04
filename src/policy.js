@@ -214,15 +214,142 @@ export function evaluateStallRisk(rt = null, state = null) {
 }
 
 /**
- * Advise Planner when a large batch of targetFiles is stuffed into one
+ * Advise Planner when a large batch of targetFiles or a bloated plan is stuffed into one
  * isolated Worker while parallel workers are allowed.
  */
-export function evaluateWorkerSplitAdvice({ targetFiles = [], mode = 'auto', maxParallelWorkers = 3 } = {}) {
+export function evaluateWorkerSplitAdvice({ targetFiles = [], planLength = 0, mode = 'auto', maxParallelWorkers = 3 } = {}) {
   if (mode !== 'isolated') return ''
   if ((Number(maxParallelWorkers) || 1) <= 1) return ''
   const files = Array.isArray(targetFiles) ? targetFiles.filter(Boolean) : []
-  if (files.length < 8) return ''
-  return `Tip: ${files.length} targetFiles were queued into a single Isolated Worker. For faster execution under ~80K context, consider splitting independent directories/modules into 2–${Math.min(3, maxParallelWorkers)} orthogonal parallel Workers.`
+  if (files.length >= 8) {
+    return `Tip: ${files.length} targetFiles were queued into a single Isolated Worker. For faster execution under ~80K context, consider splitting independent directories/modules into 2–${Math.min(3, maxParallelWorkers)} orthogonal parallel Workers (<=6 files / <=30 steps per Worker).`
+  }
+  if ((Number(planLength) || 0) >= 3500) {
+    return `Tip: Large plan (${planLength} chars) queued into a single Isolated Worker. Consider splitting into smaller focused waves (<=6 files / <=30 steps per Worker) to keep execution crisp.`
+  }
+  return ''
+}
+
+/**
+ * Deterministically resolve effective execution mode (`inline` | `isolated` | `self`)
+ * from policy, Planner hint, context size, and task scope.
+ */
+export function resolveExecutionMode({
+  policyMode = 'auto',
+  requestedMode = '',
+  resumeWorkerId = '',
+  lastBilledInput = 0,
+  autoIsolatedContextTokens = 100000,
+  targetFilesCount = 0,
+  planLength = 0,
+} = {}) {
+  if (typeof resumeWorkerId === 'string' && resumeWorkerId.trim()) {
+    return { mode: 'isolated', reason: 'resume_worker' }
+  }
+  const req = String(requestedMode || '').trim().toLowerCase()
+  if (req === 'self') {
+    return { mode: 'self', reason: 'planner_self' }
+  }
+  if (policyMode === 'isolated') {
+    return { mode: 'isolated', reason: 'policy_isolated' }
+  }
+  if (policyMode === 'inline') {
+    return { mode: 'inline', reason: 'policy_inline' }
+  }
+  // policyMode === 'auto'
+  if (req === 'inline') {
+    return { mode: 'inline', reason: 'planner_inline' }
+  }
+  if (req === 'isolated') {
+    return { mode: 'isolated', reason: 'planner_isolated' }
+  }
+  if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {
+    return { mode: 'isolated', reason: 'high_context' }
+  }
+  if ((Number(targetFilesCount) || 0) >= 5) {
+    return { mode: 'isolated', reason: 'multi_file_scope' }
+  }
+  if ((Number(planLength) || 0) >= 2500) {
+    return { mode: 'isolated', reason: 'large_plan_scope' }
+  }
+  return { mode: 'inline', reason: 'compact_scope' }
+}
+
+/**
+ * Classify `verifyCommand` into `none`, `executable` shell command, or natural-language `criteria`.
+ */
+export function classifyVerifyCommand(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (!s) return { kind: 'none', command: '' }
+
+  const hasCjk = /[\u4e00-\u9fff]/.test(s)
+  const startsLikeShell = /^(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:\.\/|\/|~\/)?(?:npm|pnpm|yarn|bun|npx|node|deno|python3?|pytest|pip3?|php|composer|go|cargo|rustc|make|cmake|bash|sh|zsh|pwsh|ssh|scp|rsync|curl|wget|git|docker|kubectl|jest|vitest|tsc|eslint|prettier|cd|env|set|timeout)\b/i.test(s)
+
+  if (hasCjk && !startsLikeShell) {
+    return { kind: 'criteria', command: s }
+  }
+  if (!startsLikeShell && s.length > 140 && !/[&|;<>]|--|\.\w{1,5}\b/.test(s)) {
+    return { kind: 'criteria', command: s }
+  }
+  return { kind: 'executable', command: s }
+}
+
+/**
+ * Audit execution efficiency for thrashing, repeated single-file micro-edits, and 1-tool serial loops.
+ */
+export function evaluateExecutionEfficiency({
+  steps = 0,
+  toolCalls = 0,
+  fileEditCounts = null,
+  toolErrors = 0,
+  hardCapped = false,
+} = {}) {
+  const numSteps = Math.max(0, Number(steps) || 0)
+  const numCalls = Math.max(0, Number(toolCalls) || 0)
+  const numErrors = Math.max(0, Number(toolErrors) || 0)
+  const avgToolsPerStep = numSteps > 0 ? Math.round((numCalls / numSteps) * 100) / 100 : 0
+
+  let hottestFile = null
+  const entries = fileEditCounts instanceof Map
+    ? [...fileEditCounts.entries()]
+    : (fileEditCounts && typeof fileEditCounts === 'object' ? Object.entries(fileEditCounts) : [])
+  for (const [path, rawCnt] of entries) {
+    const edits = Number(rawCnt) || 0
+    if (edits > 0 && (!hottestFile || edits > hottestFile.edits)) {
+      hottestFile = { path, edits }
+    }
+  }
+
+  const signals = []
+  if (hardCapped) {
+    signals.push(`hit hard step ceiling (${numSteps} steps)`)
+  }
+  if (hottestFile && hottestFile.edits >= 8) {
+    signals.push(`edited ${hottestFile.path} ${hottestFile.edits}× (repeated micro-edits)`)
+  }
+  if (numSteps >= 25 && numCalls > 0 && (numCalls / numSteps) < 1.25) {
+    signals.push(`${numSteps} steps at ${avgToolsPerStep} tools/step (1-tool serial loop)`)
+  }
+  if (numSteps >= 45 && !hardCapped) {
+    signals.push(`long run (${numSteps} steps without checkpoint)`)
+  }
+
+  const thrashing = signals.length > 0
+  const severity = (hardCapped || numSteps >= 45 || (hottestFile && hottestFile.edits >= 12))
+    ? 'critical'
+    : (thrashing ? 'warn' : 'ok')
+
+  return {
+    steps: numSteps,
+    toolCalls: numCalls,
+    avgToolsPerStep,
+    hottestFile,
+    toolErrors: numErrors,
+    hardCapped: Boolean(hardCapped),
+    thrashing,
+    severity,
+    signals,
+  }
 }
 
 /**

@@ -42,7 +42,7 @@ export function buildToolDefinitions({ controller }) {
       },
       verifyCommand: {
         type: 'string',
-        description: 'Optional exact command to verify completion (e.g. "npm test && npm run build").',
+        description: 'Optional real executable shell command to verify completion (e.g. "npm test && npm run build"). Put qualitative/visual acceptance criteria in plan, not verifyCommand.',
       },
       replanIf: {
         type: 'array',
@@ -56,8 +56,8 @@ export function buildToolDefinitions({ controller }) {
       },
       mode: {
         type: 'string',
-        enum: ['auto', 'inline', 'isolated'],
-        description: 'Optional execution mode when policy is auto: "inline" (same session) or "isolated" (clean spawn Worker).',
+        enum: ['auto', 'inline', 'isolated', 'self'],
+        description: 'Execution mode: "auto" (default: inline for <=4 files/compact scope, isolated for >=5 files/large plan/high context), "inline" (same session, <=4 files/<=15 steps), "isolated" (clean spawn Worker, <=6 files/<=30 steps per wave), or "self" (Planner handles this turn directly for subjective aesthetic/UI taste, creative copy, exploratory design, or tiny <=5-file tweaks).',
       },
       resumeWorkerId: {
         type: 'string',
@@ -97,6 +97,8 @@ export function buildToolDefinitions({ controller }) {
         let text
         if (!res.handedOff) {
           text = `Handoff paused (${res.error || res.summary}); remaining in Planning phase.`
+        } else if (res.mode === 'self') {
+          text = `[orchestrator: planner self-execute] Keeping this turn on Planner (${res.executor}): ${res.summary}.${extraText}\nFile tools (edit/write) and shell commands are UNLOCKED on Planner for THIS turn only (Read-Only Guard restores automatically on the next turn). Complete the task cleanly and verify real output.`
         } else if (res.mode === 'isolated' && res.resumed) {
           text = `[orchestrator: isolated worker resumed] Sent follow-up fix instructions to Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax); wait for the Worker completion notice.`
         } else if (res.mode === 'isolated') {

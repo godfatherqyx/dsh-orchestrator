@@ -153,7 +153,7 @@ export function parseShellFailureFromToolResult(event, structuredOutcome = null)
 }
 
 /** Build a clean, self-contained task brief for a spawned Isolated Worker. */
-export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], verifyCommand = '', replanIf = [] } = {}) {
+export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], verifyCommand = '', criteriaText = '', replanIf = [] } = {}) {
   const parts = [
     `# Isolated Worker Task: ${summary || 'Execute plan'}`,
     '',
@@ -173,6 +173,8 @@ export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], ver
   }
   if (verifyCommand) {
     parts.push('', '## Verification Command (must run and report exact outcome)', `\`${verifyCommand}\``)
+  } else if (criteriaText) {
+    parts.push('', '## Acceptance Criteria (report concrete evidence for each)', criteriaText)
   }
   if (Array.isArray(replanIf) && replanIf.length > 0) {
     parts.push('', '## Escalate / Stop Early If', ...replanIf.map((r) => `- ${r}`))
@@ -180,7 +182,8 @@ export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], ver
   parts.push(
     '',
     '## Completion Report',
-    'Batch parallel reads/edits. When finished, return a concise factual report listing: (1) files modified, (2) verification command run & result, and (3) any blockers or deviations.',
+    '- Batch parallel reads/edits and chain shell checks with `&&`; use a whole-block edit or single script instead of repeated 1-line edits to the same file. Keep execution tight (target <= 30 steps).',
+    '- When finished, return a concise factual report listing: (1) files modified, (2) verification command run & result, and (3) any blockers or deviations.',
   )
   return parts.join('\n')
 }
@@ -230,6 +233,7 @@ export class IsolatedWorkerRegistry {
     const workspaceRoot = typeof record.workspaceRoot === 'string' ? record.workspaceRoot.trim() : ''
     const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f, workspaceRoot)).filter(Boolean) : []
     const verifyCmd = typeof record.verifyCommand === 'string' ? record.verifyCommand.trim() : ''
+    const verifyCriteria = typeof record.verifyCriteria === 'string' ? record.verifyCriteria.trim() : ''
     const entry = {
       workerId: record.workerId,
       name: record.name || record.workerId,
@@ -247,12 +251,17 @@ export class IsolatedWorkerRegistry {
       targetFiles,
       modifiedFiles: new Set(),
       turnModifiedFiles: new Set(),
+      fileEditCounts: new Map(),
+      pacingNudgesSent: 0,
+      hardCapped: false,
+      hardCapReason: null,
       toolOutcomes: new Map(),
       verifyCommand: verifyCmd,
+      verifyCriteria,
       requiredSubcommands: verifyCmd ? extractVerifySubcommands(verifyCmd) : [],
       matchedSubcommands: [],
       verifyPendingCalls: new Map(),
-      verifyStatus: verifyCmd ? 'not-observed' : 'not-requested',
+      verifyStatus: verifyCmd ? 'not-observed' : (verifyCriteria ? 'criteria-only' : 'not-requested'),
       verifyNotStarted: false,
       lastError: null,
       stopReason: null,
@@ -289,6 +298,10 @@ export class IsolatedWorkerRegistry {
     w.lastError = null
     w.stopReason = null
     w.turnModifiedFiles.clear()
+    w.fileEditCounts.clear()
+    w.pacingNudgesSent = 0
+    w.hardCapped = false
+    w.hardCapReason = null
     if (typeof patch.workspaceRoot === 'string' && patch.workspaceRoot.trim()) {
       w.workspaceRoot = patch.workspaceRoot.trim()
     }
@@ -300,8 +313,13 @@ export class IsolatedWorkerRegistry {
       const nextVerify = patch.verifyCommand.trim()
       if (nextVerify) {
         w.verifyCommand = nextVerify
+        w.verifyCriteria = ''
         w.requiredSubcommands = extractVerifySubcommands(nextVerify)
       }
+    }
+    if (typeof patch.verifyCriteria === 'string' && patch.verifyCriteria.trim()) {
+      w.verifyCriteria = patch.verifyCriteria.trim()
+      if (!w.verifyCommand) w.verifyStatus = 'criteria-only'
     }
     if (w.verifyCommand) {
       w.verifyStatus = 'not-observed'
@@ -339,6 +357,7 @@ export class IsolatedWorkerRegistry {
         if (!norm) continue
         w.modifiedFiles.add(norm)
         w.turnModifiedFiles.add(norm)
+        w.fileEditCounts.set(norm, (w.fileEditCounts.get(norm) || 0) + 1)
       }
       if (callId && SHELL_TOOLS.has(name) && w.verifyCommand) {
         const cmd = extractShellCommand(rawArgs).trim()
@@ -449,6 +468,9 @@ export class IsolatedWorkerRegistry {
           targetFiles: w.targetFiles.slice(),
           modifiedFiles,
           outOfBoundsFiles: computeOutOfBoundsFiles(turnModifiedFiles, w.targetFiles, w.workspaceRoot),
+          fileEditCounts: Object.fromEntries(w.fileEditCounts),
+          hardCapped: Boolean(w.hardCapped),
+          hardCapReason: w.hardCapReason || null,
           verifyCommand: w.verifyCommand,
           verifyStatus: w.verifyStatus,
           lastError: w.lastError,

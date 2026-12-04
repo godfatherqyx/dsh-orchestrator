@@ -2,6 +2,15 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.1 — Planner Intelligence & Anti-Thrashing Execution Governance
+
+Planner intelligence and anti-thrashing execution governance (zero new config keys or UI complexity):
+
+- **Smart `auto` Mode Classification (`resolveExecutionMode`)**: `mode: "auto"` now deterministically selects `inline` for compact scope (`<=4` target files, `<2,500`-char plan, normal context) and escalates to `isolated` for `>=5` files, `>=2,500`-char plans, or high context (`>=100K`).
+- **Planner Self-Execute (`mode: "self"`)**: Planners can claim a turn directly via `orchestrator_handoff_to_executor({ mode: "self", ... })` for subjective aesthetic/UI taste, creative copy, exploratory design, or tiny `<=5`-file tweaks — unlocking file/shell tools for that single turn without weakening the Read-Only Guard on subsequent turns.
+- **Anti-Thrashing & Isolated Worker Governance**: Added single-file repeated micro-edit tracking (`>=8×` edits) and 1-tool serial loop auditing (`evaluateExecutionEfficiency`), built-in `45`-step Inline efficiency checkpoints, and runtime Isolated Worker pacing/wrap-up steers (`25`/`40` steps) plus a `50`-step hard cap (`interruptByUser`).
+- **Skeptical Evidence-First Review & Prose `verifyCommand` Fallback**: Fixed `planningStepsInPhase` not resetting on Isolated dispatch/settlement (preventing `[planning nudge]` collisions during `[plan review]`); classified natural-language `verifyCommand` strings into `criteria-only` evidence; and upgraded Isolated `final_review` notices to require spot-checking actual workspace diffs/outputs instead of trusting Worker self-reports.
+
 ## 0.8.0 — Credible Ledger, WAL Crash Recovery, Guardrails & Empirical Track Records
 
 - **Crash-proof persistence & worker reconciliation**:

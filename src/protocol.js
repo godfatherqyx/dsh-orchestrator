@@ -748,43 +748,42 @@ export function buildProtocolSection({ effective }) {
 
   const lines = [
     `## DSH Orchestrator (${plannerLabel} ↔ ${executorLabel}${reviewerLabel ? ` → ${reviewerLabel}` : ''})`,
-    `Turns start in **Planning** (${plannerLabel}); switches use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
+    `Start in **Planning** (${plannerLabel}); use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
     '',
-    '### Planning (Planner — Tech Lead, NOT Typist)',
-    '- **Clear scope**: hand off in 2–5 steps (1–2 after `ask_user_question`). **Root-cause-unknown bugs**: diagnose read-only until root cause & fix boundary are clear — no blind trial-and-error handoffs. Reply directly on pure Q&A / 1-line edits.',
+    '### Planning (Tech Lead, NOT Typist)',
+    `- **Own vs Delegate**: Use \`${HANDOFF_TOOL}({ mode: "self", summary, plan })\` for subjective aesthetic/UI taste, creative copy, exploratory design, or <=5-file tweaks. Delegate engineering/test/deploy; finalize design first.`,
+    '- **Mode**: `inline` <=4 files/<=15 steps; `isolated` >=5 files, >15 steps, high context, or parallel waves (<=6 files/<=30 steps/Worker).',
     effective.enforceReadOnlyInPlan
-      ? '- **Read-Only Guard**: edits, mutating `bash`, and `compress` are blocked — leave coding to Executor.'
-      : '- Leave coding and deploys to Executor.',
+      ? '- **Guard**: Edits/mutating `bash`/`compress` blocked (`mode: "self"` unlocks this turn). Diagnose root-cause-unknown bugs read-only first.'
+      : '- Hand off clear scope in 2–5 steps; diagnose root-cause-unknown bugs read-only first.',
     effective.blockShellInPlan
-      ? '- All shell tools blocked in Planning.'
+      ? '- Shell tools blocked in Planning.'
       : '',
-    `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`.`,
-    `- Call \`${HANDOFF_TOOL}({ summary, plan, targetFiles, verifyCommand, replanIf, review, mode, resumeWorkerId })\` (no full code; \`mode: "isolated"\` for >15-step waves/high context, \`resumeWorkerId\` to fix an existing Worker).`,
+    `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`. Shell cmd in \`verifyCommand\` (prose in \`plan\`).`,
     '',
-    `### Execution (Executor: ${executorLabel})`,
-    '- Batch parallel `read`/`grep`/`edit`; chain shell checks with `&&`.',
+    `### Execution (${executorLabel})`,
+    '- Batch parallel `read`/`grep`/`edit` & `&&`; prefer block edits/scripts over 1-line edit loops.',
     `- **Verify pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
     effective.failoverConsecutiveErrors > 0
-      ? `- Call \`${HANDBACK_TOOL}({ reason, report })\` if blocked or \`Re-plan if:\` hits (auto-failover at ${effective.failoverConsecutiveErrors} errors).`
-      : `- Call \`${HANDBACK_TOOL}({ reason, report })\` ONLY if blocked, verify fails 2×, or \`Re-plan if:\` hits.`,
-    `- **Direct (\`phase = direct\`)**: escalate via \`${HANDBACK_TOOL}\` if verify fails 2×, persistent errors, unclear root cause, or cross-module scope (>3–4 files).`,
+      ? `- Call \`${HANDBACK_TOOL}\` if blocked / \`Re-plan if:\` hits (${effective.failoverConsecutiveErrors}-err failover). Direct: escalate on 2× fail or >3–4 files.`
+      : `- Call \`${HANDBACK_TOOL}\` ONLY if blocked, 2× fail, or \`Re-plan if:\` hits. Direct: escalate on 2× fail or >3–4 files.`,
     '',
-    '### Review (`[plan review]` back on Planner)',
-    '- Check outputs; reply in **2–4 lines** if done. **No `todo_write`, re-running green tests, or polish handoffs.**',
+    '### Review (`[plan review]`)',
+    '- **Never trust Worker prose alone**: spot-check diff/outputs & audit flags; reply concisely or fix via `mode: "self"` / scoped handoff.',
     reviewerLabel
-      ? `- Dedicated **Reviewer** (${reviewerLabel}): inspect diff/verify; approve concisely or call \`${HANDBACK_TOOL.replace('handback_to_planner', 'handoff_to_executor')}\` for concrete bugs.`
+      ? `- **Reviewer** (${reviewerLabel}): check diff/verify; approve or call \`${HANDOFF_TOOL}\` for bugs.`
       : '',
   ].filter((l) => l !== '')
 
   if (effective.reviewEverySteps > 0) {
-    lines.push(`- Checkpoint interval: every ${effective.reviewEverySteps} Executor steps.`)
+    lines.push(`- Checkpoint: every ${effective.reviewEverySteps} steps.`)
   } else {
-    lines.push('- Execution mode: event-driven.')
+    lines.push('- Mode: event-driven.')
   }
   if (effective.finalReview === 'always' || effective.finalReview === true) {
     lines.push(`- Final review: always${reviewerLabel ? ` (${reviewerLabel})` : ''}.`)
   } else if (effective.finalReview === 'smart') {
-    lines.push(`- Final review: smart (errors, handbacks, multi-handoff, unverified edits >=3, missed/failed verify, or \`review: "required"\`${reviewerLabel ? `; on ${reviewerLabel}` : ''}).`)
+    lines.push(`- Final review: smart (errors, thrash, missed/unverified edits, or \`review: "required"\`${reviewerLabel ? `; ${reviewerLabel}` : ''}).`)
   }
 
   return lines.join('\n')
@@ -836,12 +835,15 @@ export function buildExecutionAnchor({ executor, planSummary } = {}) {
 }
 
 /** Build a zero-switch pacing nudge when Executor runs many steps in a single turn. */
-export function buildExecutionNudge({ steps = 0, executor, planSummary } = {}) {
+export function buildExecutionNudge({ steps = 0, executor, planSummary, thrashFile = '', thrashEdits = 0 } = {}) {
   const execLabel = executor || 'executor'
   const planPart = planSummary ? ` (${planSummary})` : ''
+  const thrashPart = thrashFile && thrashEdits >= 8
+    ? ` File "${thrashFile}" was edited ${thrashEdits}× already — switch to a whole-block edit or single script immediately.`
+    : ''
   const text = steps >= 60
-    ? `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Stop single-tool-per-step micro-loops immediately: batch remaining independent reads/edits in parallel within 1–2 turns, run final verification in ONE chained shell command (&&), and conclude directly.`
-    : `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}. Combine multiple independent read/edit/grep calls into a single assistant turn and chain shell checks with && instead of 1-tool-per-step loops; stop minor micro-polishing and conclude once verified.`
+    ? `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}.${thrashPart} Stop single-tool-per-step micro-loops immediately: batch remaining independent reads/edits in parallel within 1–2 turns, run final verification in ONE chained shell command (&&), and conclude directly.`
+    : `[orchestrator: execution pacing] ${steps} steps reached on ${execLabel}${planPart}.${thrashPart} Combine multiple independent read/edit/grep calls into a single assistant turn and chain shell checks with && instead of 1-tool-per-step loops; stop minor micro-polishing and conclude once verified.`
   return freezeDeep({
     id: randomUUID(),
     role: 'user',
@@ -902,7 +904,13 @@ export function buildReviewNotice(kind, info = {}) {
   const verification = info.verification
   const verificationLine = verification && verification.command
     ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
-    : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : '')
+    : (verification && verification.status === 'criteria-only'
+      ? '\nVerify command evidence: criteria-only (no executable shell command ran; independently verify acceptance criteria on actual artifacts).'
+      : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : ''))
+  const eff = info.efficiency
+  const auditLine = eff && eff.steps > 0
+    ? `\nExecution audit: ${eff.steps} step(s), ${eff.avgToolsPerStep} tools/step${eff.hottestFile && eff.hottestFile.edits >= 5 ? `, hottest file ${eff.hottestFile.path} (${eff.hottestFile.edits}× edits)` : ''}${eff.thrashing ? ` — THRASHING WARNING: ${eff.signals.join('; ')}` : ''}.`
+    : ''
   const modifiedList = Array.isArray(info.modifiedFiles) && info.modifiedFiles.length > 0
     ? `\nModified files (${info.modifiedFiles.length}): ${info.modifiedFiles.slice(0, 12).join(', ')}${info.modifiedFiles.length > 12 ? ', ...' : ''}`
     : ''
@@ -920,7 +928,12 @@ export function buildReviewNotice(kind, info = {}) {
     const steps = info.steps ?? 0
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     summary = `Scheduled plan review after ${steps} executor step(s)`
-    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${verificationLine}`
+    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${auditLine}${verificationLine}`
+  } else if (kind === 'efficiency_checkpoint') {
+    const steps = info.steps ?? 0
+    const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
+    summary = `Efficiency checkpoint after ${steps} executor step(s)`
+    text = `[orchestrator: phase -> planning] [plan review] Efficiency checkpoint triggered after ${steps} executor step(s)${planLabel}. Inspect actual workspace changes (\`git diff --stat\` / key files) and decide whether Executor is making real progress, needs a tighter/split handoff, or should be finished directly via \`${HANDOFF_TOOL}({ mode: "self", ... })\` (for small/subjective tweaks).${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
   } else if (kind === 'final_review') {
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     if (info.dedicatedReviewer) {
@@ -928,10 +941,24 @@ export function buildReviewNotice(kind, info = {}) {
       const compactNote = info.compacted
         ? '\nNote: Context was compacted before review; inspect workspace files or git diff directly rather than relying solely on the summary.'
         : ''
-      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+    } else if (info.fromIsolated) {
+      summary = 'Final plan review of Isolated Worker output'
+      text = `[orchestrator: phase -> planning] [plan review] Isolated Worker (${info.executor || 'executor'}) finished${planLabel}. Isolated Worker prose is an UNTRUSTED self-report (you did not observe its internal tool calls). Before approving, spot-check real artifacts on disk or live output (\`git diff --stat\`, key modified sections, or actual verify output) to confirm the goal is met with no regressions. Do NOT call compress or todo_write. Reply concisely once independently verified; if gaps/regressions remain, fix via \`${HANDOFF_TOOL}({ mode: "self", ... })\` (small/subjective tweaks) or a tightly scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     } else {
+      const strictReview = Boolean(
+        eff?.thrashing
+        || (Array.isArray(info.missedTargetFiles) && info.missedTargetFiles.length > 0)
+        || (Array.isArray(info.outOfBoundsFiles) && info.outOfBoundsFiles.length > 0)
+        || (Array.isArray(info.touchedTestFiles) && info.touchedTestFiles.length > 0)
+        || verification?.status === 'failed'
+        || verification?.status === 'not-observed'
+        || verification?.status === 'criteria-only',
+      )
       summary = 'Final plan review before closing turn'
-      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+      text = strictReview
+        ? `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Verify actual workspace state/diff and command outputs before concluding (do not rely on summary prose alone). Do NOT call compress or todo_write. Reply concisely once verified, or fix via \`${HANDOFF_TOOL}({ mode: "self", ... })\` / scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+        : `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     }
   } else if (kind === 'error_failover') {
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
@@ -978,19 +1005,20 @@ function isShellTool(toolName) {
 }
 
 /** Check tool guard policy for the current Orchestrator phase. */
-export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null, toolMeta = null) {
+export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null, toolMeta = null, options = null) {
   if (!effective?.enabled) return undefined
   if (sessionState.phase === 'direct') return undefined
 
   const isPlanning = sessionState.phase === 'planning'
   const isReviewing = sessionState.phase === 'reviewing'
+  const plannerSelfExecuting = Boolean(isPlanning && options?.plannerSelfExecuting === true)
   if (isPlanning || isReviewing) {
     if (isPlanning && toolName === 'compress') {
       return {
         reason: `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
       }
     }
-    if ((isReviewing || activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
+    if ((isReviewing || activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint' || activeReviewKind === 'efficiency_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
       return {
         reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Plan Review'} to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
       }
@@ -1002,14 +1030,17 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
           : `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
       }
     }
-    if (effective.enforceReadOnlyInPlan && isMutatingTool(toolName, toolMeta)) {
-      return {
-        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies edits.`,
-      }
-    }
     if (effective.blockShellInPlan && isShellTool(toolName)) {
       return {
         reason: `Shell tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} by orchestrator policy.`,
+      }
+    }
+    if (plannerSelfExecuting) {
+      return undefined
+    }
+    if (effective.enforceReadOnlyInPlan && isMutatingTool(toolName, toolMeta)) {
+      return {
+        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies edits (or use mode: "self" for subjective/tiny <=5-file tweaks).`,
       }
     }
     if (effective.enforceReadOnlyInPlan && isShellTool(toolName)) {
