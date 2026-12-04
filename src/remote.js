@@ -11,10 +11,13 @@ import {
   attachCatalogPricing,
   calculateOrchestratorSavings,
   calculateStepsCost,
+  detectBillingMode,
   estimateSwitchColdCost,
   evaluatePairEconomics,
   extractRuntimeCostsByKey,
 } from './pricing.js'
+import { computePairTrackRecords, evaluateSessionBudget } from './policy.js'
+import { exportTelemetryReport } from './export.js'
 import { aggregateCacheTelemetry, aggregateSessionTelemetry, summarizeSteps } from './telemetry.js'
 import { isValidSessionId, normalizeRoute } from './storage.js'
 
@@ -109,6 +112,8 @@ export function createOrchestratorRemote({
     let totalPlannerOnlyUsd = 0
     let totalSavedUsd = 0
     let totalSwitchTaxUsd = 0
+    let totalOrchestrationTaxUsd = 0
+    let totalReworkUsd = 0
     let pricedSessionCount = 0
     let aggOverallBilled = 0
     let aggOverallRead = 0
@@ -179,6 +184,8 @@ export function createOrchestratorRemote({
           totalActualExecutorUsd += savings.byRole?.executor || 0
           totalActualReviewerUsd += savings.byRole?.reviewer || 0
           totalSwitchTaxUsd += savings.switchTaxUsd || 0
+          totalOrchestrationTaxUsd += savings.orchestrationTaxUsd || 0
+          totalReworkUsd += savings.orchestrationTaxBreakdown?.reworkUsd || 0
           for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
           for (const key of savings.approximateModels || []) approximateModelSet.add(key)
           if (typeof savings.plannerOnlyUsd === 'number') {
@@ -189,8 +196,33 @@ export function createOrchestratorRemote({
         }
       }
 
+      const effForSession = store.getEffective(s.sessionId)
+      const plannerModelPricing = effForSession?.planner
+        ? attachCatalogPricing({ providers: [{ id: effForSession.planner.provider || '', models: [{ id: effForSession.planner.model, cost: runtimeCosts[`${effForSession.planner.provider || ''}/${effForSession.planner.model}`] || null }] }] }, overrides).providers?.[0]?.models?.[0]?.pricing || null
+        : null
+      const billingMode = detectBillingMode(
+        effForSession?.planner?.provider || s.planner?.provider,
+        effForSession?.planner?.model || s.planner?.model,
+        plannerModelPricing,
+        effForSession?.billingMode || 'auto',
+      )
+      const sessionExecSteps = tel?.byRole?.executor?.stepCount || 0
+      const sessionPlannerSteps = tel?.byRole?.planner?.stepCount || 0
+      const passedTurns = s.completedTurns || 0
+      const costPerPassedTurn = (passedTurns > 0 && savings) ? (savings.actualUsd / passedTurns) : null
+      const budgetStatus = evaluateSessionBudget({
+        actualUsd: savings?.actualUsd || 0,
+        plannerSteps: sessionPlannerSteps,
+        budgetUsd: effForSession?.sessionBudgetUsd || 0,
+        budgetPlannerSteps: effForSession?.sessionBudgetPlannerSteps || 0,
+      })
+
       return {
         ...s,
+        billingMode,
+        quotaSavedSteps: sessionExecSteps,
+        costPerPassedTurn,
+        budgetStatus,
         childCount: agg.childSessions.length,
         childSteps: agg.childSessions.reduce((acc, c) => acc + (c.stepCount || 0), 0),
         telemetry: tel
@@ -211,9 +243,21 @@ export function createOrchestratorRemote({
     const orchStepCount = (impactSummary.byRole?.planner?.stepCount || 0)
       + (impactSummary.byRole?.executor?.stepCount || 0)
       + (impactSummary.byRole?.reviewer?.stepCount || 0)
+    const pairTrackRecords = computePairTrackRecords(sessions)
+    const globalCfg = store.getGlobal()
+    const globalBillingMode = detectBillingMode(globalCfg?.planner?.provider, globalCfg?.planner?.model, null, globalCfg?.billingMode || 'auto')
+    const costPerPassedTurn = (totalCompletedTurns > 0 && pricedSessionCount > 0) ? (totalActualUsd / totalCompletedTurns) : null
+    const quotaSavedSteps = impactSummary.byRole?.executor?.stepCount || 0
+    const avgContextTokens = orchestratedSteps.length > 0
+      ? Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.billedInput || 0), 0) / orchestratedSteps.length)
+      : 100000
+    const avgOutputTokens = orchestratedSteps.length > 0
+      ? Math.max(100, Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.output || 0), 0) / orchestratedSteps.length))
+      : 600
     const impact = {
       sessionCount: orchestratedCount,
       pricedSessionCount,
+      billingMode: globalBillingMode,
       summary: impactSummary,
       overallHitRate: aggOverallBilled > 0 ? aggOverallRead / aggOverallBilled : null,
       sameModelSteadyHitRate: aggSameModelBilled > 0 ? aggSameModelRead / aggSameModelBilled : null,
@@ -222,6 +266,17 @@ export function createOrchestratorRemote({
       switchHitRate: aggSwitchBilled > 0 ? aggSwitchRead / aggSwitchBilled : null,
       switchUncachedTokens: aggSwitchUncached,
       switchTaxUsd: pricedSessionCount > 0 ? totalSwitchTaxUsd : null,
+      orchestrationTaxUsd: pricedSessionCount > 0 ? totalOrchestrationTaxUsd : null,
+      orchestrationTaxBreakdown: pricedSessionCount > 0
+        ? {
+            total: totalOrchestrationTaxUsd,
+            switchTaxUsd: totalSwitchTaxUsd,
+            reviewerUsd: totalActualReviewerUsd,
+            reworkUsd: totalReworkUsd,
+          }
+        : null,
+      costPerPassedTurn,
+      quotaSavedSteps,
       completedTurns: totalCompletedTurns,
       firstPassTurns: totalFirstPassTurns,
       reworkTurns,
@@ -241,6 +296,13 @@ export function createOrchestratorRemote({
       savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
       unpricedModels: [...unpricedModelSet].sort(),
       approximateModels: [...approximateModelSet].sort(),
+      pairTrackRecords,
+      empiricalDefaults: {
+        contextTokens: avgContextTokens,
+        steadyHitRate: aggSameModelBilled > 0 ? aggSameModelRead / aggSameModelBilled : null,
+        avgOutputTokens,
+        firstPassRate,
+      },
     }
     return { sessions, impact }
   }
@@ -287,9 +349,46 @@ export function createOrchestratorRemote({
       const snap = controller.getSnapshot(sessionId)
       const overrides = store.getPricingOverrides()
       const runtimeCosts = currentRuntimeCostsByKey()
-      const pairEconomics = (snap.effective?.planner && snap.effective?.executor)
-        ? evaluatePairEconomics(snap.effective.planner, snap.effective.executor, overrides, runtimeCosts, snap.session?.lastBilledInput || 100000)
+      const agg = aggregateSessionTelemetry(telemetry, sessionId, {
+        canAccessSession,
+        overrides,
+        runtimeCostsByKey: runtimeCosts,
+      })
+      const sessionTelSteps = agg.steps.filter((st) => st?.role !== 'single')
+      const sessionHit = agg.cacheMetrics?.sameModelSteadyHitRate ?? null
+      const sessionFirstPass = (snap.session?.completedTurns || 0) > 0
+        ? (snap.session.firstPassTurns || 0) / snap.session.completedTurns
         : null
+      const sessionAvgOut = sessionTelSteps.length > 0
+        ? Math.max(100, Math.round(sessionTelSteps.reduce((a, st) => a + (st.output || 0), 0) / sessionTelSteps.length))
+        : undefined
+      const pairEconomics = (snap.effective?.planner && snap.effective?.executor)
+        ? evaluatePairEconomics(
+            snap.effective.planner,
+            snap.effective.executor,
+            overrides,
+            runtimeCosts,
+            snap.session?.lastBilledInput || 100000,
+            {
+              empirical: Boolean(sessionTelSteps.length > 0 || (snap.session?.lastBilledInput || 0) > 0),
+              ...(sessionHit !== null ? { steadyHitRate: sessionHit } : {}),
+              ...(sessionAvgOut ? { avgOutputTokens: sessionAvgOut } : {}),
+              ...(sessionFirstPass !== null ? { firstPassRate: sessionFirstPass } : {}),
+              billingMode: snap.effective?.billingMode || 'auto',
+            },
+          )
+        : null
+      const sessSavings = (sessionTelSteps.length > 0 && snap.effective?.planner)
+        ? calculateOrchestratorSavings(agg.sessionStepGroups.map((g) => g.filter((st) => st?.role !== 'single')).filter((g) => g.length > 0), snap.effective.planner, overrides, runtimeCosts)
+        : null
+      if (snap.session) {
+        snap.session.budgetStatus = evaluateSessionBudget({
+          actualUsd: sessSavings?.actualUsd || 0,
+          plannerSteps: agg.summary?.byRole?.planner?.stepCount || 0,
+          budgetUsd: snap.effective?.sessionBudgetUsd || 0,
+          budgetPlannerSteps: snap.effective?.sessionBudgetPlannerSteps || 0,
+        })
+      }
       if (snap.session?.contextHealth && snap.effective?.planner) {
         const switchEst = estimateSwitchColdCost(
           snap.effective.planner,
@@ -309,8 +408,22 @@ export function createOrchestratorRemote({
     const { sessions, impact } = buildImpactAndSessions()
     const overrides = store.getPricingOverrides()
     const runtimeCosts = currentRuntimeCostsByKey()
+    const emp = impact?.empiricalDefaults || {}
     const pairEconomics = (snap.global?.planner && snap.global?.executor)
-      ? evaluatePairEconomics(snap.global.planner, snap.global.executor, overrides, runtimeCosts)
+      ? evaluatePairEconomics(
+          snap.global.planner,
+          snap.global.executor,
+          overrides,
+          runtimeCosts,
+          emp.contextTokens || 100000,
+          {
+            empirical: Boolean((impact?.sessionCount || 0) > 0),
+            ...(emp.steadyHitRate !== null && emp.steadyHitRate !== undefined ? { steadyHitRate: emp.steadyHitRate } : {}),
+            ...(emp.avgOutputTokens ? { avgOutputTokens: emp.avgOutputTokens } : {}),
+            ...(emp.firstPassRate !== null && emp.firstPassRate !== undefined ? { firstPassRate: emp.firstPassRate } : {}),
+            billingMode: snap.global?.billingMode || 'auto',
+          },
+        )
       : null
     return {
       ...snap,
@@ -406,6 +519,7 @@ export function createOrchestratorRemote({
       if (effectivePatch && 'executor' in effectivePatch && typeof controller.onExecutorRouteUpdated === 'function') {
         controller.onExecutorRouteUpdated(sessionId)
       }
+      const prevPhaseBeforePatch = store.getSession(sessionId)?.phase || 'planning'
       if (effectivePatch && 'directExecutor' in effectivePatch) {
         if (typeof controller.setDirectMode !== 'function') {
           restore()
@@ -435,11 +549,16 @@ export function createOrchestratorRemote({
         && current?.planner
         && modelKey(current.planner) !== modelKey(effectivePatch.planner),
       )
+      const exitedDirectHighContext = Boolean(
+        effectivePatch
+        && effectivePatch.directExecutor === false
+        && prevPhaseBeforePatch === 'direct',
+      )
       const wantPreSwitchSlim = patch?.preSwitchCompact !== false
       const ctxTokens = controller.getSnapshot(sessionId)?.session?.lastBilledInput || 0
       const canCompact = Boolean(controller.getHostCapabilities?.()?.compaction)
       if (
-        plannerModelChanged
+        (plannerModelChanged || exitedDirectHighContext)
         && wantPreSwitchSlim
         && agent
         && (patch?.preSwitchCompact === true || ctxTokens >= 100000)
@@ -447,8 +566,8 @@ export function createOrchestratorRemote({
         && typeof controller.compactSessionNow === 'function'
       ) {
         const cmpRes = await controller.compactSessionNow(sessionId, agent, {
-          reason: 'pre_switch',
-          targetRoute: effectivePatch.planner,
+          reason: exitedDirectHighContext && !plannerModelChanged ? 'direct_exit' : 'pre_switch',
+          targetRoute: effectivePatch.planner || current?.planner,
         })
         preSwitchCompacted = Boolean(cmpRes?.compacted)
         preSwitchCompactQueued = Boolean(cmpRes?.queued)
@@ -580,6 +699,53 @@ export function createOrchestratorRemote({
     })
   }
 
+  async function generateBrief(sessionId) {
+    if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
+    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+    if (typeof controller.generateCleanSlateBrief !== 'function') {
+      return { ok: false, error: 'Brief generation is not supported by controller.' }
+    }
+    const overrides = store.getPricingOverrides()
+    const runtimeCosts = currentRuntimeCostsByKey()
+    const agg = telemetry
+      ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession, overrides, runtimeCostsByKey: runtimeCosts })
+      : null
+    return controller.generateCleanSlateBrief(sessionId, agg?.summary || null)
+  }
+
+  async function exportReport(format, sessionId) {
+    const fmt = typeof format === 'string' && format.trim().toLowerCase() === 'csv' ? 'csv' : 'json'
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
+      if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+      const overrides = store.getPricingOverrides()
+      const runtimeCosts = currentRuntimeCostsByKey()
+      const agg = telemetry
+        ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession, overrides, runtimeCostsByKey: runtimeCosts })
+        : { steps: [], summary: null }
+      const eff = store.getEffective(sessionId)
+      const billingMode = detectBillingMode(eff?.planner?.provider, eff?.planner?.model, null, eff?.billingMode || 'auto')
+      return exportTelemetryReport({
+        format: fmt,
+        scope: 'session',
+        sessionId,
+        sessionDetail: {
+          sessionId,
+          billingMode,
+          steps: agg.steps || [],
+          summary: agg.summary || null,
+        },
+      })
+    }
+    const { sessions, impact } = buildImpactAndSessions()
+    return exportTelemetryReport({
+      format: fmt,
+      scope: 'all',
+      impact,
+      sessions,
+    })
+  }
+
   return {
     buildImpactAndSessions,
     getCatalog,
@@ -592,5 +758,7 @@ export function createOrchestratorRemote({
     updatePricingOverride,
     stopWorker,
     compactSession,
+    generateBrief,
+    exportReport,
   }
 }

@@ -46,7 +46,7 @@ export function extractModifiedFilePaths(toolName, rawArgs) {
 }
 
 /** Exact equality or true directory containment only (never bare filename suffix matching). */
-function pathsMatchOrNest(a, b) {
+export function pathsMatchOrNest(a, b) {
   if (!a || !b) return false
   if (a === b) return true
   if (a.startsWith(b + '/') || b.startsWith(a + '/')) return true
@@ -438,6 +438,7 @@ export class IsolatedWorkerRegistry {
           summary: w.summary,
           executor: w.executor,
           status: w.status,
+          reattached: Boolean(w.reattached),
           stopReason: w.stopReason,
           startedAt: w.startedAt,
           endedAt: w.endedAt,
@@ -454,6 +455,50 @@ export class IsolatedWorkerRegistry {
         }
       })
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+  }
+
+  restorePersisted(parentSessionId, entry, status = 'running') {
+    const wid = entry?.workerId
+    if (!parentSessionId || !wid) return null
+    const w = this.register(parentSessionId, {
+      workerId: wid,
+      name: entry.name || wid,
+      summary: entry.summary || '',
+      executor: entry.executor || '',
+      workspaceRoot: entry.workspaceRoot || '',
+      targetFiles: Array.isArray(entry.targetFiles) ? entry.targetFiles : [],
+      verifyCommand: entry.verifyCommand || '',
+    })
+    if (!w) return null
+    if (typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt)) w.startedAt = entry.startedAt
+    if (status !== 'running') {
+      w.status = status
+      w.settled = true
+      w.endedAt = Date.now()
+    } else {
+      w.reattached = true
+    }
+    return w
+  }
+
+  exportRunningForParent(parentSessionId) {
+    const map = this.byParent.get(parentSessionId)
+    if (!map) return []
+    const out = []
+    for (const w of map.values()) {
+      if (w.status !== 'running') continue
+      out.push({
+        workerId: w.workerId,
+        name: w.name,
+        summary: w.summary,
+        executor: w.executor,
+        targetFiles: w.targetFiles.slice(),
+        verifyCommand: w.verifyCommand,
+        startedAt: w.startedAt,
+        workspaceRoot: w.workspaceRoot,
+      })
+    }
+    return out
   }
 
   clearParent(parentSessionId) {

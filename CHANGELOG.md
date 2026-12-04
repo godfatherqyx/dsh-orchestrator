@@ -2,6 +2,20 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.0 — Credible Ledger, WAL Crash Recovery, Guardrails & Empirical Track Records
+
+- **Crash-proof persistence & worker reconciliation**:
+  - Added append-only JSONL WAL (`telemetry.json.wal.jsonl`) to `TelemetryStore` with startup replay, deduplication, corrupt-tail tolerance, and automatic compaction so un-flushed steps survive hard crashes.
+  - Persisted running `activeWorkers` and `reworkTurns` in `state.json`; `reconcileColdRestart()` now probes `ctx.subagents` to reattach live workers or mark interrupted ones (`interrupted_restart`) instead of losing them.
+- **Anti-pitfall guardrails & quality loops (`src/policy.js`)**:
+  - **Closed two cold-start leaks**: `direct_exit` back to Planner at `>= 100K` auto-slims via cheap Executor first; KV-cache cooling (`>= 5m` idle at `>= 100K`) surfaces a subtle Composer slimming prompt.
+  - **Final-review audits**: Plan Coverage (`missedTargetFiles` + `outOfBoundsFiles`) and **Test Integrity Alert** (`touchedTestFiles` / `undeclaredTestFiles`) are injected into `final_review` and surfaced in the Side Pane.
+  - **Suggested verify command, Worker split advice, Stall breaker & Clean-slate brief**: auto-detects repo test commands (`package.json`, `pyproject.toml`, `composer.json`, `go.mod`, `Cargo.toml`, `Makefile`), warns when `>= 8` files are packed into 1 Isolated Worker, detects stall/rework loops, and generates a deterministic de-noised handoff brief (`/orchestrator brief` / `generateBrief`).
+- **Credible ledger, subscription mode, budgets, track records & export (`src/pricing.js`, `src/export.js`, `src/remote.js`)**:
+  - Added `orchestrationTaxUsd` (`switchTaxUsd + reviewerUsd + reworkUsd`), `costPerPassedTurn`, empirical `evaluatePairEconomics`, `billingMode` (`auto` / `api` / `token-plan` / `free`) with `quotaSavedSteps`, soft per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps` / `/orchestrator budget`), empirical `pairTrackRecords` leaderboard, and 1-click JSON/CSV export (`/orchestrator export` / `exportReport`, 12th RPC).
+- **Modular client architecture & Golden Replay tests**:
+  - Split `client.js` into `client-src/01..09*.js` + `locale/{en,zh}.json` assembled deterministically by `scripts/build-client.mjs` (`--check` enforced in `npm run check`), and added `tests/policy-and-wal.test.mjs` and `tests/golden-replay.test.mjs`.
+
 ## 0.7.0 — Zero-friction cost guardrails, out-of-bounds fixes & beginner UX
 
 - **Out-of-bounds false-positive fixes**:

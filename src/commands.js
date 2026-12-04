@@ -1,4 +1,5 @@
 import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
+import { exportTelemetryReport } from './export.js'
 import { calculateStepsCost, extractRuntimeCostsByKey } from './pricing.js'
 import { aggregateSessionTelemetry } from './telemetry.js'
 
@@ -39,8 +40,13 @@ function renderStatus(controller, sessionId) {
   if (s?.lastBilledInput > 0) {
     const ch = s.contextHealth
     const cliffNote = ch?.approachingCliff ? ` (approaching ${Math.round(ch.tierCliffTokens / 1000)}K price cliff; run /orchestrator slim)` : ''
-    lines.push(`- Context: ~${Math.round(s.lastBilledInput / 1000)}K${cliffNote}`)
+    const coolNote = ch?.suggestSlimOnCooling ? ` (cache cooled ${Math.round((ch.coolingIdleSec || 0) / 60)}m; run /orchestrator slim)` : ''
+    lines.push(`- Context: ~${Math.round(s.lastBilledInput / 1000)}K${cliffNote}${coolNote}`)
   }
+  if (eff.sessionBudgetUsd > 0 || eff.sessionBudgetPlannerSteps > 0) {
+    lines.push(`- Soft budget: ${eff.sessionBudgetUsd > 0 ? `$${eff.sessionBudgetUsd}` : 'unlimited USD'} / ${eff.sessionBudgetPlannerSteps > 0 ? `${eff.sessionBudgetPlannerSteps} planner steps` : 'unlimited steps'}`)
+  }
+  if (s?.suggestedVerifyCommand?.command) lines.push(`- Suggested verify: \`${s.suggestedVerifyCommand.command}\` (${s.suggestedVerifyCommand.source})`)
   if (workers.length > 0) lines.push(`- Workers: ${runningWorkers} running / ${workers.length} total`)
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
@@ -70,6 +76,9 @@ function renderHelp() {
     '  final-review <smart|always|off>   Control final review when Executor finishes',
     '  compact <120k|off>                 Compact on Executor before Planner when context >= threshold',
     '  slim                               Immediately slim long chat history via cheap Executor',
+    '  brief                              Generate a de-noised clean-slate handoff brief',
+    '  export [json|csv]                  Export session telemetry & cost audit report',
+    '  budget <usd|off> [plannerSteps]    Set soft per-session USD / Planner-step budget caps',
     '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
     '  handback                           Return control to Planner now',
@@ -193,14 +202,23 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'plan' || sub === 'auto') {
+    const preSnap = controller.getSnapshot(sessionId)
+    const wasDirect = preSnap?.session?.phase === 'direct'
+    const ctxTokens = preSnap?.session?.lastBilledInput || 0
     const res = controller.setDirectMode(sessionId, false, agent)
     if (!res.ok) return { kind: 'error', text: res.error }
+    let slimNote = ''
+    if (wasDirect && ctxTokens >= 100000 && typeof controller.compactSessionNow === 'function' && controller.getHostCapabilities?.()?.compaction) {
+      const cmp = await controller.compactSessionNow(sessionId, agent, { reason: 'direct_exit', targetRoute: store.getEffective(sessionId).planner })
+      if (cmp?.compacted) slimNote = ' (auto-slimmed high context before returning to Planner)'
+      else if (cmp?.queued) slimNote = ' (queued auto-slim before Planner)'
+    }
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
     return {
       kind: 'success',
-      text: `Returned to Orchestrated mode (Planning on ${formatRoute(eff.planner)}).`,
+      text: `Returned to Orchestrated mode (Planning on ${formatRoute(eff.planner)})${slimNote}.`,
     }
   }
 
@@ -459,6 +477,60 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return {
       kind: 'success',
       text: savedK > 0 ? `Slimmed ~${savedK}K tokens via cheap Executor.` : 'Slimmed session history via cheap Executor.',
+    }
+  }
+
+  if (sub === 'brief') {
+    if (typeof controller.generateCleanSlateBrief !== 'function') {
+      return { kind: 'error', text: 'Clean-slate brief is unavailable.' }
+    }
+    const agg = telemetry ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession }) : null
+    const res = controller.generateCleanSlateBrief(sessionId, agg?.summary || null)
+    if (!res?.ok) return { kind: 'error', text: res?.error || 'Failed to generate brief.' }
+    return { kind: 'success', text: res.brief }
+  }
+
+  if (sub === 'export') {
+    const fmt = (tokens[1] || 'json').toLowerCase() === 'csv' ? 'csv' : 'json'
+    const agg = telemetry ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession }) : { steps: [], summary: null }
+    const rep = exportTelemetryReport({
+      format: fmt,
+      scope: 'session',
+      sessionId,
+      sessionDetail: {
+        sessionId,
+        billingMode: store.getEffective(sessionId)?.billingMode || 'auto',
+        steps: agg.steps || [],
+        summary: agg.summary || null,
+      },
+    })
+    return { kind: 'success', text: `${rep.filename}\n\n${rep.content.slice(0, 4000)}${rep.content.length > 4000 ? '\n...(truncated)' : ''}` }
+  }
+
+  if (sub === 'budget') {
+    const rawUsd = (tokens[1] || '').toLowerCase()
+    if (!rawUsd) return { kind: 'error', text: 'Usage: /orchestrator budget <usd|off> [plannerSteps]' }
+    if (rawUsd === 'off' || rawUsd === '0') {
+      store.updateSession(sessionId, { sessionBudgetUsd: 0, sessionBudgetPlannerSteps: 0 })
+      const flushErr = await flushPersist()
+      if (flushErr) return { kind: 'error', text: flushErr }
+      return { kind: 'success', text: 'Session budget caps turned off.' }
+    }
+    const usdVal = Number(rawUsd)
+    if (!Number.isFinite(usdVal) || usdVal < 0) return { kind: 'error', text: 'Budget USD must be a non-negative number or "off".' }
+    const patch = { sessionBudgetUsd: usdVal }
+    if (tokens[2] !== undefined) {
+      const stepsVal = Number(tokens[2])
+      if (!Number.isFinite(stepsVal) || stepsVal < 0) return { kind: 'error', text: 'Planner step budget must be a non-negative integer.' }
+      patch.sessionBudgetPlannerSteps = Math.trunc(stepsVal)
+    }
+    store.updateSession(sessionId, patch)
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    const eff = store.getEffective(sessionId)
+    return {
+      kind: 'success',
+      text: `Session budget updated: $${eff.sessionBudgetUsd} USD${eff.sessionBudgetPlannerSteps > 0 ? `, ${eff.sessionBudgetPlannerSteps} Planner steps` : ''}.`,
     }
   }
 

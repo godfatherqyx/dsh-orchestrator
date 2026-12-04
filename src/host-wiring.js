@@ -81,6 +81,7 @@ export function buildToolDefinitions({ controller }) {
           workerName: { type: 'string' },
           resumed: { type: 'boolean' },
           fallbackReason: { type: 'string' },
+          advisory: { type: 'string' },
           error: { type: 'string' },
         },
       },
@@ -91,6 +92,7 @@ export function buildToolDefinitions({ controller }) {
         if (Array.isArray(res.replanIf) && res.replanIf.length > 0) extras.push(`Re-plan if: ${res.replanIf.join('; ')}`)
         if (res.review && res.review !== 'auto') extras.push(`Review: ${res.review}`)
         if (res.fallbackReason) extras.push(`Note: ${res.fallbackReason}`)
+        if (res.advisory) extras.push(`Advisory: ${res.advisory}`)
         const extraText = extras.length > 0 ? `\n${extras.join('\n')}` : ''
         let text
         if (!res.handedOff) {
@@ -319,7 +321,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, define
         definitionId: 'dsh-orchestrator',
         name: 'orchestrator',
         description: 'Configure and control two-tier Planner ↔ Executor model orchestration',
-        input: { hint: '[status|on|off|mode <auto|inline|isolated>|stop-worker <id>|exec [once]|plan|pair <p> <e>|usage|handback|reset|models]' },
+        input: { hint: '[status|on|off|mode <auto|inline|isolated>|stop-worker <id>|exec [once]|plan|pair <p> <e>|usage|slim|brief|export [json|csv]|budget <usd|off>|handback|reset|models]' },
         handler: ({ agent, rawInput }) => handleOrchestratorCommand({
           agent,
           rawInput,

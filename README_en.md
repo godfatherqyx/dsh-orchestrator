@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.7.0-f59e0b?style=flat-square" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -166,6 +166,9 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator final-review <smart\|always\|off>` | Set final review policy (alias `final`; uses dedicated Reviewer if set) |
 | `/orchestrator compact <120k\|off>` | Set Executor pre-return compaction threshold before Planner / Reviewer (`20k` min non-zero floor) |
 | `/orchestrator slim` | Immediately slim long chat history via the cheap Executor to cut future turn costs |
+| `/orchestrator brief` | Generate a de-noised clean-slate handoff brief when a turn stalls or reworks repeatedly |
+| `/orchestrator export [json\|csv]` | Export session telemetry and cost audit report in JSON or CSV |
+| `/orchestrator budget <usd\|off> [steps]` | Set soft per-session USD and Planner-step budget caps |
 | `/orchestrator failover <N\|off>` | Auto-failover to Planner after N consecutive Executor tool errors |
 | `/orchestrator approve <on\|off>` | Toggle user approval prompt before handing off to Executor |
 | `/orchestrator handback` | Manually hand control back to the Planner |
@@ -188,7 +191,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.7.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Zero-friction cost guardrails (80% tier-cliff auto-slimming, `>=100K` auto-isolation, pre-switch auto-slimming + cold-prefill guard, `/orchestrator slim`), `workspaceRoot` & `turnModifiedFiles` out-of-bounds fixes, per-segment Planner savings, and beginner intent UX |
+| `v0.8.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Append-only telemetry WAL & restart Worker reconciliation, `direct_exit` pre-slim & KV-cache cooling tips, plan-coverage & test-integrity audits, clean-slate briefs (`/orchestrator brief`), orchestration tax & cost/passed-turn, subscription/free billing perspective, soft budgets (`/orchestrator budget`), empirical pair track records, JSON/CSV export (`/orchestrator export`), and modular `client-src/` |
+| `v0.7.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Zero-friction cost guardrails (80% tier-cliff auto-slimming, `>=100K` auto-isolation, pre-switch auto-slimming + cold-prefill guard, `/orchestrator slim`), `workspaceRoot` & `turnModifiedFiles` out-of-bounds fixes, per-segment Planner savings, and beginner intent UX |
 | `v0.6.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Host-contract fixes (`prompt`, `origin: 'subagent'`, `tools/post-execute` exit codes, `assistant/attempt`), allow-list read-only guard, `__proto__` & serialized persistence hardening, round-trip break-even, and cross-OS CI |
 | `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Hotfix Cordis v4 `static inject` array syntax fixing `/api/orchestrator/*` HTTP 404; includes all `v0.5.0` Isolated Worker & UI upgrades |
 | `v0.5.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Isolated Worker execution (`spawn` + `sendMessage` resume + parallel overlap guard), parent-child telemetry merging, out-of-bounds review & simplified UI |

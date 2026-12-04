@@ -13,7 +13,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 - Actual token usage and `byRoleModel` breakdown are measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same-trajectory token/output volume, steady-state cache ratio applied to switch steps, 98% cap / 90% fallback, evaluated against the session's current `planner` route) and does not account for step-count inflation or reduction across models. Direct-mode `single` steps are excluded from orchestrated savings.
 - **No tool-exit silent logic catch without tests**: `smart` final review catches missed/failed `verifyCommand` and `>= 3` unverified file writes, but 1–2 small edits without a `verifyCommand` still rely on Executor accuracy unless `review: "required"` or `finalReview: "always"` is set.
 - Unpriced models count as **$0**; a warning is shown but savings can still be misleading. Set custom rates for any non-standard model.
-- The break-even badge uses fixed illustrative parameters (95% hit, 5% uncached, 600 output at 100K context, 0.6/0.4 ratio weights). It is not a forecast of your workload.
+- The break-even badge uses measured session/global cache hit rates, output tokens, and first-pass rates when available, falling back to illustrative defaults (95% hit, 600 output at 100K context) when telemetry is sparse. It remains an estimate of future steps.
 - Pricing table entries are a convenience snapshot without a guaranteed refresh date.
 - See [DETAIL.md](DETAIL.md#cost-model-and-assumptions-read-before-trusting-the-numbers) for the full model.
 
@@ -21,8 +21,8 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 
 - Global/session settings and history are JSON files with atomic writes, serialized per-session RPC mutations, corrupt-file `.corrupt-<ts>` backups, future-version write protection, and caps (200 sessions / 50 history entries). Failed persistence writes propagate errors to RPC callers and roll back the in-memory mutation instead of silently succeeding.
 - Single-session RPCs (`getState(sessionId)`, `getTelemetry(sessionId)`, `updateSession`, `resetSession`, `forceHandback`, `stopWorker`) validate session IDs against prototype pollution, return only the requested session's state, and filter global lists/impact via `ctx.remoteAccess.allows({ kind: 'session', id })` when present. Global/pricing mutations assume a trusted local single-user DSH desktop host when no `remoteAccess` policy is attached.
-- Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review, final-review round count, and active **Isolated Worker** registry) are **not** persisted across restarts. On startup a persisted `executing` or `reviewing` phase is reset to `planning` with an audit entry, and previously running workers are no longer tracked in the UI registry.
-- Telemetry saving is debounced (~250ms) and flushed on shutdown. A hard crash can lose the last few steps of telemetry.
+- Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review, final-review round count) are **not** persisted across restarts; persisted `executing` or `reviewing` phases reset to `planning` with an audit entry. Running **Isolated Workers** (`activeWorkers`) ARE persisted and reconciled on startup against `ctx.subagents` (reattaching live workers or marking lost ones `interrupted_restart`).
+- Step telemetry appends immediately to an append-only JSONL WAL (`telemetry.json.wal.jsonl`) before the debounced (~250ms) `telemetry.json` snapshot compaction, so a sudden process exit replays un-compacted steps on next startup instead of losing them.
 
 ## Model routing
 

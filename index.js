@@ -104,6 +104,14 @@ export default class OrchestratorService extends Service {
   async compactSession(sessionId) {
     return this.remote.compactSession(sessionId)
   }
+
+  async generateBrief(sessionId) {
+    return this.remote.generateBrief(sessionId)
+  }
+
+  async exportReport(format, sessionId) {
+    return this.remote.exportReport(format, sessionId)
+  }
 }
 
 const REMOTE_METHODS = '@deepseek-ai/dsh-typert-protocol/remote-methods'
@@ -122,6 +130,8 @@ Object.defineProperty(OrchestratorService.prototype, REMOTE_METHODS, {
       direct('updatePricingOverride'),
       direct('stopWorker'),
       direct('compactSession'),
+      direct('generateBrief'),
+      direct('exportReport'),
     ]),
   }),
   enumerable: false,

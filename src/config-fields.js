@@ -33,6 +33,15 @@ export function normalizeExecutionMode(value, fallback = 'auto') {
   return fallback
 }
 
+/** Normalize billingMode ('auto' | 'api' | 'token-plan' | 'free'). */
+export function normalizeBillingMode(value, fallback = 'auto') {
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase()
+    if (v === 'auto' || v === 'api' || v === 'token-plan' || v === 'free') return v
+  }
+  return fallback
+}
+
 /**
  * Policy fields persisted in global config and overridable per session.
  * `kind` drives normalization in storage.js; `min`/`max`/`minNonZero`/`enum` drive schema, storage, and docs checks.
@@ -49,6 +58,9 @@ export const POLICY_FIELDS = Object.freeze([
   { key: 'maxHandoffsPerTurn', kind: 'int', defaultValue: 20, min: 1, max: 50, sessionOverridable: true, doc: 'Circuit breaker: max Planner→Executor handoffs per turn.' },
   { key: 'compactBeforePlannerTokens', kind: 'compact', defaultValue: 120000, min: 0, minNonZero: 20000, max: 500000, sessionOverridable: true, doc: 'Pre-return compact threshold on Executor before returning to Planner; 0 = off, non-zero values clamp to 20,000–500,000.' },
   { key: 'failoverConsecutiveErrors', kind: 'int', defaultValue: 3, min: 0, max: 10, sessionOverridable: true, doc: 'Auto-handback after N consecutive Executor tool errors; 0 = off.' },
+  { key: 'billingMode', kind: 'billingMode', enum: ['auto', 'api', 'token-plan', 'free'], defaultValue: 'auto', sessionOverridable: true, doc: 'Billing perspective for cost panels: auto (detect free/token-plan), api, token-plan, or free.' },
+  { key: 'sessionBudgetUsd', kind: 'number', defaultValue: 0, min: 0, max: 10000, sessionOverridable: true, doc: 'Soft per-session USD budget cap (0 = off; warns at 80%, alerts at 100%).' },
+  { key: 'sessionBudgetPlannerSteps', kind: 'int', defaultValue: 0, min: 0, max: 5000, sessionOverridable: true, doc: 'Soft per-session Planner step budget cap for subscription/quota users (0 = off).' },
 ])
 
 /** Host-only fields: they live in schemastery config but are not persisted policies. */
@@ -86,6 +98,13 @@ export function normalizePolicyValue(field, value, fallback = field?.defaultValu
     if (typeof field.max === 'number' && n > field.max) return field.max
     return n
   }
+  if (field.kind === 'number') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+    let n = value
+    if (typeof field.min === 'number' && n < field.min) n = field.min
+    if (typeof field.max === 'number' && n > field.max) n = field.max
+    return Math.round(n * 10000) / 10000
+  }
   if (field.kind === 'compact') {
     if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
     const n = Math.trunc(value)
@@ -98,6 +117,9 @@ export function normalizePolicyValue(field, value, fallback = field?.defaultValu
   }
   if (field.kind === 'executionMode') {
     return normalizeExecutionMode(value, fallback)
+  }
+  if (field.kind === 'billingMode') {
+    return normalizeBillingMode(value, fallback)
   }
   if (field.kind === 'finalReview') {
     return normalizeFinalReview(value, fallback)
@@ -118,7 +140,7 @@ export function buildSchemasteryShape(Schema) {
   for (const field of POLICY_FIELDS) {
     if (field.kind === 'boolean') {
       shape[field.key] = Schema.boolean().default(Boolean(field.defaultValue)).description(field.doc)
-    } else if (field.kind === 'int' || field.kind === 'compact') {
+    } else if (field.kind === 'int' || field.kind === 'number' || field.kind === 'compact') {
       let s = Schema.number().default(field.defaultValue)
       if (typeof field.min === 'number') s = s.min(field.min)
       if (typeof field.max === 'number') s = s.max(field.max)

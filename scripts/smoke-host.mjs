@@ -42,6 +42,8 @@ async function main() {
     'updatePricingOverride',
     'stopWorker',
     'compactSession',
+    'generateBrief',
+    'exportReport',
   ]
   for (const m of expectedRpcs) {
     assert.ok(idx.includes(`direct('${m}')`), `REMOTE_METHODS missing ${m}`)
@@ -220,9 +222,17 @@ async function main() {
     const cmpSmoke = await remote.compactSession('parent-smoke')
     assert.equal(cmpSmoke.ok, false) // no live agent attached to parent-smoke in smoke harness
 
+    const briefSmoke = await remote.generateBrief('parent-smoke')
+    assert.equal(briefSmoke.ok, true)
+    assert.match(briefSmoke.brief, /Clean-Slate Handoff Brief/)
+
+    const exportSmoke = await remote.exportReport('csv', 'parent-smoke')
+    assert.equal(exportSmoke.ok, true)
+    assert.match(exportSmoke.content, /ts,turn,step,role/)
+
     await store.flush()
     await telemetry.flush()
-    console.log(`smoke-host: OK (v${pkg.version}, 10 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry)`)
+    console.log(`smoke-host: OK (v${pkg.version}, 12 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry, brief & export)`)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

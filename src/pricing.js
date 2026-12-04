@@ -640,11 +640,23 @@ export function estimateSwitchColdCost(currentPlannerRoute, newPlannerRoute, con
 }
 
 /**
+ * Detect billing perspective (`'api' | 'token-plan' | 'free'`) for a model route.
+ */
+export function detectBillingMode(provider, model, pricing = null, configuredMode = 'auto') {
+  const mode = typeof configuredMode === 'string' ? configuredMode.trim().toLowerCase() : 'auto'
+  if (mode === 'api' || mode === 'token-plan' || mode === 'free') return mode
+  if (pricing?.isFree) return 'free'
+  if (/(?:^|[-_/])free(?:$|[-_/])/i.test(String(model || ''))) return 'free'
+  if (/token[-_]?plan|subscription|coding[-_]?plan|pro[-_]?plan/i.test(String(provider || ''))) return 'token-plan'
+  return 'api'
+}
+
+/**
  * Quantify Orchestrator ROI for a session's recorded steps (or an array of per-session
  * step lists so independent worker caches are never interleaved) by comparing actual cost
  * against a cold-start-adjusted counterfactual Planner-only run.
  */
-export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overrides = {}, runtimeCostsByKey = {}) {
+export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overrides = {}, runtimeCostsByKey = {}, _options = {}) {
   const sessionGroups = (Array.isArray(stepsOrGroups) && stepsOrGroups.length > 0 && Array.isArray(stepsOrGroups[0]))
     ? stepsOrGroups.map((g) => (Array.isArray(g) ? g : []))
     : [Array.isArray(stepsOrGroups) ? stepsOrGroups : []]
@@ -681,6 +693,8 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
       savedUsd: null,
       savedPct: null,
       switchTaxUsd: null,
+      orchestrationTaxUsd: null,
+      orchestrationTaxBreakdown: null,
       steadyHitAssumed: null,
       steadyHitEstimated: null,
       byRole: actual.byRole,
@@ -731,8 +745,11 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
 
   let plannerOnlyUsd = 0
   let switchTaxUsd = 0
+  let reworkUsd = 0
   for (const group of sessionGroups) {
     const gOrch = group.filter((s) => s?.role !== 'single')
+    const turnSawExecThenPlanner = new Map()
+    const turnInRework = new Map()
     for (let i = 0; i < gOrch.length; i += 1) {
       const s = gOrch[i]
       const prev = i > 0 ? gOrch[i - 1] : null
@@ -744,6 +761,18 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
       const hasBothKeys = Boolean(curRouteKey && prevRouteKey)
       const isSwitch = i > 0 && (hasBothKeys ? curRouteKey !== prevRouteKey : Boolean(s?.role && prev?.role && s.role !== prev.role))
       const stepPlannerPricing = resolveCounterfactualPlannerPricing(s)
+      const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
+      const actualStepUsd = calculateStepCost(s, actualStepPricing)
+
+      const turnKey = s?.turn ?? 0
+      if (s?.role === 'executor') {
+        if (turnSawExecThenPlanner.get(turnKey)) turnInRework.set(turnKey, true)
+        if (turnInRework.get(turnKey)) reworkUsd += actualStepUsd
+      } else if (s?.role === 'planner' || s?.role === 'reviewer') {
+        if (prev && prev.role === 'executor' && (prev?.turn ?? 0) === turnKey) {
+          turnSawExecThenPlanner.set(turnKey, true)
+        }
+      }
 
       const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
       const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
@@ -761,8 +790,6 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
         }
         plannerOnlyUsd += calculateStepCost(cfStep, stepPlannerPricing)
 
-        const actualStepPricing = resolveModelPricing(prov, mod, overrides, runtimeCostsByKey[curModelKey] || null)
-        const actualStepUsd = calculateStepCost(s, actualStepPricing)
         const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
         switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
       } else {
@@ -771,6 +798,14 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
     }
   }
 
+  const reviewerUsd = orchActual.byRole?.reviewer || 0
+  const orchestrationTaxUsd = switchTaxUsd + reviewerUsd + reworkUsd
+  const orchestrationTaxBreakdown = {
+    total: orchestrationTaxUsd,
+    switchTaxUsd,
+    reviewerUsd,
+    reworkUsd,
+  }
   const savedUsd = plannerOnlyUsd - orchActual.totalUsd
   const savedPct = plannerOnlyUsd > 0 ? savedUsd / plannerOnlyUsd : null
   return {
@@ -780,6 +815,8 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
     savedUsd,
     savedPct,
     switchTaxUsd,
+    orchestrationTaxUsd,
+    orchestrationTaxBreakdown,
     steadyHitAssumed: steadyHit,
     steadyHitEstimated,
     byRole: actual.byRole,
@@ -824,6 +861,19 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
   const pEff = String(plannerRoute?.reasoningEffort || '').trim()
   const eEff = String(executorRoute?.reasoningEffort || '').trim()
 
+  const steadyHit = (typeof options.steadyHitRate === 'number' && Number.isFinite(options.steadyHitRate))
+    ? Math.min(0.99, Math.max(0.2, options.steadyHitRate))
+    : 0.95
+  const avgOut = (typeof options.avgOutputTokens === 'number' && Number.isFinite(options.avgOutputTokens) && options.avgOutputTokens >= 50)
+    ? Math.round(options.avgOutputTokens)
+    : 600
+  const firstPassRate = (typeof options.firstPassRate === 'number' && Number.isFinite(options.firstPassRate) && options.firstPassRate > 0.1 && options.firstPassRate <= 1)
+    ? options.firstPassRate
+    : null
+  const empirical = Boolean(options.empirical)
+  const pPrice = resolveModelPricing(pProv, pModel, overrides, runtimeCostsByKey[pKey] || null)
+  const billingMode = detectBillingMode(pProv, pModel, pPrice, options.billingMode || 'auto')
+
   if (pKey === eKey && pEff && eEff && pEff !== eEff) {
     return {
       matched: true,
@@ -834,13 +884,17 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
       outputRatio: 1,
       blendedRatio: 1,
       breakEvenSteps: 1,
+      reworkAdjustedBreakEvenSteps: 1,
       coldReturnBreakEvenSteps: 1,
       contextTokens,
+      empirical,
+      steadyHitRateUsed: steadyHit,
+      avgOutputTokensUsed: avgOut,
+      billingMode,
       assumptions: { contextTokens, executorDeltaTokens: 0, warmReturnUsd: 0, coldReturnUsd: 0 },
     }
   }
 
-  const pPrice = resolveModelPricing(pProv, pModel, overrides, runtimeCostsByKey[pKey] || null)
   const ePrice = resolveModelPricing(eProv, eModel, overrides, runtimeCostsByKey[eKey] || null)
   if (!pPrice.matched || !ePrice.matched) return { matched: false }
 
@@ -861,16 +915,19 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
   const coldReturnUsd = ((ctx + executorDeltaTokens) * Math.max(numOr(pRate.input, 0), numOr(pRate.cacheWrite, 0))) / 1_000_000
 
   const steadyStep = {
-    cacheRead: Math.round(ctx * 0.95),
-    uncachedInput: Math.round(ctx * 0.05),
+    cacheRead: Math.round(ctx * steadyHit),
+    uncachedInput: Math.max(0, ctx - Math.round(ctx * steadyHit)),
     cacheWrite: 0,
     billedInput: ctx,
-    output: 600,
+    output: avgOut,
   }
   const perStepSavingUsd = calculateStepCost(steadyStep, pPrice) - calculateStepCost(steadyStep, ePrice)
   const breakEvenSteps = perStepSavingUsd > 0
     ? Math.max(1, Math.ceil((outboundColdUsd + warmReturnUsd) / perStepSavingUsd))
     : null
+  const reworkAdjustedBreakEvenSteps = (breakEvenSteps !== null && firstPassRate !== null && firstPassRate < 1)
+    ? Math.max(breakEvenSteps, Math.ceil(breakEvenSteps / Math.max(0.25, firstPassRate)))
+    : breakEvenSteps
   const coldReturnBreakEvenSteps = perStepSavingUsd > 0
     ? Math.max(1, Math.ceil((outboundColdUsd + coldReturnUsd) / perStepSavingUsd))
     : null
@@ -888,8 +945,13 @@ export function evaluatePairEconomics(plannerRoute, executorRoute, overrides = {
     outputRatio,
     blendedRatio,
     breakEvenSteps,
+    reworkAdjustedBreakEvenSteps,
     coldReturnBreakEvenSteps,
     contextTokens: ctx,
+    empirical,
+    steadyHitRateUsed: steadyHit,
+    avgOutputTokensUsed: avgOut,
+    billingMode,
     assumptions: {
       contextTokens: ctx,
       executorDeltaTokens,

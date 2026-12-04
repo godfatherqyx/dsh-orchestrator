@@ -909,6 +909,12 @@ export function buildReviewNotice(kind, info = {}) {
   const oobList = Array.isArray(info.outOfBoundsFiles) && info.outOfBoundsFiles.length > 0
     ? `\nOut-of-bounds edits outside targetFiles (${info.outOfBoundsFiles.length}): ${info.outOfBoundsFiles.slice(0, 8).join(', ')} — inspect carefully.`
     : ''
+  const missedList = Array.isArray(info.missedTargetFiles) && info.missedTargetFiles.length > 0
+    ? `\nUnmodified targetFiles (${info.missedTargetFiles.length}): ${info.missedTargetFiles.slice(0, 8).join(', ')} — verify whether intentionally skipped or missed.`
+    : ''
+  const testAlertList = Array.isArray(info.touchedTestFiles) && info.touchedTestFiles.length > 0
+    ? `\nTEST INTEGRITY ALERT — modified test files (${info.touchedTestFiles.length}): ${info.touchedTestFiles.slice(0, 8).join(', ')} — inspect diff carefully to ensure assertions were not weakened, skipped, or bypassed.`
+    : ''
 
   if (kind === 'scheduled_checkpoint') {
     const steps = info.steps ?? 0
@@ -922,10 +928,10 @@ export function buildReviewNotice(kind, info = {}) {
       const compactNote = info.compacted
         ? '\nNote: Context was compacted before review; inspect workspace files or git diff directly rather than relying solely on the summary.'
         : ''
-      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${modifiedList}${oobList}${verificationLine}`
+      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     } else {
       summary = 'Final plan review before closing turn'
-      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${modifiedList}${oobList}${verificationLine}`
+      text = `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     }
   } else if (kind === 'error_failover') {
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''

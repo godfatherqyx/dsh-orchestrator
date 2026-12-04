@@ -19,6 +19,9 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `maxHandoffsPerTurn` | `20` | 1–50 | yes | Circuit breaker for Planner/Reviewer → Executor handoffs per turn (dedicated Reviewer is also capped at 2 review rounds per turn). |
 | `compactBeforePlannerTokens` | `120000` | `0` (= off), or `20,000–500,000` (values `1–19,999` clamp to `20,000`) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
+| `billingMode` | `'auto'` | `auto` / `api` / `token-plan` / `free` | yes | Billing perspective for cost panels: `auto` (detect free/token-plan), `api`, `token-plan`, or `free`. |
+| `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (warns at 80%, alerts at 100%). |
+| `sessionBudgetPlannerSteps` | `0` | 0–5000 (`0` = off) | yes | Soft per-session Planner step budget cap for subscription/quota users. |
 
 ## Host-only config fields
 

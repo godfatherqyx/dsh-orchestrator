@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { calculateStepsCost } from './pricing.js'
@@ -476,6 +476,7 @@ export class TelemetryStore {
   constructor(options = {}) {
     const dir = options.storageDir || defaultStorageDir()
     this.filePath = options.filePath || join(dir, 'telemetry.json')
+    this.walPath = `${this.filePath}.wal.jsonl`
     this.maxSessions = options.maxSessions || DEFAULT_MAX_TELEMETRY_SESSIONS
     this.maxStepsPerSession = options.maxStepsPerSession || DEFAULT_MAX_STEPS_PER_SESSION
     this.logger = options.logger || null
@@ -486,12 +487,14 @@ export class TelemetryStore {
     this._saveTimer = null
     this.corruptBackupPath = null
     this.newerVersionDetected = false
+    this.walReplayedCount = 0
   }
 
   getHealth() {
     return {
       corruptBackupPath: this.corruptBackupPath,
       newerVersionDetected: this.newerVersionDetected,
+      walReplayedCount: this.walReplayedCount,
     }
   }
 
@@ -535,7 +538,74 @@ export class TelemetryStore {
       }
       this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     }
+    this.walReplayedCount = 0
+    await this._replayWal()
+    if (this.walReplayedCount > 0 && !this.newerVersionDetected) {
+      try {
+        await this._writeSnapshotAndClearWal(JSON.stringify(this.data))
+      } catch (err) {
+        this.logger?.warn?.(`[dsh-orchestrator] Failed to compact WAL after replay: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
     return this.data
+  }
+
+  _stepDedupKey(sessionId, entry) {
+    return `${sessionId}|${entry?.ts || 0}|${entry?.turn || 0}|${entry?.step || 0}|${entry?.provider || ''}|${entry?.model || ''}|${entry?.isAttempt ? 1 : 0}`
+  }
+
+  async _replayWal() {
+    let rawWal = ''
+    try {
+      rawWal = await readFile(this.walPath, 'utf8')
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return 0
+      this.logger?.warn?.(`[dsh-orchestrator] Failed to read telemetry WAL: ${err instanceof Error ? err.message : String(err)}`)
+      return 0
+    }
+    const existingKeys = new Set()
+    for (const [sid, rec] of Object.entries(this.data.sessions)) {
+      for (const st of (rec?.steps || [])) {
+        existingKeys.add(this._stepDedupKey(sid, st))
+      }
+    }
+    let replayed = 0
+    for (const line of rawWal.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let item
+      try {
+        item = JSON.parse(trimmed)
+      } catch {
+        continue
+      }
+      const sid = item?.sid
+      const entry = item?.entry
+      if (!isValidSessionId(sid) || !entry || typeof entry !== 'object') continue
+      const key = this._stepDedupKey(sid, entry)
+      if (existingKeys.has(key)) continue
+      existingKeys.add(key)
+      if (!Object.hasOwn(this.data.sessions, sid)) {
+        this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [] }
+      }
+      const rec = this.data.sessions[sid]
+      if (item.meta && typeof item.meta.parentSessionId === 'string' && item.meta.parentSessionId) {
+        rec.parentSessionId = item.meta.parentSessionId
+      }
+      if (item.meta && typeof item.meta.workerKind === 'string' && item.meta.workerKind) {
+        rec.workerKind = item.meta.workerKind
+      }
+      rec.steps.push(entry)
+      if (rec.steps.length > this.maxStepsPerSession) {
+        rec.steps.splice(0, rec.steps.length - this.maxStepsPerSession)
+      }
+      rec.updatedAt = Math.max(rec.updatedAt || 0, num(entry.ts) || Date.now())
+      this._summaryCache.delete(sid)
+      replayed += 1
+    }
+    if (replayed > 0) this._prune()
+    this.walReplayedCount = replayed
+    return replayed
   }
 
   recordSessionEvent(session, event, roleHint = 'single', routeHint = null, meta = null) {
@@ -596,8 +666,28 @@ export class TelemetryStore {
     rec.updatedAt = entry.ts
     this._summaryCache.delete(sessionId)
     this._prune(sessionId)
+    if (!this.newerVersionDetected) {
+      const walMeta = meta && (meta.parentSessionId || meta.workerKind)
+        ? {
+            ...(meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
+            ...(meta.workerKind ? { workerKind: meta.workerKind } : {}),
+          }
+        : undefined
+      const walLine = `${JSON.stringify({ sid: sessionId, entry, ...(walMeta ? { meta: walMeta } : {}) })}\n`
+      this._enqueueWalAppend(walLine)
+    }
     this.scheduleSave()
     return entry
+  }
+
+  _enqueueWalAppend(line) {
+    const p = this._writeQueue.catch(() => {}).then(async () => {
+      await mkdir(dirname(this.walPath), { recursive: true })
+      await appendFile(this.walPath, line, 'utf8')
+    })
+    this._writeQueue = p
+    p.catch(() => {})
+    return p
   }
 
   _getCachedSummary(sessionId, rec) {
@@ -685,7 +775,7 @@ export class TelemetryStore {
     this._saveTimer = setTimeout(() => {
       this._saveTimer = null
       const payload = JSON.stringify(this.data)
-      const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
+      const writePromise = this._writeQueue.catch(() => {}).then(() => this._writeSnapshotAndClearWal(payload))
       this._writeQueue = writePromise
       writePromise.catch(() => {})
     }, delayMs)
@@ -701,12 +791,19 @@ export class TelemetryStore {
       clearTimeout(this._saveTimer)
       this._saveTimer = null
       const payload = JSON.stringify(this.data)
-      const writePromise = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
+      const writePromise = this._writeQueue.catch(() => {}).then(() => this._writeSnapshotAndClearWal(payload))
       this._writeQueue = writePromise
       await writePromise
       return
     }
     await this._writeQueue
+  }
+
+  async _writeSnapshotAndClearWal(payload) {
+    await this._atomicWrite(payload)
+    await unlink(this.walPath).catch((err) => {
+      if (!err || err.code !== 'ENOENT') throw err
+    })
   }
 
   async _atomicWrite(payload) {

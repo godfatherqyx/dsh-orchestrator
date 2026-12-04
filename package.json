@@ -1,6 +1,6 @@
 {
   "name": "dsh-orchestrator",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "description": "Two-tier Planner ↔ Executor model orchestrator for DeepSeek Harness with thinking effort control, KV-cache preservation, and quantified savings.",
   "license": "MIT",
@@ -34,6 +34,7 @@
   "files": [
     "index.js",
     "client.js",
+    "client-src",
     "src",
     "icon.svg",
     "cordis.patch.yml",
@@ -51,8 +52,9 @@
     "dsh": ">=0.2.2-rc.2 <0.3.0-0"
   },
   "scripts": {
+    "build:client": "node scripts/build-client.mjs",
     "test": "node --test tests/*.mjs",
-    "check": "node scripts/check-syntax.mjs && node scripts/check-docs.mjs",
+    "check": "node scripts/build-client.mjs --check && node scripts/check-syntax.mjs && node scripts/check-docs.mjs",
     "smoke": "node scripts/smoke-host.mjs"
   },
   "peerDependencies": {

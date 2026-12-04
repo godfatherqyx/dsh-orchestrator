@@ -1,6 +1,15 @@
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { getLongContextTierThreshold } from './pricing.js'
 import {
+  analyzePlanCoverage,
+  buildCleanSlateBrief,
+  detectSuggestedVerifyCommand,
+  detectTouchedTestFiles,
+  evaluateContextCooling,
+  evaluateStallRisk,
+  evaluateWorkerSplitAdvice,
+} from './policy.js'
+import {
   HANDBACK_TOOL,
   HANDOFF_TOOL,
   MUTATING_TOOLS,
@@ -56,6 +65,36 @@ export class OrchestratorController {
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
+    this._verifyHintCache = new Map()
+  }
+
+  _syncPersistedWorkers(sessionId) {
+    const state = this.store.getSession(sessionId)
+    if (!state) return
+    state.activeWorkers = this.workers.exportRunningForParent(sessionId)
+    this.store.scheduleSave()
+  }
+
+  _getSuggestedVerifyForRoot(workspaceRoot) {
+    if (!workspaceRoot) return null
+    if (this._verifyHintCache.has(workspaceRoot)) return this._verifyHintCache.get(workspaceRoot)
+    const detected = detectSuggestedVerifyCommand(workspaceRoot)
+    this._verifyHintCache.set(workspaceRoot, detected)
+    if (this._verifyHintCache.size > 40) {
+      const firstKey = this._verifyHintCache.keys().next().value
+      if (firstKey) this._verifyHintCache.delete(firstKey)
+    }
+    return detected
+  }
+
+  generateCleanSlateBrief(sessionId, telemetrySummary = null) {
+    if (!sessionId) return { ok: false, error: 'sessionId is required.' }
+    const session = this.store.getSession(sessionId)
+    const effective = this.store.getEffective(sessionId)
+    const rt = this.runtime.get(sessionId) || null
+    const brief = buildCleanSlateBrief({ sessionId, session, runtime: rt, effective, telemetrySummary })
+    const stallRisk = evaluateStallRisk(rt, session)
+    return { ok: true, brief, stallRisk }
   }
 
   _runtimeFor(sessionId) {
@@ -295,6 +334,7 @@ export class OrchestratorController {
     if (settled.toolErrors > 0) {
       rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
     }
+    this._syncPersistedWorkers(sessionId)
     const execLabel = settled.executor || formatRoute(effective.executor)
     const planLabel = formatRoute(effective.planner)
     if (mapped.historyType === 'isolated_complete') {
@@ -346,8 +386,49 @@ export class OrchestratorController {
    */
   reconcileColdRestart() {
     let reconciled = 0
+    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
     for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
       if (!state) continue
+
+      if (Array.isArray(state.activeWorkers) && state.activeWorkers.length > 0) {
+        const remainingActive = []
+        for (const pw of state.activeWorkers) {
+          let hostStatus = null
+          try {
+            if (subagents && typeof subagents.getStatus === 'function') {
+              hostStatus = subagents.getStatus(pw.workerId)
+            } else if (subagents && typeof subagents.list === 'function') {
+              const list = subagents.list()
+              if (Array.isArray(list)) hostStatus = list.find((item) => (item?.childId || item?.id || item?.sessionId) === pw.workerId) || null
+            }
+          } catch {
+            hostStatus = null
+          }
+          const isAlive = Boolean(hostStatus && (hostStatus.status === 'running' || hostStatus.running === true || hostStatus.active === true))
+          if (isAlive) {
+            this.workers.restorePersisted(sessionId, pw, 'running')
+            remainingActive.push(pw)
+            this.store.pushHistory(sessionId, {
+              type: 'worker_reattached',
+              fromModel: pw.executor || '(executor)',
+              toModel: '(planner)',
+              summary: `Reattached running Worker ${pw.workerId.slice(0, 12)}: ${pw.summary || 'isolated task'}`,
+            })
+          } else {
+            this.workers.restorePersisted(sessionId, pw, 'interrupted_restart')
+            this.store.pushHistory(sessionId, {
+              type: 'cold_restart',
+              fromModel: pw.executor || '(executor)',
+              toModel: '(planner)',
+              summary: `Worker ${pw.workerId.slice(0, 12)} interrupted by host restart: ${pw.summary || 'isolated task'}`,
+            })
+          }
+          reconciled += 1
+        }
+        state.activeWorkers = remainingActive
+        state.updatedAt = Date.now()
+      }
+
       if (state.phase === 'direct') {
         if (state.directOnce) {
           state.phase = 'planning'
@@ -382,17 +463,29 @@ export class OrchestratorController {
     const rt = sessionId ? this.runtime.get(sessionId) : undefined
     const caps = this.getHostCapabilities()
     const modifiedFiles = rt?.modifiedFiles ? [...rt.modifiedFiles] : []
+    const tgtFiles = rt?.targetFiles?.length ? rt.targetFiles : (rt?.isolatedWorkerTargetFiles || [])
+    const combinedModFiles = [...new Set([...modifiedFiles, ...(rt?.isolatedWorkerModifiedFiles || [])])]
+    const coverage = analyzePlanCoverage(tgtFiles, combinedModFiles, rt?.workspaceRoot || '')
+    const testAudit = detectTouchedTestFiles(combinedModFiles, tgtFiles, rt?.workspaceRoot || '')
     const outOfBoundsFiles = computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [], rt?.workspaceRoot || '')
     const billedInput = rt?.lastBilledInput || 0
     const tierCliff = effective?.planner?.model
       ? getLongContextTierThreshold(effective.planner.provider, effective.planner.model, this.store.getPricingOverrides())
       : null
-    const plannerAgeSec = rt?.lastPlannerStepTs ? Math.max(0, Math.round((Date.now() - rt.lastPlannerStepTs) / 1000)) : null
+    const cooling = evaluateContextCooling({
+      billedInput,
+      lastPlannerStepTs: rt?.lastPlannerStepTs || 0,
+    })
+    const stallRisk = evaluateStallRisk(rt, session)
+    const suggestedVerify = this._getSuggestedVerifyForRoot(rt?.workspaceRoot || '')
     const contextHealth = session
       ? {
           billedInput,
-          plannerWarm: Boolean(rt?.lastPlannerStepTs && (Date.now() - rt.lastPlannerStepTs) < 300000),
-          plannerAgeSec,
+          plannerWarm: Boolean(rt?.lastPlannerStepTs && !cooling.cooled),
+          plannerAgeSec: cooling.idleSec,
+          cooled: cooling.cooled,
+          coolingIdleSec: cooling.idleSec,
+          suggestSlimOnCooling: cooling.suggestSlim,
           tierCliffTokens: tierCliff || null,
           approachingCliff: Boolean(tierCliff && billedInput >= tierCliff * 0.75),
           recommendSlim: Boolean(billedInput >= 120000),
@@ -415,6 +508,11 @@ export class OrchestratorController {
             lastExecutorError: rt?.lastExecutorError || null,
             modifiedFiles,
             outOfBoundsFiles,
+            missedTargetFiles: coverage.missedTargetFiles,
+            touchedTestFiles: testAudit.touchedTestFiles,
+            undeclaredTestFiles: testAudit.undeclaredTestFiles,
+            stallRisk,
+            suggestedVerifyCommand: suggestedVerify,
             lastBilledInput: billedInput,
             contextHealth,
             workers: this.workers.listForParent(sessionId),
@@ -1283,6 +1381,8 @@ export class OrchestratorController {
       && verifyClean
     if (cleanFirstPass) {
       state.firstPassTurns = (state.firstPassTurns || 0) + 1
+    } else {
+      state.reworkTurns = (state.reworkTurns || 0) + 1
     }
     rt.turnOutcomeRecorded = true
     rt.hadExecutedInTurn = false
@@ -1379,7 +1479,9 @@ export class OrchestratorController {
       this.store.scheduleSave()
       const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
       const tgtFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
-      const oobFiles = computeOutOfBoundsFiles(modFiles, tgtFiles, rt.workspaceRoot)
+      const coverage = analyzePlanCoverage(tgtFiles, modFiles, rt.workspaceRoot)
+      const testAudit = detectTouchedTestFiles(modFiles, tgtFiles, rt.workspaceRoot)
+      const oobFiles = coverage.outOfBoundsFiles
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(fromExecRoute),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
@@ -1389,6 +1491,8 @@ export class OrchestratorController {
         verification: rt.verifyEvidence,
         modifiedFiles: modFiles,
         outOfBoundsFiles: oobFiles,
+        missedTargetFiles: coverage.missedTargetFiles,
+        touchedTestFiles: testAudit.touchedTestFiles,
       }))
       return true
     }
@@ -2019,6 +2123,7 @@ export class OrchestratorController {
             ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
             ...(normVerify ? { verifyCommand: normVerify } : {}),
           })
+          this._syncPersistedWorkers(sessionId)
           state.activePlan = enrichedPlan
           state.activePlanSummary = summary
           state.handoffsInTurn += 1
@@ -2114,6 +2219,7 @@ export class OrchestratorController {
           targetFiles: normFiles,
           verifyCommand: normVerify,
         })
+        this._syncPersistedWorkers(sessionId)
         if (receipt?.result && typeof receipt.result.then === 'function') {
           Promise.resolve(receipt.result).then((res) => {
             const stopReason = res?.stopReason ?? 'completed'
@@ -2148,6 +2254,17 @@ export class OrchestratorController {
         })
         this.store.scheduleSave()
 
+        const splitAdvice = evaluateWorkerSplitAdvice({
+          targetFiles: normFiles,
+          mode: 'isolated',
+          maxParallelWorkers: effective.maxParallelWorkers || 3,
+        })
+        const suggestedVerify = !normVerify ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
+        const advisoryParts = []
+        if (splitAdvice) advisoryParts.push(splitAdvice)
+        if (suggestedVerify?.command) advisoryParts.push(`No verifyCommand provided; suggested for this repo: \`${suggestedVerify.command}\`.`)
+        const advisory = advisoryParts.join(' ')
+
         return {
           handedOff: true,
           mode: 'isolated',
@@ -2158,6 +2275,7 @@ export class OrchestratorController {
           ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
           ...(normVerify ? { verifyCommand: normVerify } : {}),
           ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
+          ...(advisory ? { advisory } : {}),
         }
       }
       fallbackReason = 'Isolated Worker unavailable (host subagents/spawn not ready); executed inline.'
@@ -2228,6 +2346,11 @@ export class OrchestratorController {
 
     this.store.scheduleSave()
 
+    const suggestedVerify = !normVerify ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
+    const advisory = suggestedVerify?.command
+      ? `No verifyCommand provided; suggested for this repo: \`${suggestedVerify.command}\`.`
+      : ''
+
     return {
       handedOff: true,
       mode: 'inline',
@@ -2238,6 +2361,7 @@ export class OrchestratorController {
       ...(normReplan.length > 0 ? { replanIf: normReplan } : {}),
       ...(normReview !== 'auto' ? { review: normReview } : {}),
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(advisory ? { advisory } : {}),
     }
   }
 

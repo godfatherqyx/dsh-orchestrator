@@ -105,6 +105,20 @@ function normalizeHistoryEntry(raw) {
   }
 }
 
+function normalizePersistedWorker(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.workerId !== 'string' || !raw.workerId.trim()) return null
+  return {
+    workerId: raw.workerId.trim(),
+    name: typeof raw.name === 'string' ? capString(raw.name, 80) : raw.workerId.trim(),
+    summary: typeof raw.summary === 'string' ? capString(raw.summary, 240) : '',
+    executor: typeof raw.executor === 'string' ? capString(raw.executor, 120) : '',
+    targetFiles: Array.isArray(raw.targetFiles) ? raw.targetFiles.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 40) : [],
+    verifyCommand: typeof raw.verifyCommand === 'string' ? capString(raw.verifyCommand, 300) : '',
+    startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : Date.now(),
+    workspaceRoot: typeof raw.workspaceRoot === 'string' ? capString(raw.workspaceRoot, 300) : '',
+  }
+}
+
 /** Create a fresh default per-session state object. */
 export function createDefaultSessionState(now = Date.now()) {
   return {
@@ -117,10 +131,12 @@ export function createDefaultSessionState(now = Date.now()) {
     totalHandoffs: 0,
     completedTurns: 0,
     firstPassTurns: 0,
+    reworkTurns: 0,
     autoFailoverCount: 0,
     entered: false,
     updatedAt: now,
     history: [],
+    activeWorkers: [],
   }
 }
 
@@ -148,10 +164,14 @@ function normalizeSession(raw) {
   base.totalHandoffs = normalizePositiveInt(raw.totalHandoffs, 0, 0, 1000000)
   base.completedTurns = normalizePositiveInt(raw.completedTurns, 0, 0, 1000000)
   base.firstPassTurns = normalizePositiveInt(raw.firstPassTurns, 0, 0, 1000000)
+  base.reworkTurns = normalizePositiveInt(raw.reworkTurns, Math.max(0, base.completedTurns - base.firstPassTurns), 0, 1000000)
   base.autoFailoverCount = normalizePositiveInt(raw.autoFailoverCount, 0, 0, 1000000)
   base.entered = Boolean(raw.entered)
   if (Array.isArray(raw.history)) {
     base.history = raw.history.map(normalizeHistoryEntry).filter(Boolean).slice(-DEFAULT_MAX_HISTORY)
+  }
+  if (Array.isArray(raw.activeWorkers)) {
+    base.activeWorkers = raw.activeWorkers.map(normalizePersistedWorker).filter(Boolean).slice(0, 10)
   }
   return base
 }
@@ -587,12 +607,16 @@ export class OrchestratorStore {
         enforceReadOnlyInPlan: s.enforceReadOnlyInPlan,
         blockShellInPlan: s.blockShellInPlan,
         maxHandoffsPerTurn: s.maxHandoffsPerTurn,
+        billingMode: s.billingMode,
+        sessionBudgetUsd: s.sessionBudgetUsd,
+        sessionBudgetPlannerSteps: s.sessionBudgetPlannerSteps,
         activePlanSummary: s.activePlanSummary,
         executorStepsSinceReview: s.executorStepsSinceReview,
         handoffsInTurn: s.handoffsInTurn,
         totalHandoffs: s.totalHandoffs,
         completedTurns: s.completedTurns || 0,
         firstPassTurns: s.firstPassTurns || 0,
+        reworkTurns: s.reworkTurns || 0,
         autoFailoverCount: s.autoFailoverCount || 0,
         entered: s.entered,
         updatedAt: s.updatedAt,

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.7.0-f59e0b?style=flat-square" alt="Version 0.7.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.0-f59e0b?style=flat-square" alt="Version 0.8.0" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -166,6 +166,9 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator final-review <smart\|always\|off>` | 设置结束前终审策略（别名 `final`；若配置了 `reviewer` 则由其执行） |
 | `/orchestrator compact <120k\|off>` | 设置高上下文切回 Planner / Reviewer 前由 Executor 预压缩的阈值（非零最低 `20k`） |
 | `/orchestrator slim` | 立即用便宜的 Executor 整理当前长对话历史（减少后续重复计费） |
+| `/orchestrator brief` | 生成去噪后的干净交接简报（出现反复返工/卡顿时一键提纯开新会话） |
+| `/orchestrator export [json\|csv]` | 导出当前会话的明细账本与成本审计报表 |
+| `/orchestrator budget <usd\|off> [steps]` | 设置单会话软预算上限（USD 金额与 Planner 步数） |
 | `/orchestrator failover <N\|off>` | 设置 Executor 连续工具报错 N 次后自动熔断切回 Planner |
 | `/orchestrator approve <on\|off>` | 开启或关闭交接给 Executor 前的用户确认弹窗 |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
@@ -188,7 +191,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.7.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 无感省钱护栏（80% 长上下文阶梯崖前自动瘦身、`>=100K` 自动隔离执行、换 Planner 前自动先瘦身 + 防冷启动提示、一键瘦身 `/orchestrator slim`）、修复隔离 Worker `workspaceRoot`/续跑越界误报、按分段活跃 Planner 的省钱账本与小白直觉 3 键弹窗 |
+| `v0.8.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 遥测 JSONL WAL 防丢落盘与重启 Worker 对账、`direct_exit` 预瘦身与 KV 冷却提醒、计划漏改/测试篡改审计、卡顿提纯简报（`/orchestrator brief`）、编排税与单次通过成本、订阅制/免费档视角、软预算护栏（`/orchestrator budget`）、实测战绩榜、JSON/CSV 导出（`/orchestrator export`）与模块化 `client-src/` |
+| `v0.7.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 无感省钱护栏（80% 长上下文阶梯崖前自动瘦身、`>=100K` 自动隔离执行、换 Planner 前自动先瘦身 + 防冷启动提示、一键瘦身 `/orchestrator slim`）、修复隔离 Worker `workspaceRoot`/续跑越界误报、按分段活跃 Planner 的省钱账本与小白直觉 3 键弹窗 |
 | `v0.6.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 宿主契约修复（`prompt` / `origin: 'subagent'` / `tools/post-execute` 退出码 / `assistant/attempt`）、只读白名单守卫升级、`__proto__` 与并发持久化加固、往返回本模型与全平台 CI |
 | `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复 Cordis v4 `static inject` 格式导致 `/api/orchestrator/*` 404 的热修复；完整包含 `v0.5.0` 隔离 Worker 与极简 UI |
 | `v0.5.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 新增 Isolated Worker 隔离执行（`spawn` + 复用返工 + 并行文件冲突护栏）、父子遥测归并、越界改动终审与极简引导 UI |

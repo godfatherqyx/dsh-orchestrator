@@ -237,16 +237,37 @@ test('client.js registers and renders per-session right sidebar pane and header 
   session.lastBilledInput = 240000
   session.modifiedFiles = ['src/app.js']
   session.outOfBoundsFiles = ['src/app.js']
+  session.missedTargetFiles = ['src/missing.js']
+  session.touchedTestFiles = ['tests/app.test.mjs']
+  session.undeclaredTestFiles = ['tests/app.test.mjs']
+  session.suggestedVerifyCommand = { command: 'npm test', source: 'package.json' }
+  session.stallRisk = { stalled: true, reason: '2 rework rounds in current turn' }
+  session.budgetStatus = { hasBudget: true, budgetUsd: 5, actualUsd: 4.5, usdPct: 0.9, warning: true, exceeded: false, reason: 'USD budget at 90%' }
   session.contextHealth = {
     billedInput: 240000,
-    plannerWarm: true,
-    plannerAgeSec: 30,
+    plannerWarm: false,
+    plannerAgeSec: 420,
+    cooled: true,
+    coolingIdleSec: 420,
+    suggestSlimOnCooling: true,
     tierCliffTokens: 272000,
     approachingCliff: true,
     recommendSlim: true,
     canCompact: true,
     autoIsolatedActive: true,
   }
+  state.impact.orchestrationTaxUsd = 2.7
+  state.impact.costPerPassedTurn = 0.2
+  state.impact.pairTrackRecords = [{
+    pairKey: 'openai/gpt-x -> workbuddy/hy4flash',
+    sessionCount: 2,
+    completedTurns: 4,
+    firstPassRate: 0.75,
+    avgCacheHitRate: 0.91,
+    avgExecutorStepMs: 2100,
+    totalSavedUsd: 1.5,
+    sampleSufficient: true,
+  }]
   session.workers = [{
     workerId: 'w-1',
     summary: 'Wave 1 UI',
@@ -295,6 +316,12 @@ test('client.js registers and renders per-session right sidebar pane and header 
           if (method === 'orchestrator/updateSession') {
             return { ok: true, value: { ok: true, preSwitchCompacted: true, effective: session, session } }
           }
+          if (method === 'orchestrator/generateBrief') {
+            return { ok: true, value: { ok: true, brief: '# Clean-Slate Handoff Brief' } }
+          }
+          if (method === 'orchestrator/exportReport') {
+            return { ok: true, value: { ok: true, filename: 'report.csv', mimeType: 'text/csv', content: 'a,b' } }
+          }
           return { ok: true, value: {} }
         },
       },
@@ -341,6 +368,10 @@ test('client.js registers and renders per-session right sidebar pane and header 
   assert.match(paneJoined, /workers\.title/)
   assert.match(paneJoined, /workers\.stop/)
   assert.match(paneJoined, /workers\.outOfBounds/)
+  assert.match(paneJoined, /audit\.testIntegrity/)
+  assert.match(paneJoined, /audit\.missedTargets/)
+  assert.match(paneJoined, /budget\.warn/)
+  assert.match(paneJoined, /brief\.btn/)
   assert.match(paneJoined, /impact\.disclaimer/)
   assert.match(paneJoined, /openai\/gpt-x/)
   assert.match(paneJoined, /sessions\.verifyEvidence/)
@@ -381,4 +412,7 @@ test('client.js registers and renders per-session right sidebar pane and header 
   const slimBtn = findButtonByText(paneReg.Component({ sessionId: session.sessionId }), 'slim.btn')
   assert.ok(slimBtn && typeof slimBtn.props.onClick === 'function', 'SessionSidePane must render slim.btn when recommendSlim is true')
   await slimBtn.props.onClick()
+  const briefBtn = findButtonByText(paneReg.Component({ sessionId: session.sessionId }), 'brief.btn')
+  assert.ok(briefBtn && typeof briefBtn.props.onClick === 'function', 'SessionSidePane must render brief.btn')
+  await briefBtn.props.onClick()
 })

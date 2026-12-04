@@ -49,11 +49,11 @@ for (const doc of ['CONTRIBUTING.md', 'CHANGELOG.md', 'docs/CONFIG.md', 'docs/LI
 
 // 1c. RPC methods & slash commands documented
 const rpcMatches = [...indexJs.matchAll(/direct\('([a-zA-Z0-9_]+)'\)/g)].map((m) => m[1])
-if (rpcMatches.length !== 10) {
-  errors.push(`expected 10 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
+if (rpcMatches.length !== 12) {
+  errors.push(`expected 12 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
 }
 const detailDoc = read('docs/DETAIL.md')
-for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset', 'slim']) {
+for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset', 'slim', 'brief', 'export', 'budget']) {
   for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
     if (!text.includes(sub)) errors.push(`${label} is missing slash subcommand \`${sub}\``)
   }
@@ -71,15 +71,19 @@ for (const readme of ['README.md', 'README_en.md']) {
   }
 }
 
-// 3. locale meta
+// 3. locale meta & ui
 for (const locale of ['en', 'zh']) {
   const file = `locale/${locale}.json`
   if (!existsSync(join(ROOT, file))) { errors.push(`missing ${file}`); continue }
-  let meta
-  try { meta = JSON.parse(read(file)).meta } catch { errors.push(`${file} is not valid JSON`); continue }
+  let parsedLocale
+  try { parsedLocale = JSON.parse(read(file)) } catch { errors.push(`${file} is not valid JSON`); continue }
+  const meta = parsedLocale?.meta
   if (!meta || typeof meta.title !== 'string' || typeof meta.description !== 'string' || typeof meta.detail !== 'string') {
     errors.push(`${file} must expose meta.title / meta.description / meta.detail`)
     continue
+  }
+  if (!parsedLocale?.ui || typeof parsedLocale.ui !== 'object') {
+    errors.push(`${file} must expose ui object`)
   }
   if (!existsSync(join(ROOT, meta.detail))) errors.push(`${file} meta.detail points to missing file: ${meta.detail}`)
 }
