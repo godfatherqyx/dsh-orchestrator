@@ -28,6 +28,19 @@ test('policy: plan coverage, test integrity guard, cooling, stall, budget, split
   assert.equal(isTestFilePath('tests/app.test.mjs'), true)
   assert.equal(isTestFilePath('src/__tests__/foo.ts'), true)
   assert.equal(isTestFilePath('spec/bar.spec.js'), true)
+  // Go, Python, Java, Kotlin, C#, Ruby conventions + negative false-positive checks
+  assert.equal(isTestFilePath('pkg/auth/handler_test.go'), true)
+  assert.equal(isTestFilePath('test_auth.py'), true)
+  assert.equal(isTestFilePath('src/app/auth_test.py'), true)
+  assert.equal(isTestFilePath('src/main/java/OrderServiceTest.java'), true)
+  assert.equal(isTestFilePath('AuthTests.kt'), true)
+  assert.equal(isTestFilePath('BillingTests.cs'), true)
+  assert.equal(isTestFilePath('models/user_spec.rb'), true)
+  assert.equal(isTestFilePath('models/user_test.rb'), true)
+  assert.equal(isTestFilePath('src/attestation.js'), false)
+  assert.equal(isTestFilePath('src/contest.py'), false)
+  assert.equal(isTestFilePath('src/latest.go'), false)
+  assert.equal(isTestFilePath('src/protest.java'), false)
 
   const cov = analyzePlanCoverage(
     ['src/a.js', 'src/b.js'],
@@ -151,7 +164,7 @@ test('policy: plan coverage, test integrity guard, cooling, stall, budget, split
   }
 })
 
-test('export: RFC 4180 CSV escaping and JSON/CSV telemetry reports', () => {
+test('export: RFC 4180 CSV escaping and JSON/CSV telemetry reports', async () => {
   assert.equal(csvEscape('plain'), 'plain')
   assert.equal(csvEscape('a,b'), '"a,b"')
   assert.equal(csvEscape('say "hi"'), '"say ""hi"""')
@@ -185,7 +198,8 @@ test('export: RFC 4180 CSV escaping and JSON/CSV telemetry reports', () => {
   assert.equal(jsonSess.ok, true)
   assert.equal(jsonSess.filename, 'dsh-orchestrator-s-1.json')
   const parsed = JSON.parse(jsonSess.content)
-  assert.equal(parsed.version, '0.8.0')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(parsed.version, pkg.version)
   assert.equal(parsed.session.billingMode, 'token-plan')
 })
 

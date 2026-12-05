@@ -406,3 +406,75 @@ test('Capsule pairEconomics: handles free Executor with unpriced Planner, report
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Goal 2b: mode="self" runtime scope guardrail warns once when exceeding file/step envelope and resets cleanly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-self-scope-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      enforceReadOnlyInPlan: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    const controller = new OrchestratorController({
+      store,
+      llm: createMockLlm(),
+      plannerSelfMaxFiles: 5,
+      plannerSelfMaxSteps: 12,
+    })
+    const agent = createMockAgent('sess-self-scope')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    const hRes = await controller.executeHandoff({
+      mode: 'self',
+      summary: 'Small UI aesthetic tweak',
+      plan: '- Refine 2 CSS files',
+      targetFiles: ['src/a.css', 'src/b.css'],
+    }, { agent, callId: 'hs1', signal: new AbortController().signal })
+    assert.equal(hRes.handedOff, true)
+    assert.equal(hRes.mode, 'self')
+
+    // Stay within <=5 files and <=12 steps -> no warning
+    for (let i = 1; i <= 5; i += 1) {
+      controller.onSessionEvent(agent, {
+        type: 'tool/call',
+        data: { callId: `sc-${i}`, name: 'edit', arguments: JSON.stringify({ filePath: `/workspace/app/src/f${i}.css` }) },
+      })
+      const stepRes = await controller.onPreStep({ agent, messages: [], step: i, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      assert.equal(stepRes.messages.length, 0)
+    }
+
+    // 6th distinct file triggers scope notice once
+    controller.onSessionEvent(agent, {
+      type: 'tool/call',
+      data: { callId: 'sc-6', name: 'edit', arguments: JSON.stringify({ filePath: '/workspace/app/src/f6.css' }) },
+    })
+    const warnRes = await controller.onPreStep({ agent, messages: [], step: 6, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(warnRes.messages.length, 1)
+    assert.match(warnRes.messages[0].content[0].text, /\[orchestrator: self-execute scope notice\]/)
+    assert.match(warnRes.messages[0].content[0].text, /6\/5 file\(s\)/)
+
+    // Subsequent step in same self turn does not spam notice again
+    const nextRes = await controller.onPreStep({ agent, messages: [], step: 7, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+    assert.equal(nextRes.messages.length, 0)
+
+    const sess = store.getSession('sess-self-scope')
+    assert.ok(sess.history.some((h) => h.type === 'planner_self_scope_warn'))
+
+    // Next user turn resets self-execute scope state cleanly
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    const rt = controller._runtimeFor('sess-self-scope')
+    assert.equal(rt.plannerSelfExecuting, false)
+    assert.equal(rt.plannerSelfSteps, 0)
+    assert.equal(rt.plannerSelfModifiedFiles.size, 0)
+    assert.equal(rt.plannerSelfScopeWarned, false)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

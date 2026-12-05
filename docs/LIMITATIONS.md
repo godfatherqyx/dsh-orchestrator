@@ -6,6 +6,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 
 - It is a **prompt constraint plus `tools.guard` interception** of mutating tool names, tool metadata, and structural shell segment scanning (redirection, flow/grouping unwrapping such as `if`/`for`/`(...)`/`{...}`, transparent wrappers `env`/`command`/`nohup`/`timeout`, recursive `bash -c`/`sh -c`/`eval`/`xargs`/`find -exec`, pipe-to-shell, command substitution `$(...)`/backticks, inline Python/Node/Ruby/Perl writes, PowerShell cmdlets/aliases, plus a strict read-only shell command allow-list and fail-closed unparseable shell argument handling) during both `planning` and `reviewing`.
 - It is **not** a sandbox permission lock. `blockShellInPlan` is off by default; with it off, read-only shell commands on the allow-list are permitted. Shell variable indirection (`$CMD`) and arbitrary external scripts (`python3 script.py`) remain outside static analysis.
+- **Planner Self-Execute (`mode: "self"`)**: unlocks mutating file/shell tools for that single `planning` turn only (while still blocking `compress`, `orchestrator_handback_to_planner`, and respecting explicit `blockShellInPlan: true`), resets automatically at turn end or handoff, and emits a one-time runtime scope notice if edits exceed `5` files or `12` steps. This too is a soft guardrail, not a hard sandbox lock.
 - Do not treat this as a security boundary for untrusted content. The guard is about *focus and cost*, not isolation.
 
 ## Cost quantification is partly estimated
@@ -22,7 +23,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 - Global/session settings and history are JSON files with atomic writes, serialized per-session RPC mutations, corrupt-file `.corrupt-<ts>` backups, future-version write protection, and caps (200 sessions / 50 history entries). Failed persistence writes propagate errors to RPC callers and roll back the in-memory mutation instead of silently succeeding.
 - Single-session RPCs (`getState(sessionId)`, `getTelemetry(sessionId)`, `updateSession`, `resetSession`, `forceHandback`, `stopWorker`) validate session IDs against prototype pollution, return only the requested session's state, and filter global lists/impact via `ctx.remoteAccess.allows({ kind: 'session', id })` when present. Global/pricing mutations assume a trusted local single-user DSH desktop host when no `remoteAccess` policy is attached.
 - Runtime-only counters (checkpoint schedule, consecutive tool errors, pending review, final-review round count) are **not** persisted across restarts; persisted `executing` or `reviewing` phases reset to `planning` with an audit entry. Running **Isolated Workers** (`activeWorkers`) ARE persisted and reconciled on startup against `ctx.subagents` (reattaching live workers or marking lost ones `interrupted_restart`).
-- Step telemetry appends immediately to an append-only JSONL WAL (`telemetry.json.wal.jsonl`) before the debounced (~250ms) `telemetry.json` snapshot compaction, so a sudden process exit replays un-compacted steps on next startup instead of losing them.
+- Step telemetry enqueues an immediate async append to an append-only JSONL WAL (`telemetry.json.wal.jsonl`, without per-step `fsync`) before the debounced (~250ms) `telemetry.json` snapshot compaction, so completed WAL appends survive process crashes and replay on next startup, while a tiny in-flight queue / OS power-loss window remains.
 
 ## Model routing
 
@@ -39,6 +40,11 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 - The control panel and composer pill are Web-client slots. The desktop profile loads them through the same module loader; layout is inherited from host theme tokens.
 - Auto-refresh runs every 15s in the Control Center and every 8s in the per-session right sidebar while visible; numeric inputs are debounced. A 15s RPC timeout is applied to panel calls.
 - Telemetry failures are surfaced as a banner instead of silently leaving the waterfall empty (fixed in v0.3.1).
+
+## Execution governance & soft budgets
+
+- Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step hard ceiling, `>=8×` single-file micro-edit alerts) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
+- Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) are **soft** guardrails: they warn at 80% and alert at 100% in the UI/CLI without hard-killing an active turn mid-edit.
 
 ## Compatibility
 

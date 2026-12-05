@@ -7,3 +7,4 @@
 *.yaml text eol=lf
 *.svg text eol=lf
 *.png binary
+client.js linguist-generated=true

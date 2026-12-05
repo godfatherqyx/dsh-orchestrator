@@ -10,6 +10,7 @@ import {
   evaluateExecutionEfficiency,
   evaluateStallRisk,
   evaluateWorkerSplitAdvice,
+  GOVERNANCE_DEFAULTS,
   resolveExecutionMode,
 } from './policy.js'
 import {
@@ -19,6 +20,7 @@ import {
   buildExecutionAnchor,
   buildExecutionNudge,
   buildExecutorFallbackNotice,
+  buildPlannerSelfScopeNotice,
   buildPlanningNudge,
   buildProtocolSection,
   buildReviewNotice,
@@ -50,7 +52,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = 100000, inlineMaxStepsBeforeReview = 45, workerMaxSteps = 50, workerNudgeSteps = 25, workerWrapSteps = 40, plannerSelfMaxFiles = 5 }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -70,6 +72,7 @@ export class OrchestratorController {
     this.workerNudgeSteps = workerNudgeSteps
     this.workerWrapSteps = workerWrapSteps
     this.plannerSelfMaxFiles = plannerSelfMaxFiles
+    this.plannerSelfMaxSteps = plannerSelfMaxSteps
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
@@ -126,6 +129,9 @@ export class OrchestratorController {
         scheduledReviewKind: null,
         scheduledReviewEfficiency: null,
         plannerSelfExecuting: false,
+        plannerSelfSteps: 0,
+        plannerSelfModifiedFiles: new Set(),
+        plannerSelfScopeWarned: false,
         handoffReviewHint: 'auto',
         hadHandbackInTurn: false,
         toolErrorsInTurn: 0,
@@ -229,6 +235,9 @@ export class OrchestratorController {
     rt.scheduledReviewKind = null
     rt.scheduledReviewEfficiency = null
     rt.plannerSelfExecuting = false
+    rt.plannerSelfSteps = 0
+    rt.plannerSelfModifiedFiles.clear()
+    rt.plannerSelfScopeWarned = false
     rt.handoffReviewHint = 'auto'
     rt.hadHandbackInTurn = false
     rt.toolErrorsInTurn = 0
@@ -996,7 +1005,31 @@ export class OrchestratorController {
         return { ...decision, messages: [...decision.messages, notice] }
       }
 
-      if (rt.plannerSelfExecuting || rt.activeReviewKind !== null) {
+      if (rt.plannerSelfExecuting) {
+        rt.plannerSelfSteps += 1
+        const overFiles = this.plannerSelfMaxFiles > 0 && rt.plannerSelfModifiedFiles.size > this.plannerSelfMaxFiles
+        const overSteps = this.plannerSelfMaxSteps > 0 && rt.plannerSelfSteps > this.plannerSelfMaxSteps
+        if (!rt.plannerSelfScopeWarned && (overFiles || overSteps)) {
+          rt.plannerSelfScopeWarned = true
+          this.store.pushHistory(sessionId, {
+            type: 'planner_self_scope_warn',
+            fromModel: formatRoute(effective.planner),
+            toModel: formatRoute(effective.planner),
+            summary: `Self-execute exceeded compact scope (${rt.plannerSelfModifiedFiles.size} file(s), ${rt.plannerSelfSteps} step(s))`,
+          })
+          this.store.scheduleSave()
+          const scopeNotice = buildPlannerSelfScopeNotice({
+            steps: rt.plannerSelfSteps,
+            maxSteps: this.plannerSelfMaxSteps,
+            modifiedFilesCount: rt.plannerSelfModifiedFiles.size,
+            maxFiles: this.plannerSelfMaxFiles,
+            modifiedFiles: [...rt.plannerSelfModifiedFiles],
+          })
+          return { ...decision, messages: [...decision.messages, scopeNotice] }
+        }
+        return decision
+      }
+      if (rt.activeReviewKind !== null) {
         return decision
       }
 
@@ -1163,6 +1196,11 @@ export class OrchestratorController {
       const rawArgs = event.data?.arguments ?? event.data?.args
       if (name === 'ask_user_question' && (!state || state.phase === 'planning')) {
         rt.askQuestionCallId = callId || null
+      } else if ((!state || state.phase === 'planning') && rt.plannerSelfExecuting) {
+        for (const fp of extractModifiedFilePaths(name, rawArgs)) {
+          const norm = normalizeFilePath(fp, rt.workspaceRoot)
+          if (norm) rt.plannerSelfModifiedFiles.add(norm)
+        }
       } else if (name === 'compress' && state?.phase === 'executing') {
         rt.compressCallId = callId || null
       } else if (state?.phase === 'executing') {
@@ -1592,6 +1630,9 @@ export class OrchestratorController {
     rt.scheduledReviewKind = null
     rt.scheduledReviewEfficiency = null
     rt.plannerSelfExecuting = false
+    rt.plannerSelfSteps = 0
+    rt.plannerSelfModifiedFiles.clear()
+    rt.plannerSelfScopeWarned = false
     rt.handoffReviewHint = 'auto'
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
@@ -2294,6 +2335,9 @@ export class OrchestratorController {
         }
       }
       rt.plannerSelfExecuting = true
+      rt.plannerSelfSteps = 0
+      rt.plannerSelfModifiedFiles.clear()
+      rt.plannerSelfScopeWarned = false
       rt.planningStepsInPhase = 0
       rt.planNudgesSentInPhase = 0
       rt.pendingPlanningNudge = null
@@ -2511,6 +2555,10 @@ export class OrchestratorController {
 
         // Parent stays in `planning` with zero model switches and zero switch tax!
         state.phase = 'planning'
+        rt.plannerSelfExecuting = false
+        rt.plannerSelfSteps = 0
+        rt.plannerSelfModifiedFiles.clear()
+        rt.plannerSelfScopeWarned = false
         rt.planningStepsInPhase = 0
         rt.planNudgesSentInPhase = 0
         rt.pendingPlanningNudge = null
@@ -2607,6 +2655,9 @@ export class OrchestratorController {
     rt.scheduledReviewKind = null
     rt.scheduledReviewEfficiency = null
     rt.plannerSelfExecuting = false
+    rt.plannerSelfSteps = 0
+    rt.plannerSelfModifiedFiles.clear()
+    rt.plannerSelfScopeWarned = false
     rt.handoffReviewHint = normReview
     const reqSubs = normVerify ? extractVerifySubcommands(normVerify) : []
     rt.verifyEvidence = normVerify

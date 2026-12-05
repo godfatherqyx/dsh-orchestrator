@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.1-f59e0b?style=flat-square" alt="Version 0.8.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.2-f59e0b?style=flat-square" alt="Version 0.8.2" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -88,6 +88,7 @@ flowchart LR
 | **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（典型经验范围 70%–95%，非保证值） |
 | **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并按**单会话维度**（不跨会话混算）拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
 | **分角色 × 分模型 Token 与成本明细** | 可视化展示各角色 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 构成，并按 `Planner / Executor / Reviewer / Single` × `provider/model` 展开步数、输入组成、命中率与费用（同模型不同思考强度合并一行并附 effort 标签） |
+| **编排税 & 单次通过成本** | 显式拆出 `Orchestration Tax`（切换税 + Reviewer + 返工开销）与 `Cost / Passed Turn`（每次通过轮次实际净成本），并支持 `billingMode`（`api` / `token-plan` / `free`）订阅视角与实测模型对 **战绩榜（Track Record）** |
 | **首过率与质量告警** | 统计多轮交互中的 Executor 首过率（First-Pass Rate）与自动熔断次数；低于 70%、存在未定价模型或仅靠前缀模糊匹配估算的模型（`approximate`）时主动告警 |
 
 ---
@@ -176,7 +177,7 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent 工具（自动注入）
 
-- `orchestrator_handoff_to_executor`：Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）并将控制权移交给同会话 Executor 或隔离 Worker。
+- `orchestrator_handoff_to_executor`：Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
 - `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner。
 
 ---
@@ -191,7 +192,9 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.8.0`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 遥测 JSONL WAL 防丢落盘与重启 Worker 对账、`direct_exit` 预瘦身与 KV 冷却提醒、计划漏改/测试篡改审计、卡顿提纯简报（`/orchestrator brief`）、编排税与单次通过成本、订阅制/免费档视角、软预算护栏（`/orchestrator budget`）、实测战绩榜、JSON/CSV 导出（`/orchestrator export`）与模块化 `client-src/` |
+| `v0.8.2`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复对话胶囊 `pairEconomics`（免费 Executor 豁免、未定价模型提示、RPC 竞态与即时刷新）、`mode: "self"` 运行态越界护栏、扩展 Go/Python/Java/Kotlin/C#/Ruby 测试篡改正则、动态导出版本与文档/CI 同步 |
+| `v0.8.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Planner 智能分级（`auto` 确定性路由、`mode: "self"`）、反抖动治理（微编辑/单工具串行审计、45 步检查点、Worker 25/40/50 步治理）、散文 `verifyCommand` 归类与怀疑式证据终审 |
+| `v0.8.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 遥测 JSONL WAL 防丢落盘与重启 Worker 对账、`direct_exit` 预瘦身与 KV 冷却提醒、计划漏改/测试篡改审计、卡顿提纯简报（`/orchestrator brief`）、编排税与单次通过成本、订阅制/免费档视角、软预算护栏（`/orchestrator budget`）、实测战绩榜、JSON/CSV 导出（`/orchestrator export`）与模块化 `client-src/` |
 | `v0.7.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 无感省钱护栏（80% 长上下文阶梯崖前自动瘦身、`>=100K` 自动隔离执行、换 Planner 前自动先瘦身 + 防冷启动提示、一键瘦身 `/orchestrator slim`）、修复隔离 Worker `workspaceRoot`/续跑越界误报、按分段活跃 Planner 的省钱账本与小白直觉 3 键弹窗 |
 | `v0.6.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 宿主契约修复（`prompt` / `origin: 'subagent'` / `tools/post-execute` 退出码 / `assistant/attempt`）、只读白名单守卫升级、`__proto__` 与并发持久化加固、往返回本模型与全平台 CI |
 | `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复 Cordis v4 `static inject` 格式导致 `/api/orchestrator/*` 404 的热修复；完整包含 `v0.5.0` 隔离 Worker 与极简 UI |
@@ -214,7 +217,7 @@ DSH-Orchestrator 会通过运行时接口读取每个模型实际支持的 `reas
 <details>
 <summary><strong>2. 如果我使用的是包月 / Token Plan 套餐，节省金额如何计算？</strong></summary>
 
-插件默认按公开 API 标价（$/1M tokens）计算反事实节省金额与卸载比例，用于直观衡量高阶模型算力的节约效果；你也可以在 **Models & Pricing** 标签页中点击对应模型的价格进行自定义覆盖。
+插件提供 `billingMode`（`auto` / `api` / `token-plan` / `free`）视角，可统计省下的旗舰配额步数；同时默认按公开 API 标价（$/1M tokens）计算反事实节省金额、编排税（`Orchestration Tax`）与 `Cost / Passed Turn`。胶囊面板对免费 Executor 组合直接放行并提示未定价模型，你也可以在 **Models & Pricing** 标签页中自定义任意模型费率。
 </details>
 
 <details>

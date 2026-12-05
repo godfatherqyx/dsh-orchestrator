@@ -8,13 +8,36 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { normalizeFilePath, pathsMatchOrNest } from './workers.js'
 
-const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[a-z0-9]+$/i
+/**
+ * Centralized internal governance & classification thresholds (zero extra user config keys).
+ */
+export const GOVERNANCE_DEFAULTS = Object.freeze({
+  autoIsolatedContextTokens: 100000,
+  autoIsolatedMinFiles: 5,
+  autoIsolatedMinPlanChars: 2500,
+  workerSplitMinFiles: 8,
+  workerSplitMinPlanChars: 3500,
+  inlineMaxStepsBeforeReview: 45,
+  workerMaxSteps: 50,
+  workerNudgeSteps: 25,
+  workerWrapSteps: 40,
+  plannerSelfMaxFiles: 5,
+  plannerSelfMaxSteps: 12,
+  microEditThrashThreshold: 8,
+  microEditCriticalThreshold: 12,
+  serialLoopMinSteps: 25,
+  serialLoopMaxAvgTools: 1.25,
+  longRunWarnSteps: 45,
+})
+
+const TEST_FILE_RE = /(?:^|\/)(?:__tests__|tests?|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py|rb)$|_spec\.rb$/i
+const JVM_NET_TEST_FILE_RE = /(?:Tests?|Spec)\.(?:java|kt|kts|cs)$/
 
 /** Return true if a file path looks like a unit/integration/e2e test file. */
 export function isTestFilePath(filePath) {
   if (typeof filePath !== 'string' || !filePath.trim()) return false
   const norm = normalizeFilePath(filePath)
-  return Boolean(norm && TEST_FILE_RE.test(norm))
+  return Boolean(norm && (TEST_FILE_RE.test(norm) || JVM_NET_TEST_FILE_RE.test(norm)))
 }
 
 /**
@@ -221,10 +244,10 @@ export function evaluateWorkerSplitAdvice({ targetFiles = [], planLength = 0, mo
   if (mode !== 'isolated') return ''
   if ((Number(maxParallelWorkers) || 1) <= 1) return ''
   const files = Array.isArray(targetFiles) ? targetFiles.filter(Boolean) : []
-  if (files.length >= 8) {
+  if (files.length >= GOVERNANCE_DEFAULTS.workerSplitMinFiles) {
     return `Tip: ${files.length} targetFiles were queued into a single Isolated Worker. For faster execution under ~80K context, consider splitting independent directories/modules into 2–${Math.min(3, maxParallelWorkers)} orthogonal parallel Workers (<=6 files / <=30 steps per Worker).`
   }
-  if ((Number(planLength) || 0) >= 3500) {
+  if ((Number(planLength) || 0) >= GOVERNANCE_DEFAULTS.workerSplitMinPlanChars) {
     return `Tip: Large plan (${planLength} chars) queued into a single Isolated Worker. Consider splitting into smaller focused waves (<=6 files / <=30 steps per Worker) to keep execution crisp.`
   }
   return ''
@@ -239,7 +262,7 @@ export function resolveExecutionMode({
   requestedMode = '',
   resumeWorkerId = '',
   lastBilledInput = 0,
-  autoIsolatedContextTokens = 100000,
+  autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens,
   targetFilesCount = 0,
   planLength = 0,
 } = {}) {
@@ -266,10 +289,10 @@ export function resolveExecutionMode({
   if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {
     return { mode: 'isolated', reason: 'high_context' }
   }
-  if ((Number(targetFilesCount) || 0) >= 5) {
+  if ((Number(targetFilesCount) || 0) >= GOVERNANCE_DEFAULTS.autoIsolatedMinFiles) {
     return { mode: 'isolated', reason: 'multi_file_scope' }
   }
-  if ((Number(planLength) || 0) >= 2500) {
+  if ((Number(planLength) || 0) >= GOVERNANCE_DEFAULTS.autoIsolatedMinPlanChars) {
     return { mode: 'isolated', reason: 'large_plan_scope' }
   }
   return { mode: 'inline', reason: 'compact_scope' }
@@ -324,18 +347,18 @@ export function evaluateExecutionEfficiency({
   if (hardCapped) {
     signals.push(`hit hard step ceiling (${numSteps} steps)`)
   }
-  if (hottestFile && hottestFile.edits >= 8) {
+  if (hottestFile && hottestFile.edits >= GOVERNANCE_DEFAULTS.microEditThrashThreshold) {
     signals.push(`edited ${hottestFile.path} ${hottestFile.edits}× (repeated micro-edits)`)
   }
-  if (numSteps >= 25 && numCalls > 0 && (numCalls / numSteps) < 1.25) {
+  if (numSteps >= GOVERNANCE_DEFAULTS.serialLoopMinSteps && numCalls > 0 && (numCalls / numSteps) < GOVERNANCE_DEFAULTS.serialLoopMaxAvgTools) {
     signals.push(`${numSteps} steps at ${avgToolsPerStep} tools/step (1-tool serial loop)`)
   }
-  if (numSteps >= 45 && !hardCapped) {
+  if (numSteps >= GOVERNANCE_DEFAULTS.longRunWarnSteps && !hardCapped) {
     signals.push(`long run (${numSteps} steps without checkpoint)`)
   }
 
   const thrashing = signals.length > 0
-  const severity = (hardCapped || numSteps >= 45 || (hottestFile && hottestFile.edits >= 12))
+  const severity = (hardCapped || numSteps >= GOVERNANCE_DEFAULTS.longRunWarnSteps || (hottestFile && hottestFile.edits >= GOVERNANCE_DEFAULTS.microEditCriticalThreshold))
     ? 'critical'
     : (thrashing ? 'warn' : 'ok')
 

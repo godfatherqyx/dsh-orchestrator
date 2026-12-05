@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.1-f59e0b?style=flat-square" alt="Version 0.8.0" />
+  <img src="https://img.shields.io/badge/Version-0.8.2-f59e0b?style=flat-square" alt="Version 0.8.2" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -88,6 +88,7 @@ See the real impact of orchestration with counterfactual cost analytics:
 | **Step Offload Rate** | Percentage of total agent steps offloaded to the economical Executor model |
 | **Overall / Steady / Switch Cache** | Primary KPI displays true **Overall** cache hit rate, paired with **per-session** (no cross-session interleaving) **Same-Route Steady** (model + thinking effort) hit rate and **Switch S1** hit rate / count / uncached tokens |
 | **Role × Model Token & Cost Breakdown** | Visual stacked bars by role plus a full `Planner / Executor / Reviewer / Single` × `provider/model` table detailing steps, input composition, output, hit rate, and spend (merging multiple reasoning efforts per model with effort tags) |
+| **Orchestration Tax & Cost / Passed Turn** | Separates `Orchestration Tax` (`switchTax + reviewer + rework`) and `Cost / Passed Turn`, supports `billingMode` (`api` / `token-plan` / `free`) for quota-based plans, and tracks empirical model-pair **Track Records** |
 | **First-Pass & Quality Warnings** | Tracks Executor first-pass completion rate and auto-failovers; warns when first-pass rate drops below 70%, unpriced models exist, or prefix-fallback `approximate` pricing is used |
 
 ---
@@ -176,7 +177,7 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent Tools
 
-- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`) to either Inline Executor or an Isolated Worker.
+- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`/`self`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`). `self` lets the Planner handle subjective aesthetic/UI taste or `<=5`-file tweaks in a single turn; other modes hand off to Inline Executor or an Isolated Worker.
 - `orchestrator_handback_to_planner`: Called by the Executor (or during Direct mode escalation) when blocked or when a `Re-plan if:` condition is met.
 
 ---
@@ -191,7 +192,9 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.8.0` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Append-only telemetry WAL & restart Worker reconciliation, `direct_exit` pre-slim & KV-cache cooling tips, plan-coverage & test-integrity audits, clean-slate briefs (`/orchestrator brief`), orchestration tax & cost/passed-turn, subscription/free billing perspective, soft budgets (`/orchestrator budget`), empirical pair track records, JSON/CSV export (`/orchestrator export`), and modular `client-src/` |
+| `v0.8.2` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Composer capsule `pairEconomics` fix (free-Executor exemption, unpriced model hints, RPC race & live refresh), `mode: "self"` runtime scope guardrail, expanded Go/Python/Java/Kotlin/C#/Ruby test-file regex, dynamic export version & docs/CI sync |
+| `v0.8.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Planner intelligence (`auto` deterministic routing, `mode: "self"`), anti-thrashing governance (micro-edit/1-tool loop audits, 45-step checkpoints, Worker 25/40/50-step governance), prose `verifyCommand` classification & skeptical evidence-first review |
+| `v0.8.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Append-only telemetry WAL & restart Worker reconciliation, `direct_exit` pre-slim & KV-cache cooling tips, plan-coverage & test-integrity audits, clean-slate briefs (`/orchestrator brief`), orchestration tax & cost/passed-turn, subscription/free billing perspective, soft budgets (`/orchestrator budget`), empirical pair track records, JSON/CSV export (`/orchestrator export`), and modular `client-src/` |
 | `v0.7.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Zero-friction cost guardrails (80% tier-cliff auto-slimming, `>=100K` auto-isolation, pre-switch auto-slimming + cold-prefill guard, `/orchestrator slim`), `workspaceRoot` & `turnModifiedFiles` out-of-bounds fixes, per-segment Planner savings, and beginner intent UX |
 | `v0.6.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Host-contract fixes (`prompt`, `origin: 'subagent'`, `tools/post-execute` exit codes, `assistant/attempt`), allow-list read-only guard, `__proto__` & serialized persistence hardening, round-trip break-even, and cross-OS CI |
 | `v0.5.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Hotfix Cordis v4 `static inject` array syntax fixing `/api/orchestrator/*` HTTP 404; includes all `v0.5.0` Isolated Worker & UI upgrades |
@@ -214,7 +217,7 @@ DSH-Orchestrator queries `resolveModelInfo` for each model's supported `reasonin
 <details>
 <summary><strong>2. How are savings calculated on subscription / Token Plan providers?</strong></summary>
 
-Savings are computed using reference API token rates (`$/1M` tokens) to quantify frontier compute saved by offloading execution steps. You can customize any model's rates inline under **Models & Pricing**.
+Orchestrator supports `billingMode` (`auto` / `api` / `token-plan` / `free`) to track saved frontier quota steps alongside reference API rates (`$/1M` tokens), `Orchestration Tax`, and `Cost / Passed Turn`. The composer capsule handles free-Executor pairs directly and flags unpriced models; you can also customize any model's rates inline under **Models & Pricing**.
 </details>
 
 <details>

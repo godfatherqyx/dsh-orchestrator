@@ -5,7 +5,7 @@ Thanks for helping improve DSH-Orchestrator. This plugin stays deliberately focu
 ## Development setup
 
 - Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.3.0-0`.
-- No build step and no `pnpm install` needed for tests — the client is a single `client.js` loaded by the host module loader.
+- Zero `pnpm install` / devDependencies required for tests (`node --test`). The UI client is authored as modular files in `client-src/01..09*.js` + `locale/{en,zh}.json` and assembled deterministically into `client.js` via `npm run build:client` — **never edit `client.js` directly** (`npm run check` enforces `build-client.mjs --check`).
 - Work from a checkout: `git clone https://github.com/godfatherqyx/dsh-orchestrator.git`.
 
 ## Before opening a PR
@@ -23,8 +23,8 @@ All three must pass. CI runs the same commands across Linux, macOS, and Windows.
 ## Conventions
 
 - **Single source of truth**: policy fields live in `src/config-fields.js`. Derive schema, defaults, normalization, and reset from it — do not re-declare keys elsewhere. Every policy key must appear in `docs/CONFIG.md` (`check-docs.mjs` enforces this).
-- **Remote methods**: the 9 typert methods in `index.js` must keep simple signatures (no defaults/destructuring/rest) and delegate to `src/remote.js`; add execution tests in `tests/hardening.test.mjs` / `tests/host-contract.test.mjs`.
-- **Client**: never duplicate server-side pricing or break-even logic in `client.js`; read server-computed `pairEconomics` and catalog `pricing`. Add a render path to `tests/client-render.test.mjs` when adding UI.
+- **Remote methods**: the 12 typert methods in `index.js` must keep simple signatures (no defaults/destructuring/rest) and delegate to `src/remote.js`; add execution tests in `tests/hardening.test.mjs` / `tests/host-contract.test.mjs`.
+- **Client**: edit `client-src/` modules and `locale/{en,zh}.json` (then run `npm run build:client`), never duplicate server-side pricing or break-even logic in the client — read server-computed `pairEconomics` and catalog `pricing`. Add a render path to `tests/client-render.test.mjs` when adding UI.
 - **Honesty**: if behavior is a soft guard / estimate, document it in `docs/LIMITATIONS.md` and `docs/DETAIL.md`.
 
 ## Reporting bugs

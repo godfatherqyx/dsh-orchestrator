@@ -2,6 +2,20 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.2 — Capsule Economics Fix, Self-Execute Scope Guardrail & Docs/Test Hardening
+
+- **Conversation Capsule `pairEconomics` Fix (`evaluatePairEconomics` & `remote.js`)**:
+  - Free-Executor pairs (e.g., an unpriced Planner paired with a free Executor such as `hy4flash-free`) now return `matched: true, isFreeExecutor: true` instead of disappearing.
+  - Unpriced paid pairs return explicit `unpricedModels` hints rendered in the capsule badge (`pair.unpriced`).
+  - Deduplicated concurrent `getCatalog` + `getState` host cost loading and returned fresh `pairEconomics` directly from `updateSession`, `resetSession`, and `forceHandback`, eliminating stale capsule advice after switching models.
+- **Planner Self-Execute (`mode: "self"`) Runtime Scope Guardrail**:
+  - Tracks distinct files edited and steps taken during a `mode: "self"` planning turn and injects a one-time `[orchestrator: self-execute scope notice]` (plus `planner_self_scope_warn` history) if edits exceed `5` files or `12` steps.
+- **Test Integrity Regex & Governance SSOT**:
+  - Expanded `TEST_FILE_RE` in `src/policy.js` to cover Go (`*_test.go`), Python (`test_*.py`, `*_test.py`), Java/Kotlin/C# (`*Test.*`, `*Tests.*`, `*Spec.*`), and Ruby (`*_spec.rb`, `*_test.rb`).
+  - Consolidated internal classification/anti-thrashing thresholds into `GOVERNANCE_DEFAULTS` in `src/policy.js` and replaced hardcoded export version `'0.8.0'` in `src/export.js` with `package.json` version.
+- **Docs, Contributor Guide & CI Drift Guard**:
+  - Synced `README.md`, `README_en.md`, `docs/DETAIL.md`, `docs/LIMITATIONS.md`, and `CONTRIBUTING.md` (`12` typert RPCs, `client-src/` build workflow), marked `client.js` as `linguist-generated=true` in `.gitattributes`, and upgraded `scripts/check-docs.mjs` to enforce version/mode/contributing consistency.
+
 ## 0.8.1 — Planner Intelligence & Anti-Thrashing Execution Governance
 
 Planner intelligence and anti-thrashing execution governance (zero new config keys or UI complexity):

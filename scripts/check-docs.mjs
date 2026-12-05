@@ -6,9 +6,10 @@
  *      index.js derives static Config via buildSchemasteryShape, and the 20,000
  *      compact floor is documented.
  *   2. Required docs exist and are included in package.json `files`.
- *   3. All 9 REMOTE_METHODS exist in index.js and core slash subcommands
+ *   3. All 12 REMOTE_METHODS exist in index.js and core slash subcommands
  *      (`mode`, `stop-worker`, `usage`, `handback`, `reset`) are documented.
- *   4. README.md / README_en.md do not contain stale config key names.
+ *   4. README.md / README_en.md / DETAIL.md / CHANGELOG.md / export.js stay in sync
+ *      with package.json version, handoff modes (`self`), and CONTRIBUTING.md workflow.
  *   5. locale/*.json expose valid meta + detail paths.
  *
  * Usage: node scripts/check-docs.mjs (non-zero exit on mismatch).
@@ -59,7 +60,7 @@ for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset', 'slim', 
   }
 }
 
-// 2. stale key name & version badge sync
+// 2. stale key name, version & handoff mode sync
 for (const readme of ['README.md', 'README_en.md']) {
   if (!existsSync(join(ROOT, readme))) continue
   const text = read(readme)
@@ -69,6 +70,42 @@ for (const readme of ['README.md', 'README_en.md']) {
   if (!text.includes(`Version-${pkg.version}`)) {
     errors.push(`${readme} version badge is out of sync with package.json (expected Version-${pkg.version})`)
   }
+  if (!text.includes(`alt="Version ${pkg.version}"`)) {
+    errors.push(`${readme} version badge alt text is out of sync with package.json (expected alt="Version ${pkg.version}")`)
+  }
+  if (!text.includes(`\`v${pkg.version}\``)) {
+    errors.push(`${readme} compatibility matrix is missing \`v${pkg.version}\``)
+  }
+}
+
+if (!detailDoc.includes(`(v${pkg.version})`)) {
+  errors.push(`docs/DETAIL.md heading must match package.json version (expected (v${pkg.version}))`)
+}
+const changelogDoc = read('CHANGELOG.md')
+if (!changelogDoc.includes(`## ${pkg.version}`)) {
+  errors.push(`CHANGELOG.md is missing entry for ## ${pkg.version}`)
+}
+
+const protocolJs = read('src/protocol.js')
+const modeEnumMatch = protocolJs.match(/enum:\s*\[([^\]]+)\]/)
+if (modeEnumMatch) {
+  const modes = [...modeEnumMatch[1].matchAll(/'([a-z-]+)'/g)].map((m) => m[1])
+  const limitationsDoc = read('docs/LIMITATIONS.md')
+  for (const m of modes) {
+    for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/LIMITATIONS.md', limitationsDoc]]) {
+      if (!text.includes(m)) errors.push(`${label} is missing handoff mode \`${m}\``)
+    }
+  }
+}
+
+const contribDoc = read('CONTRIBUTING.md')
+if (/9\s+typert\s+methods/i.test(contribDoc) || !contribDoc.includes('12 typert methods') || !contribDoc.includes('client-src')) {
+  errors.push('CONTRIBUTING.md must document 12 typert methods and the client-src/ build workflow')
+}
+
+const exportJs = read('src/export.js')
+if (/version:\s*'0\.8\.\d+'/.test(exportJs)) {
+  errors.push('src/export.js must read version from package.json dynamically instead of hardcoding')
 }
 
 // 3. locale meta & ui

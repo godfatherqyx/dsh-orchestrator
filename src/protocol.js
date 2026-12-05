@@ -817,6 +817,24 @@ export function buildPlanningNudge(kind, info = {}) {
   })
 }
 
+/** Build a runtime scope guardrail notice when Planner self-execute exceeds its compact envelope. */
+export function buildPlannerSelfScopeNotice({ steps = 0, maxSteps = 12, modifiedFilesCount = 0, maxFiles = 5, modifiedFiles = [] } = {}) {
+  const fileList = Array.isArray(modifiedFiles) && modifiedFiles.length > 0
+    ? ` (${modifiedFiles.slice(0, 6).join(', ')}${modifiedFiles.length > 6 ? `, +${modifiedFiles.length - 6} more` : ''})`
+    : ''
+  const text = `[orchestrator: self-execute scope notice] Planner self-execute has reached ${modifiedFilesCount}/${maxFiles} file(s)${fileList} and ${steps}/${maxSteps} step(s). Wrap up now if nearly done, or delegate remaining multi-file/bulk work via ${HANDOFF_TOOL}({ mode: "inline" | "isolated", ... }) so the cheaper Executor handles it.`
+  return freezeDeep({
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: {
+      kind: 'dsh-orchestrator',
+      form: 'notice',
+      summary: `Planner self-execute scope notice (${modifiedFilesCount} files, ${steps} steps)`,
+    },
+  })
+}
+
 /** Build a lightweight Execution phase anchor injected on the next step after Executor runs `compress`. */
 export function buildExecutionAnchor({ executor, planSummary } = {}) {
   const execLabel = executor || 'executor'

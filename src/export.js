@@ -2,6 +2,15 @@
  * Deterministic JSON / CSV telemetry & cost-audit report exporter.
  * Zero host dependencies; safe for both RPC responses and CLI output.
  */
+import { readFileSync } from 'node:fs'
+
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version || '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
 
 export function csvEscape(val) {
   if (val === null || val === undefined) return ''
@@ -134,14 +143,14 @@ export function exportTelemetryReport({
 
   const payload = scope === 'session' && sessionDetail
     ? {
-        version: '0.8.0',
+        version: PKG_VERSION,
         exportedAt,
         scope: 'session',
         sessionId,
         session: sessionDetail,
       }
     : {
-        version: '0.8.0',
+        version: PKG_VERSION,
         exportedAt,
         scope: 'all',
         impact,
