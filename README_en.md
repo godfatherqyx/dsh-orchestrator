@@ -56,6 +56,40 @@ flowchart LR
 
 ---
 
+## Benchmark Results
+
+In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](https://github.com/godfatherqyx/dsh-orchestrator-benchmark)), we evaluated `DSH-Orchestrator v0.8.2` across 12 real GitHub PR tasks from `click`, `ky`, and `commander.js` (10 **Core Track** single-turn tasks including blinded rubric adjudication on `T07`/`T08`, plus 2 **Extension Track** multi-turn & high-context tasks `E01`/`E02`) under a controlled three-arm protocol:
+
+- **Arm A (Flagship E2E)**: Flagship model end-to-end (`defaultEnabled: false`)
+- **Arm B (Economical E2E)**: Cheap/fast model end-to-end (`defaultEnabled: false`)
+- **Arm C (DSH-Orchestrator `auto`)**: Flagship Planner + economical Executor with `executionMode: "auto"`, `finalReview: "smart"`, **no dedicated Reviewer and no Fallback Executor**
+- **Uniform Guardrails**: Identical `$1.50`/task budget cap, 20-minute wall-clock timeout, and frozen per-token price table across all arms; every task is kept in every table, including micro-tasks where orchestration does not pay off.
+
+### Core Track Summary (10 Real-World Tasks, Round 1)
+
+| Model Pair (Planner + Executor) | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | Runs Breaking Tests (A / B / C) | Counterfactual Calibration |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-max` + `qwen3.8-flash`** | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | **26%** | **40%** | 0 / 2 / **0** | +9.7% ($4.75 vs $4.33) |
+| **`hy4std` + `hy4flash`** \* | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | **30%** | **39%** | 1 / 1 / **0** | -4.0% ($3.14 vs $3.27) |
+
+> \* **Pricing Transparency Note**: The Hunyuan campaign initially ran 25 of 30 Core cells on `workbuddy/hy4flash-free` before hitting an upstream daily quota limit (HTTP 429) on the final 5 cells. Those 5 cells were re-run on paid `workbuddy/hy4flash`, and all Core + Extension cells were uniformly repriced using official paid `hy4flash` rates (`$0.07` input / `$0.003` cache read / `$0.07` cache write / `$0.28` output per 1M tokens).
+
+### Extension Track Summary (Multi-Turn `E01` & High-Context `E02`)
+
+| Model Pair | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | `E01` Peak Context (A vs C) | `E02` Peak Context (A vs C) | Governance Events (C) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-max` + `qwen3.8-flash`** | 50% / 50% / 50% | $1.98 / $0.68 / **$1.43** | **28%** | **37%** | 173K vs **148K** | 149K vs **130K** | 5 |
+| **`hy4std` + `hy4flash`** | 100% / 100% / 50% | $2.14 / $0.08 / **$0.70** | **67%** | **71%** | 150K vs **141K** | 212K vs **138K** | 0 |
+
+### Key Takeaways & Honest Boundaries
+
+- **Flagship-Grade Quality with 26%–30% Lower Spend**: Across two distinct model families, Arm C matched (80%) or beat (90% vs 80%) flagship E2E pass rates while cutting total spend by **26%–30%**, frontier steps by **39%–40%**, and maintaining **zero broken existing tests** (versus 1–2 regressions in Arms A/B).
+- **Lower Peak Context Under Long Sessions**: On `E01`/`E02`, orchestration trimmed peak context from `173K`/`149K` down to `148K`/`130K` (Qwen) and from `150K`/`212K` down to `141K`/`138K` (Hunyuan, saving **80%** cost and **93%** frontier steps on `E02`).
+- **Micro-Task Overhead**: On tiny 1–2 file edits (e.g., `T04-click-short-help`), planning handoff overhead makes Arm C costlier than single-model execution (`$0.08` vs `$0.06`, or `$0.18` vs `$0.05`) — use `/orchestrator exec` or keep orchestration off for trivial edits.
+- **Practical Pairing Tips**: Target a **≥3× price gap** on metered APIs, and configure a **Fallback Executor** whenever your primary Executor relies on rate-limited free or promo tiers so HTTP 429 responses fail over cleanly mid-run.
+
+---
+
 ## Key Features
 
 ### 1. Control Center & Thinking Effort Selection
