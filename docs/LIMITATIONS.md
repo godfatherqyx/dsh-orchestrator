@@ -43,7 +43,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 
 ## Execution governance & soft budgets
 
-- Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step hard ceiling, `>=8×` single-file micro-edit alerts) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
+- Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step per-wave hard ceiling with up to `3` `resumeWorkerId` waves, `>=8×` single-file micro-edit alerts, and `5` planning nudges escalating at step `15`) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
 - Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) are **soft** guardrails: they warn at 80% and alert at 100% in the UI/CLI without hard-killing an active turn mid-edit.
 
 ## Compatibility

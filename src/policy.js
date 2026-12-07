@@ -21,6 +21,9 @@ export const GOVERNANCE_DEFAULTS = Object.freeze({
   workerMaxSteps: 50,
   workerNudgeSteps: 25,
   workerWrapSteps: 40,
+  maxWorkerResumes: 3,
+  maxPlanNudgesPerPhase: 5,
+  planEscalationStep: 15,
   plannerSelfMaxFiles: 5,
   plannerSelfMaxSteps: 12,
   microEditThrashThreshold: 8,
@@ -280,14 +283,14 @@ export function resolveExecutionMode({
     return { mode: 'inline', reason: 'policy_inline' }
   }
   // policyMode === 'auto'
+  if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {
+    return { mode: 'isolated', reason: 'high_context' }
+  }
   if (req === 'inline') {
     return { mode: 'inline', reason: 'planner_inline' }
   }
   if (req === 'isolated') {
     return { mode: 'isolated', reason: 'planner_isolated' }
-  }
-  if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {
-    return { mode: 'isolated', reason: 'high_context' }
   }
   if ((Number(targetFilesCount) || 0) >= GOVERNANCE_DEFAULTS.autoIsolatedMinFiles) {
     return { mode: 'isolated', reason: 'multi_file_scope' }

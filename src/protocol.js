@@ -121,7 +121,33 @@ export function extractShellCommand(toolArgs) {
   return extractShellCommandInfo(toolArgs).command
 }
 
-/** Split a compound shell command on top-level `&&` / `;` into normalized subcommands (dropping leading `cd`). */
+/**
+ * Strip heredoc body lines (`<<DELIM ... DELIM`) so Python/data blocks inside
+ * `python - <<'EOF'` are not misread as shell redirections or commands.
+ * Caller still runs INTERPRETER_WRITE_RULES on the full raw command.
+ */
+function stripHeredocBodies(cmd) {
+  if (!cmd.includes('<<')) return cmd
+  const lines = cmd.split('\n')
+  const out = []
+  let activeDelim = null
+  for (const line of lines) {
+    if (activeDelim !== null) {
+      if (line.trim() === activeDelim) {
+        activeDelim = null
+      }
+      continue
+    }
+    out.push(line)
+    const m = /<<-?\s*(?:'([^']+)'|"([^"]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))/.exec(line)
+    if (m) {
+      activeDelim = m[1] || m[2] || m[3] || null
+    }
+  }
+  return out.join('\n')
+}
+
+/** Split a compound shell command on top-level `&&` / `;` into normalized subcommands (dropping leading `cd` and benign `echo` markers). */
 export function extractVerifySubcommands(command) {
   if (typeof command !== 'string' || !command.trim()) return []
   const parts = []
@@ -168,14 +194,73 @@ export function extractVerifySubcommands(command) {
   const seen = new Set()
   const out = []
   for (const p of parts) {
-    const norm = p.trim().replace(/\s+/g, ' ')
+    const norm = p
+      .replace(/(?:\s+\d*>&\d+|\s+2>\/dev\/null)+/g, '')
+      .trim()
+      .replace(/\s+/g, ' ')
     if (!norm || /^cd(?:\s+.*)?$/.test(norm)) continue
+    if (/^echo\s+(?:'[^']*'|"[^"]*"|[A-Za-z0-9_:=./-]+)$/i.test(norm)) continue
     if (!seen.has(norm)) {
       seen.add(norm)
       out.push(norm)
     }
   }
   return out
+}
+
+function normalizeVerifyText(cmd) {
+  return String(cmd || '')
+    .replace(/(?:\s+\d*>&\d+|\s+2>\/dev\/null)+/g, '')
+    .replace(/(?:\s*&&\s*echo\s+(?:'[^']*'|"[^"]*"|[A-Za-z0-9_:=./-]+))+\s*$/i, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+}
+
+/**
+ * Match an executed shell command against `verifyCommand` / `requiredSubcommands`.
+ * Allows exit-code-preserving wrappers (`2>&1`, `2>/dev/null`, trailing `&& echo OK`),
+ * flags trailing display pipes (`| tail`, `| head`, `| cat`) as `pipedDisplay: true`,
+ * and rejects extra unapproved/mutating subcommands (`npm test && rm -rf x`).
+ */
+export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcommands = []) {
+  const execStr = typeof executedCmd === 'string' ? executedCmd.trim() : ''
+  const planStr = typeof verifyCommand === 'string' ? verifyCommand.trim() : ''
+  if (!execStr || !planStr) return { matched: false, matchedSubs: [], pipedDisplay: false }
+
+  const reqSubs = Array.isArray(requiredSubcommands) && requiredSubcommands.length > 0
+    ? requiredSubcommands
+    : extractVerifySubcommands(planStr)
+  const reqSet = new Set(reqSubs)
+
+  const checkDirect = (candidate) => {
+    const normExec = normalizeVerifyText(candidate)
+    const normPlan = normalizeVerifyText(planStr)
+    if (normExec && normExec === normPlan) {
+      return reqSubs.length > 0 ? reqSubs.slice() : [planStr]
+    }
+    if (reqSubs.length > 0) {
+      const execSubs = extractVerifySubcommands(candidate)
+      if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
+        return execSubs
+      }
+    }
+    return null
+  }
+
+  const direct = checkDirect(execStr)
+  if (direct) {
+    return { matched: true, matchedSubs: direct, pipedDisplay: false }
+  }
+
+  const pipeMatch = /^(.*?)\|\s*(?:tail|head|cat)(?:\s+[^|;&]+)?(?:\s*;\s*echo\s+.*)?\s*$/i.exec(execStr)
+  if (pipeMatch && pipeMatch[1]) {
+    const piped = checkDirect(pipeMatch[1])
+    if (piped) {
+      return { matched: true, matchedSubs: piped, pipedDisplay: true }
+    }
+  }
+
+  return { matched: false, matchedSubs: [], pipedDisplay: false }
 }
 
 const MUTATING_SHELL_RULES = [
@@ -502,9 +587,10 @@ const READ_ONLY_SHELL_ALLOWLIST = new Set([
   'ls', 'll', 'la', 'dir', 'pwd', 'cd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'fd',
   'find', 'stat', 'file', 'which', 'where', 'whereis', 'type', 'readlink', 'realpath', 'dirname', 'basename',
   'echo', 'printf', 'true', 'false', 'test', '[', '[[', 'sort', 'uniq', 'cut', 'tr', 'diff', 'cmp', 'comm',
-  'jq', 'yq', 'tree', 'du', 'df', 'env', 'printenv', 'uname', 'whoami', 'id', 'date', 'ps', 'lsof', 'uptime',
+  'jq', 'yq', 'tree', 'du', 'df', 'env', 'printenv', 'export', 'unset', 'uname', 'whoami', 'id', 'date', 'ps', 'lsof', 'uptime',
+  'arch', 'od', 'nl', 'seq',
   'sed', 'awk', 'git', 'gh', 'node', 'python', 'python3', 'ruby', 'perl', 'ssh', 'curl', 'wget', 'docker',
-  'npm', 'pnpm', 'yarn', 'tsc', 'eslint', 'prettier', 'vitest', 'jest', 'pytest', 'cargo', 'go',
+  'npm', 'pnpm', 'yarn', 'npx', 'tsc', 'eslint', 'prettier', 'vitest', 'jest', 'ava', 'tsd', 'mocha', 'pytest', 'uv', 'cargo', 'go',
   'pwsh', 'powershell', 'powershell.exe', 'sh', 'bash', 'zsh', 'dash', 'ksh', 'xargs', 'eval',
   'get-childitem', 'get-content', 'get-item', 'get-location', 'select-object', 'select-string', 'where-object',
   'measure-object', 'format-list', 'format-table', 'test-path', 'resolve-path', 'gci', 'gc', 'gl', 'sls',
@@ -532,6 +618,10 @@ function stripCommandWord(rawTok) {
   return s
 }
 
+const ENV_ARG_FLAGS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string'])
+const GIT_GLOBAL_ARG_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'])
+const NPX_READONLY_TOOLS = new Set(['tsc', 'jest', 'vitest', 'ava', 'tsd', 'mocha', 'tap', 'playwright', 'mypy', 'pyright', 'oxlint', 'eslint', 'prettier', 'ruff', 'biome'])
+
 /** Unwrap leading flow keywords, groupings, env vars, and transparent command wrappers (`sudo`, `env`, `command`, `nohup`, `timeout`). */
 function unwrapCommandTokens(rawTokens) {
   const tokens = rawTokens.slice()
@@ -539,6 +629,10 @@ function unwrapCommandTokens(rawTokens) {
   while (idx < tokens.length) {
     const raw = tokens[idx]
     const bare = stripCommandWord(raw)
+    if (bare === 'for' || bare === 'select') {
+      // Loop header (`for f in ...`); loop body after `; do` is checked in its own segment.
+      return []
+    }
     if (!bare || SHELL_FLOW_KEYWORDS.has(bare)) {
       idx += 1
       continue
@@ -557,6 +651,7 @@ function unwrapCommandTokens(rawTokens) {
       while (idx < tokens.length) {
         const t = tokens[idx]
         if (t === '--') { idx += 1; break }
+        if (ENV_ARG_FLAGS.has(t)) { idx += 2; continue }
         if (t.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { idx += 1; continue }
         break
       }
@@ -583,7 +678,7 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
   if (unwrapped.length === 0) return { mutating: false }
   const cmdWord = stripCommandWord(unwrapped[0])
   const cmdLow = cmdWord.toLowerCase()
-  const rest = unwrapped.slice(1)
+  const rest = unwrapped.slice(1).filter((t) => !/^\d*(?:>>?\/dev\/null|>&\d+)$/.test(t))
 
   if (ALWAYS_MUTATING_COMMANDS.has(cmdLow)) {
     return { mutating: true, pattern: `file-mutating command (${cmdLow})` }
@@ -598,26 +693,85 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
     return { mutating: true, pattern: `in-place ${cmdLow} edit` }
   }
   if (cmdLow === 'git') {
-    const sub = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+    let subIdx = -1
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i]
+      if (t === '--version' || t === '--help') return { mutating: false }
+      if (GIT_GLOBAL_ARG_FLAGS.has(t)) { i += 1; continue }
+      if (t.startsWith('-')) continue
+      subIdx = i
+      break
+    }
+    const sub = subIdx >= 0 ? rest[subIdx].toLowerCase() : ''
     if (!sub) return { mutating: false }
+    const subRest = rest.slice(subIdx + 1)
     if (sub === 'stash') {
-      const stashSub = rest.slice(rest.indexOf(sub) + 1).find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      const stashSub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
       if (stashSub !== 'list' && stashSub !== 'show') return { mutating: true, pattern: 'mutating git stash' }
     } else if (sub === 'branch') {
-      if (rest.some((t) => /^-[dDmM]$/.test(t) || t === '--delete' || t === '--move' || t === '--copy')) {
+      if (subRest.some((t) => /^-[dDmM]$/.test(t) || t === '--delete' || t === '--move' || t === '--copy')) {
         return { mutating: true, pattern: 'mutating git branch' }
       }
     } else if (sub === 'tag') {
-      if (!rest.some((t) => t === '-l' || t === '--list' || t === '-v' || t === '--verify')) {
+      if (!subRest.some((t) => t === '-l' || t === '--list' || t === '-v' || t === '--verify')) {
         return { mutating: true, pattern: 'mutating git tag' }
       }
     } else if (sub === 'config') {
-      if (!rest.some((t) => t === '--get' || t === '--get-all' || t === '--list' || t === '-l')) {
+      if (!subRest.some((t) => t === '--get' || t === '--get-all' || t === '--list' || t === '-l')) {
         return { mutating: true, pattern: 'mutating git config' }
       }
     } else if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
       return { mutating: true, pattern: `mutating git ${sub}` }
     }
+  }
+  if (cmdLow === 'npx') {
+    let toolIdx = -1
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i]
+      if (t === '-p' || t === '--package' || t === '-c' || t === '--call') { i += 1; continue }
+      if (t.startsWith('-')) continue
+      toolIdx = i
+      break
+    }
+    const npxTool = toolIdx >= 0 ? stripCommandWord(rest[toolIdx]).toLowerCase() : ''
+    if (!npxTool || !NPX_READONLY_TOOLS.has(npxTool)) {
+      return { mutating: true, pattern: `non-read-only command (npx ${npxTool || ''})`.trim() }
+    }
+    const toolArgs = rest.slice(toolIdx + 1)
+    if (npxTool === 'prettier') {
+      const isCheck = toolArgs.some((t) => t === '--check' || t === '-c' || t === '--list-different' || t === '-l')
+      const isWrite = toolArgs.some((t) => t === '--write' || t === '-w')
+      if (!isCheck || isWrite) return { mutating: true, pattern: 'mutating npx prettier' }
+    } else if (npxTool === 'eslint' && toolArgs.some((t) => t === '--fix')) {
+      return { mutating: true, pattern: 'mutating npx eslint --fix' }
+    } else if (npxTool === 'ruff') {
+      const ruffSub = toolArgs.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if ((ruffSub && ruffSub !== 'check') || toolArgs.some((t) => t === '--fix')) {
+        return { mutating: true, pattern: 'mutating npx ruff' }
+      }
+    } else if (npxTool === 'biome') {
+      const biomeSub = toolArgs.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if ((biomeSub !== 'check' && biomeSub !== 'lint') || toolArgs.some((t) => t === '--write' || t === '--apply')) {
+        return { mutating: true, pattern: 'mutating npx biome' }
+      }
+    }
+  }
+  if (cmdLow === 'uv') {
+    const uvSubs = rest.filter((t) => !t.startsWith('-')).map((t) => t.toLowerCase())
+    const uvSub = uvSubs[0] || ''
+    if (!uvSub || rest.some((t) => t === '--version' || t === '-V' || t === '--help')) {
+      return { mutating: false }
+    }
+    if (uvSub === 'version' || uvSub === 'tree') {
+      return { mutating: false }
+    }
+    if (uvSub === 'lock' && rest.includes('--check')) {
+      return { mutating: false }
+    }
+    if (uvSub === 'pip' && /^(?:list|show|freeze|check)$/.test(uvSubs[1] || '')) {
+      return { mutating: false }
+    }
+    return { mutating: true, pattern: `mutating uv ${uvSub}` }
   }
   if (cmdLow === 'npm' || cmdLow === 'pnpm' || cmdLow === 'yarn') {
     const sub = rest[0]?.toLowerCase() || ''
@@ -655,7 +809,11 @@ export function detectMutatingShellCommand(command, { shell = null, _depth = 0 }
   if (typeof command !== 'string' || !command.trim()) return { mutating: false }
   if (_depth > 4) return { mutating: true, pattern: 'deeply nested shell evaluation' }
 
-  const stripped = stripQuotedLiterals(command)
+  const shellSurface = stripHeredocBodies(command)
+  const useFullForSegments = shellSurface !== command && /(?:^|[;\n|&])\s*(?:sh|bash|zsh|dash|ksh|pwsh|powershell(?:\.exe)?)\b/i.test(shellSurface)
+  const scanTarget = useFullForSegments ? command : shellSurface
+
+  const stripped = stripQuotedLiterals(scanTarget)
     .replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
     .replace(/(\s-[a-zA-Z]*)o\s+\/dev\/null\b/g, '$1 ')
     .replace(/\s--output(?:=|\s+)\/dev\/null\b/g, ' ')
@@ -692,15 +850,15 @@ export function detectMutatingShellCommand(command, { shell = null, _depth = 0 }
   }
 
   // Check pipe-to-shell (e.g. `echo ... | sh`) and segment-level read-only allow-list.
-  const rawSegments = splitShellSegments(command)
+  const rawSegments = splitShellSegments(scanTarget)
   for (let i = 0; i < rawSegments.length; i += 1) {
     const segTokens = tokenizeShellSegment(rawSegments[i])
     const unwrapped = unwrapCommandTokens(segTokens)
     if (unwrapped.length === 0) continue
     const cmdLow = stripCommandWord(unwrapped[0]).toLowerCase()
     if (i > 0 && PIPE_TO_SHELL_EXECUTABLES.has(cmdLow)) {
-      const prevIdx = command.indexOf(rawSegments[i])
-      const between = prevIdx > 0 ? command.slice(0, prevIdx).trimEnd() : ''
+      const prevIdx = scanTarget.indexOf(rawSegments[i])
+      const between = prevIdx > 0 ? scanTarget.slice(0, prevIdx).trimEnd() : ''
       if (between.endsWith('|') && !between.endsWith('||')) {
         return { mutating: true, pattern: `pipe to interpreter (${cmdLow})` }
       }
@@ -801,8 +959,13 @@ export function buildPlanningNudge(kind, info = {}) {
     text = `[orchestrator: planning nudge] User answered your question. Call ${HANDOFF_TOOL} within 1–2 steps so ${executor} executes; do NOT compress, do serial small reads, or mutate files in Planning.`
   } else {
     const steps = info.steps ?? 0
-    summary = `Planning nudge after ${steps} steps`
-    text = `[orchestrator: planning nudge] ${steps} Planning steps reached on ${planner}. If root cause and target files are confirmed, hand off via ${HANDOFF_TOOL} now so ${executor} executes; otherwise finish diagnosing read-only without guessing.`
+    if (steps >= 15) {
+      summary = `URGENT planning nudge after ${steps} steps`
+      text = `[orchestrator: planning nudge — URGENT] ${steps} frontier Planning steps spent without edits. Stop serial exploration immediately and call ${HANDOFF_TOOL} on your VERY NEXT STEP with a concise Wave-1 plan so ${executor} executes (for mode: "self", pass only a 1–3 line scope note).`
+    } else {
+      summary = `Planning nudge after ${steps} steps`
+      text = `[orchestrator: planning nudge] ${steps} Planning steps reached on ${planner}. Batch parallel reads, keep your plan compact (architecture & edit points, never full code dumps), and call ${HANDOFF_TOOL} now so ${executor} executes.`
+    }
   }
 
   return freezeDeep({
@@ -1070,6 +1233,15 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
       }
       const det = detectMutatingShellCommand(cmd, { shell: toolName === 'pwsh' ? 'pwsh' : toolName })
       if (det.mutating) {
+        const allowFinalVerify = Boolean(
+          (isReviewing || activeReviewKind === 'final_review')
+          && options?.verifyCommand
+          && matchVerifyCommand(cmd, options.verifyCommand, extractVerifySubcommands(options.verifyCommand)).matched
+          && !/file redirection|file-mutating command/.test(det.pattern || ''),
+        )
+        if (allowFinalVerify) {
+          return undefined
+        }
         return {
           reason: `Shell command blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode: ${det.pattern}). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
         }

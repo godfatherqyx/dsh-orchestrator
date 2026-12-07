@@ -1,5 +1,5 @@
 import { posix } from 'node:path'
-import { extractShellCommand, extractVerifySubcommands, MUTATING_TOOLS, SHELL_TOOLS } from './protocol.js'
+import { detectMutatingShellCommand, extractShellCommand, extractVerifySubcommands, matchVerifyCommand, MUTATING_TOOLS, SHELL_TOOLS } from './protocol.js'
 
 const MAX_FINISHED_WORKERS = 20
 
@@ -172,7 +172,7 @@ export function buildIsolatedWorkerPrompt({ summary, plan, targetFiles = [], ver
     )
   }
   if (verifyCommand) {
-    parts.push('', '## Verification Command (must run and report exact outcome)', `\`${verifyCommand}\``)
+    parts.push('', '## Verification Command (run verbatim without `| tail` or `| head`, report exact outcome)', `\`${verifyCommand}\``)
   } else if (criteriaText) {
     parts.push('', '## Acceptance Criteria (report concrete evidence for each)', criteriaText)
   }
@@ -196,7 +196,7 @@ export function buildIsolatedReworkPrompt({ summary, plan, verifyCommand = '' } 
     plan || '',
   ]
   if (verifyCommand) {
-    parts.push('', `Re-run verification: \`${verifyCommand}\``)
+    parts.push('', `Re-run verification verbatim (no \`| tail\` or \`| head\`): \`${verifyCommand}\``)
   }
   parts.push('', 'Report the updated files and verification result concisely when done.')
   return parts.join('\n')
@@ -245,13 +245,18 @@ export class IsolatedWorkerRegistry {
       startedAt: record.startedAt || Date.now(),
       endedAt: null,
       steps: 0,
+      waveSteps: 0,
       toolCalls: 0,
+      waveToolCalls: 0,
       toolErrors: 0,
+      waveToolErrors: 0,
       reworkCount: 0,
       targetFiles,
       modifiedFiles: new Set(),
       turnModifiedFiles: new Set(),
       fileEditCounts: new Map(),
+      shellWriteCalls: 0,
+      waveShellWriteCalls: 0,
       pacingNudgesSent: 0,
       hardCapped: false,
       hardCapReason: null,
@@ -297,6 +302,10 @@ export class IsolatedWorkerRegistry {
     w.reworkCount += 1
     w.lastError = null
     w.stopReason = null
+    w.waveSteps = 0
+    w.waveToolCalls = 0
+    w.waveToolErrors = 0
+    w.waveShellWriteCalls = 0
     w.turnModifiedFiles.clear()
     w.fileEditCounts.clear()
     w.pacingNudgesSent = 0
@@ -345,10 +354,12 @@ export class IsolatedWorkerRegistry {
     if (!w || !event) return null
     if (event.type === 'assistant/message') {
       w.steps += 1
+      w.waveSteps = (w.waveSteps || 0) + 1
       return w
     }
     if (event.type === 'tool/call') {
       w.toolCalls += 1
+      w.waveToolCalls = (w.waveToolCalls || 0) + 1
       const name = String(event.data?.name || '')
       const rawArgs = event.data?.arguments ?? event.data?.args
       const callId = event.data?.callId ?? event.data?.toolCallId
@@ -359,17 +370,19 @@ export class IsolatedWorkerRegistry {
         w.turnModifiedFiles.add(norm)
         w.fileEditCounts.set(norm, (w.fileEditCounts.get(norm) || 0) + 1)
       }
-      if (callId && SHELL_TOOLS.has(name) && w.verifyCommand) {
+      if (SHELL_TOOLS.has(name)) {
         const cmd = extractShellCommand(rawArgs).trim()
-        if (cmd === w.verifyCommand) {
-          w.verifyPendingCalls.set(callId, w.requiredSubcommands.length > 0 ? w.requiredSubcommands.slice() : [w.verifyCommand])
-          w.verifyStatus = 'observed-pending'
-        } else if (w.requiredSubcommands.length > 0 && cmd) {
-          const execSubs = extractVerifySubcommands(cmd)
-          const reqSet = new Set(w.requiredSubcommands)
-          if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
-            w.verifyPendingCalls.set(callId, execSubs)
-            if (w.verifyStatus !== 'unconfirmed' && w.verifyStatus !== 'passed') w.verifyStatus = 'observed-pending'
+        if (cmd && detectMutatingShellCommand(cmd, { shell: name }).mutating) {
+          w.shellWriteCalls = (w.shellWriteCalls || 0) + 1
+          w.waveShellWriteCalls = (w.waveShellWriteCalls || 0) + 1
+        }
+        if (callId && w.verifyCommand && cmd) {
+          const vm = matchVerifyCommand(cmd, w.verifyCommand, w.requiredSubcommands)
+          if (vm.matched) {
+            w.verifyPendingCalls.set(callId, { subs: vm.matchedSubs, pipedDisplay: vm.pipedDisplay })
+            if (w.verifyStatus !== 'unconfirmed' && w.verifyStatus !== 'passed') {
+              w.verifyStatus = 'observed-pending'
+            }
           }
         }
       }
@@ -383,9 +396,14 @@ export class IsolatedWorkerRegistry {
       const structured = callId ? w.toolOutcomes.get(callId) : null
       if (callId) w.toolOutcomes.delete(callId)
       const isErr = !notStarted && !outcomeUnknown && parseShellFailureFromToolResult(event, structured)
-      if (isErr) w.toolErrors += 1
+      if (isErr) {
+        w.toolErrors += 1
+        w.waveToolErrors = (w.waveToolErrors || 0) + 1
+      }
       if (callId && w.verifyPendingCalls.has(callId)) {
-        const subs = w.verifyPendingCalls.get(callId)
+        const pending = w.verifyPendingCalls.get(callId)
+        const subs = Array.isArray(pending) ? pending : (pending?.subs || [])
+        const pipedDisplay = Boolean(!Array.isArray(pending) && pending?.pipedDisplay)
         w.verifyPendingCalls.delete(callId)
         if (notStarted) {
           w.verifyNotStarted = true
@@ -404,7 +422,7 @@ export class IsolatedWorkerRegistry {
           }
           const allCovered = w.requiredSubcommands.length === 0 || w.requiredSubcommands.every((r) => w.matchedSubcommands.includes(r))
           if (allCovered) {
-            const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+            const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
             w.verifyStatus = cleanExitZero ? 'passed' : 'unconfirmed'
           } else if (w.verifyPendingCalls.size === 0) {
             w.verifyStatus = 'not-observed'
@@ -462,8 +480,11 @@ export class IsolatedWorkerRegistry {
           startedAt: w.startedAt,
           endedAt: w.endedAt,
           steps: w.steps,
+          waveSteps: w.waveSteps || 0,
           toolCalls: w.toolCalls,
           toolErrors: w.toolErrors,
+          shellWriteCalls: w.shellWriteCalls || 0,
+          waveShellWriteCalls: w.waveShellWriteCalls || 0,
           reworkCount: w.reworkCount,
           targetFiles: w.targetFiles.slice(),
           modifiedFiles,

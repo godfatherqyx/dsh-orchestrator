@@ -86,8 +86,8 @@ if (!changelogDoc.includes(`## ${pkg.version}`)) {
   errors.push(`CHANGELOG.md is missing entry for ## ${pkg.version}`)
 }
 
-const protocolJs = read('src/protocol.js')
-const modeEnumMatch = protocolJs.match(/enum:\s*\[([^\]]+)\]/)
+const hostWiringJs = read('src/host-wiring.js')
+const modeEnumMatch = hostWiringJs.match(/mode:\s*\{[^}]*enum:\s*\[([^\]]+)\]/)
 if (modeEnumMatch) {
   const modes = [...modeEnumMatch[1].matchAll(/'([a-z-]+)'/g)].map((m) => m[1])
   const limitationsDoc = read('docs/LIMITATIONS.md')

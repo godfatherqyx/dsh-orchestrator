@@ -2,6 +2,16 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.3 — Benchmark-Driven Governance, Shell Guard & Verify Matching Fixes
+
+Six high-impact fixes derived from two full 12-task benchmark rounds (`qwen4-max` + `qwen3.8-flash` and `hy4std` + `hy4flash-free`, zero new config keys):
+
+- **Isolated Worker Wave Step Reset (`waveSteps` & `maxWorkerResumes`)**: `markResumed()` now resets per-wave step/call/error counters (`waveSteps`) while preserving cumulative `steps` for telemetry, preventing resumed Workers from immediately hitting the 50-step ceiling on step 51 (with a 3-wave resume cap).
+- **Read-Only Shell Guard & `final_review` Verify Pass-Through (`src/protocol.js`)**: Fixed heredoc body scanning (`python - <<'EOF'`), `for`/`select` loop headers, `env -u`/`-C`/`-S` flag arguments, `export`/`unset`/`arch`/`od`/`nl`/`seq`, `git` global options (`-C`, `-c`, `--version`), `uv` read-only subcommands, and read-only `npx` test/lint/typecheck tools (`tsc`, `jest`, `vitest`, `ava`, `tsd`, `eslint`, `prettier --check`); additionally allows commands matching `verifyCommand` during `final_review` so Planners never spawn expensive workarounds just to run verification.
+- **Safe `verifyCommand` Normalization & Deleted Temp File Filtering**: `matchVerifyCommand` safely normalizes exit-code-preserving `2>&1`, `2>/dev/null`, and trailing `&& echo ...` markers (while flagging trailing `| tail`/`| head` pipes as `unconfirmed` instead of `not-observed` and still rejecting extra mutating subcommands); `outOfBoundsFiles` filters out temporary files already deleted from an existing `workspaceRoot`.
+- **High-Context Auto-Isolation Priority & Escalating Planning Nudges**: In `executionMode: "auto"`, context `>= 100K` takes precedence over `mode: "inline"` hints; `maxPlanNudgesPerPhase` defaults to `5` with an `URGENT` escalation at step `>= 15`; `mode: "self"` schema explicitly guides 1–3 line scope notes instead of multi-thousand-char plans.
+- **Worker Shell-Scripted Edit Tracking**: `IsolatedWorkerRegistry` counts mutating shell calls (`shellWriteCalls`) so bulk script edits do not trigger false `0 files` / `missedTargetFiles` alarms in `final_review`.
+
 ## 0.8.2 — Capsule Economics Fix, Self-Execute Scope Guardrail & Docs/Test Hardening
 
 - **Conversation Capsule `pairEconomics` Fix (`evaluatePairEconomics` & `remote.js`)**:

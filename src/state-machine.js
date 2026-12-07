@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { getLongContextTierThreshold } from './pricing.js'
 import {
@@ -29,6 +31,7 @@ import {
   extractShellCommand,
   extractVerifySubcommands,
   firstHeading,
+  matchVerifyCommand,
   SHELL_TOOLS,
 } from './protocol.js'
 import {
@@ -52,7 +55,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = 2, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
+  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
     this.store = store
     this.llm = llm
     this.getUserQuestions = getUserQuestions || (() => undefined)
@@ -71,12 +74,25 @@ export class OrchestratorController {
     this.workerMaxSteps = workerMaxSteps
     this.workerNudgeSteps = workerNudgeSteps
     this.workerWrapSteps = workerWrapSteps
+    this.maxWorkerResumes = maxWorkerResumes
     this.plannerSelfMaxFiles = plannerSelfMaxFiles
     this.plannerSelfMaxSteps = plannerSelfMaxSteps
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
     this._verifyHintCache = new Map()
+  }
+
+  _filterExistingOutOfBounds(oobFiles, workspaceRoot) {
+    if (!Array.isArray(oobFiles) || oobFiles.length === 0) return []
+    if (!workspaceRoot || !existsSync(workspaceRoot)) return oobFiles
+    return oobFiles.filter((fp) => {
+      try {
+        return existsSync(join(workspaceRoot, fp))
+      } catch {
+        return true
+      }
+    })
   }
 
   _syncPersistedWorkers(sessionId) {
@@ -173,6 +189,7 @@ export class OrchestratorController {
         isolatedWorkerCriteriaOnly: false,
         isolatedWorkerHadThrashing: false,
         isolatedWorkerHardCapped: false,
+        isolatedWorkerShellWrites: 0,
         isolatedBatchReviewed: false,
         verifyNotStartedInTurn: false,
         configGen: 0,
@@ -267,6 +284,7 @@ export class OrchestratorController {
     rt.isolatedWorkerCriteriaOnly = false
     rt.isolatedWorkerHadThrashing = false
     rt.isolatedWorkerHardCapped = false
+    rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
     rt.verifyNotStartedInTurn = false
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
@@ -347,26 +365,29 @@ export class OrchestratorController {
     if (!pid) return
     const rt = this._runtimeFor(pid)
     const effective = this.store.getEffective(pid)
+    const waveSteps = w.waveSteps ?? w.steps
+    const waveCalls = w.waveToolCalls ?? w.toolCalls
+    const waveErrors = w.waveToolErrors ?? w.toolErrors
     const eff = evaluateExecutionEfficiency({
-      steps: w.steps,
-      toolCalls: w.toolCalls,
+      steps: waveSteps,
+      toolCalls: waveCalls,
       fileEditCounts: w.fileEditCounts,
-      toolErrors: w.toolErrors,
+      toolErrors: waveErrors,
       hardCapped: w.hardCapped,
     })
     const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
     const parentAgent = this._agents.get(pid)
 
-    if (this.workerMaxSteps > 0 && w.steps >= this.workerMaxSteps && !w.hardCapped) {
+    if (this.workerMaxSteps > 0 && waveSteps >= this.workerMaxSteps && !w.hardCapped) {
       w.hardCapped = true
-      w.hardCapReason = `Exceeded hard step ceiling (${w.steps}/${this.workerMaxSteps} steps)`
+      w.hardCapReason = `Exceeded hard step ceiling (${waveSteps}/${this.workerMaxSteps} steps${w.reworkCount > 0 ? `, total ${w.steps}` : ''})`
       rt.isolatedWorkerHardCapped = true
       rt.isolatedWorkerHadThrashing = true
       this.store.pushHistory(pid, {
         type: 'worker_hard_cap',
         fromModel: w.executor || formatRoute(effective.executor),
         toModel: formatRoute(effective.planner),
-        summary: `Worker ${w.workerId.slice(0, 12)} hit ${w.steps}-step ceiling`,
+        summary: `Worker ${w.workerId.slice(0, 12)} hit ${waveSteps}-step wave ceiling${w.reworkCount > 0 ? ` (${w.steps} total)` : ''}`,
         reason: eff.signals.join('; ') || w.hardCapReason,
       })
       this.store.scheduleSave()
@@ -378,7 +399,7 @@ export class OrchestratorController {
         } else if (parentAgent && typeof subagents.sendMessage === 'function') {
           void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
             type: 'text',
-            text: `[orchestrator: hard stop] ${w.steps} steps reached. Stop immediately and return your factual status report now.`,
+            text: `[orchestrator: hard stop] ${waveSteps} steps reached. Stop immediately and return your factual status report now.`,
           }])).catch(() => {})
         }
       }
@@ -387,20 +408,20 @@ export class OrchestratorController {
 
     if (parentAgent && subagents && typeof subagents.sendMessage === 'function') {
       const hottest = eff.hottestFile
-      if (w.pacingNudgesSent === 0 && (w.steps >= this.workerNudgeSteps || (w.steps >= 15 && hottest && hottest.edits >= 8))) {
+      if (w.pacingNudgesSent === 0 && (waveSteps >= this.workerNudgeSteps || (waveSteps >= 15 && hottest && hottest.edits >= 8))) {
         w.pacingNudgesSent = 1
         const hotMsg = hottest && hottest.edits >= 8
           ? ` File "${hottest.path}" has been edited ${hottest.edits}× already — use a whole-block edit or script.`
           : ''
         void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
           type: 'text',
-          text: `[orchestrator: worker pacing] ${w.steps} steps reached.${hotMsg} Batch remaining reads/edits in parallel, run verification in ONE \`&&\` command, and conclude cleanly.`,
+          text: `[orchestrator: worker pacing] ${waveSteps} steps reached.${hotMsg} Batch remaining reads/edits in parallel, run verification verbatim in ONE \`&&\` command, and conclude cleanly.`,
         }])).catch(() => {})
-      } else if (w.pacingNudgesSent === 1 && w.steps >= this.workerWrapSteps) {
+      } else if (w.pacingNudgesSent === 1 && waveSteps >= this.workerWrapSteps) {
         w.pacingNudgesSent = 2
         void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
           type: 'text',
-          text: `[orchestrator: worker wrap-up] ${w.steps} steps reached (hard stop at ${this.workerMaxSteps}). Finish verification and send your final report within 2–3 steps.`,
+          text: `[orchestrator: worker wrap-up] ${waveSteps} steps reached (hard stop at ${this.workerMaxSteps}). Finish verification and send your final report within 2–3 steps.`,
         }])).catch(() => {})
       }
     }
@@ -426,6 +447,7 @@ export class OrchestratorController {
     for (const fp of settledTurnFiles) {
       rt.isolatedWorkerModifiedFiles.add(fp)
     }
+    rt.isolatedWorkerShellWrites = (rt.isolatedWorkerShellWrites || 0) + (settled.waveShellWriteCalls || 0)
     if (settled.verifyStatus === 'failed') {
       rt.isolatedWorkerVerifyFailed = true
     } else if (settled.verifyStatus === 'criteria-only') {
@@ -449,11 +471,14 @@ export class OrchestratorController {
     const execLabel = settled.executor || formatRoute(effective.executor)
     const planLabel = formatRoute(effective.planner)
     if (mapped.historyType === 'isolated_complete') {
+      const fileLabel = settled.modifiedFiles.size === 0 && (settled.shellWriteCalls || 0) > 0
+        ? 'shell-scripted edits'
+        : `${settled.modifiedFiles.size} files`
       this.store.pushHistory(sessionId, {
         type: 'isolated_complete',
         fromModel: execLabel,
         toModel: planLabel,
-        summary: `Worker finished (${settled.steps} steps, ${settled.modifiedFiles.size} files): ${settled.summary}`,
+        summary: `Worker finished (${settled.steps} steps, ${fileLabel}): ${settled.summary}`,
       })
     } else if (mapped.historyType === 'isolated_stopped') {
       this.store.pushHistory(sessionId, {
@@ -578,7 +603,10 @@ export class OrchestratorController {
     const combinedModFiles = [...new Set([...modifiedFiles, ...(rt?.isolatedWorkerModifiedFiles || [])])]
     const coverage = analyzePlanCoverage(tgtFiles, combinedModFiles, rt?.workspaceRoot || '')
     const testAudit = detectTouchedTestFiles(combinedModFiles, tgtFiles, rt?.workspaceRoot || '')
-    const outOfBoundsFiles = computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [], rt?.workspaceRoot || '')
+    const outOfBoundsFiles = this._filterExistingOutOfBounds(
+      computeOutOfBoundsFiles(modifiedFiles, rt?.targetFiles || [], rt?.workspaceRoot || ''),
+      rt?.workspaceRoot || '',
+    )
     const billedInput = rt?.lastBilledInput || 0
     const tierCliff = effective?.planner?.model
       ? getLongContextTierThreshold(effective.planner.provider, effective.planner.model, this.store.getPricingOverrides())
@@ -986,6 +1014,9 @@ export class OrchestratorController {
         const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
         const tgtFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
         const cov = analyzePlanCoverage(tgtFiles, modFiles, rt.workspaceRoot)
+        const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
+        const suppressMissed = modFiles.length === 0 && ((rt.isolatedWorkerShellWrites || 0) > 0 || (rt.executorWriteCallsInTurn || 0) > 0)
+        const missedFiles = suppressMissed ? [] : cov.missedTargetFiles
         const testAudit = detectTouchedTestFiles(modFiles, tgtFiles, rt.workspaceRoot)
         const notice = buildReviewNotice(review.kind, {
           steps: review.steps,
@@ -998,8 +1029,8 @@ export class OrchestratorController {
           verification: rt.verifyEvidence,
           efficiency: review.efficiency || null,
           modifiedFiles: modFiles,
-          outOfBoundsFiles: cov.outOfBoundsFiles,
-          missedTargetFiles: cov.missedTargetFiles,
+          outOfBoundsFiles: oobFiles,
+          missedTargetFiles: missedFiles,
           touchedTestFiles: testAudit.touchedTestFiles,
         })
         return { ...decision, messages: [...decision.messages, notice] }
@@ -1217,23 +1248,13 @@ export class OrchestratorController {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
         if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
-          const trimmedCmd = cmd.trim()
-          const plannedTrimmed = rt.verifyEvidence.command.trim()
           const reqSubs = Array.isArray(rt.verifyEvidence.requiredSubcommands) ? rt.verifyEvidence.requiredSubcommands : []
-          if (trimmedCmd === plannedTrimmed) {
-            rt.verifyPendingCalls.set(callId, reqSubs.length > 0 ? reqSubs.slice() : [plannedTrimmed])
+          const vm = matchVerifyCommand(cmd, rt.verifyEvidence.command, reqSubs)
+          if (vm.matched) {
+            rt.verifyPendingCalls.set(callId, { subs: vm.matchedSubs, pipedDisplay: vm.pipedDisplay })
             rt.verifyEvidence.callId = callId
-            rt.verifyEvidence.status = 'observed-pending'
-          } else if (reqSubs.length > 0) {
-            const execSubs = extractVerifySubcommands(trimmedCmd)
-            const reqSet = new Set(reqSubs)
-            // Safety invariant: every subcommand executed must belong to the planned verifyCommand.
-            if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
-              rt.verifyPendingCalls.set(callId, execSubs)
-              rt.verifyEvidence.callId = callId
-              if (rt.verifyEvidence.status !== 'unconfirmed') {
-                rt.verifyEvidence.status = 'observed-pending'
-              }
+            if (rt.verifyEvidence.status !== 'unconfirmed' && rt.verifyEvidence.status !== 'passed') {
+              rt.verifyEvidence.status = 'observed-pending'
             }
           }
         }
@@ -1329,7 +1350,9 @@ export class OrchestratorController {
       const isErr = !unknown && parseShellFailureFromToolResult(event, structured)
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
-        const subs = rt.verifyPendingCalls.get(callId)
+        const pending = rt.verifyPendingCalls.get(callId)
+        const subs = Array.isArray(pending) ? pending : (pending?.subs || [])
+        const pipedDisplay = Boolean(!Array.isArray(pending) && pending?.pipedDisplay)
         rt.verifyPendingCalls.delete(callId)
         if (notStarted) {
           rt.verifyNotStartedInTurn = true
@@ -1355,7 +1378,7 @@ export class OrchestratorController {
           const reqSubs = Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : []
           const allCovered = reqSubs.length === 0 || reqSubs.every((r) => ev.matchedSubcommands.includes(r))
           if (allCovered) {
-            const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+            const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
             ev.status = cleanExitZero ? 'passed' : 'unconfirmed'
             ev.callId = null
           } else if (rt.verifyPendingCalls.size === 0) {
@@ -1546,6 +1569,7 @@ export class OrchestratorController {
       const modFiles = [...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])]
       const targetFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
       const cov = analyzePlanCoverage(targetFiles, modFiles, rt.workspaceRoot)
+      const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
       const testAudit = detectTouchedTestFiles(modFiles, targetFiles, rt.workspaceRoot)
       const inlineEff = evaluateExecutionEfficiency({
         steps: rt.executorStepsInTurn,
@@ -1577,7 +1601,7 @@ export class OrchestratorController {
         || testAudit.undeclaredTestFiles.length > 0
         || (state.handoffsInTurn > 1 && (rt.reviewRoundsInTurn || 0) === 0)
         || verifyMissedOrFailed
-        || cov.outOfBoundsFiles.length > 0,
+        || oobFiles.length > 0,
       )
       if (hardRisk) return true
       if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) return true
@@ -1651,6 +1675,7 @@ export class OrchestratorController {
     rt.isolatedWorkerCriteriaOnly = false
     rt.isolatedWorkerHadThrashing = false
     rt.isolatedWorkerHardCapped = false
+    rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
   }
 
@@ -1741,7 +1766,9 @@ export class OrchestratorController {
       const tgtFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
       const coverage = analyzePlanCoverage(tgtFiles, modFiles, rt.workspaceRoot)
       const testAudit = detectTouchedTestFiles(modFiles, tgtFiles, rt.workspaceRoot)
-      const oobFiles = coverage.outOfBoundsFiles
+      const oobFiles = this._filterExistingOutOfBounds(coverage.outOfBoundsFiles, rt.workspaceRoot)
+      const suppressMissed = modFiles.length === 0 && ((rt.isolatedWorkerShellWrites || 0) > 0 || (rt.executorWriteCallsInTurn || 0) > 0)
+      const missedFiles = suppressMissed ? [] : coverage.missedTargetFiles
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(fromExecRoute),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
@@ -1753,7 +1780,7 @@ export class OrchestratorController {
         verification: rt.verifyEvidence,
         modifiedFiles: modFiles,
         outOfBoundsFiles: oobFiles,
-        missedTargetFiles: coverage.missedTargetFiles,
+        missedTargetFiles: missedFiles,
         touchedTestFiles: testAudit.touchedTestFiles,
       }))
       return true
@@ -2160,6 +2187,7 @@ export class OrchestratorController {
     const toolMeta = execution?.tool?.metadata ?? execution?.metadata ?? null
     return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
+      verifyCommand: rt?.verifyEvidence?.command || '',
     })
   }
 
@@ -2399,6 +2427,14 @@ export class OrchestratorController {
               executor: formatRoute(effective.executor),
               summary,
               error: `Isolated Worker "${resumeWorkerId}" is already running.`,
+            }
+          }
+          if (this.maxWorkerResumes > 0 && (existing.reworkCount || 0) >= this.maxWorkerResumes) {
+            return {
+              handedOff: false,
+              executor: formatRoute(effective.executor),
+              summary,
+              error: `Isolated Worker "${resumeWorkerId}" reached max resume waves (${this.maxWorkerResumes}). Spawn a fresh Worker or finish with a scoped inline/self handoff.`,
             }
           }
           if (this.workers.countRunning(sessionId) >= maxWorkers) {

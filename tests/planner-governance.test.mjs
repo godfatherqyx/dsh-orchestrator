@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { OrchestratorStore } from '../src/storage.js'
 import { OrchestratorController } from '../src/state-machine.js'
-import { buildProtocolSection } from '../src/protocol.js'
+import {
+  buildProtocolSection,
+  checkToolGuard,
+  detectMutatingShellCommand,
+  matchVerifyCommand,
+} from '../src/protocol.js'
 import {
   classifyVerifyCommand,
   evaluateExecutionEfficiency,
@@ -473,6 +478,247 @@ test('Goal 2b: mode="self" runtime scope guardrail warns once when exceeding fil
     assert.equal(rt.plannerSelfSteps, 0)
     assert.equal(rt.plannerSelfModifiedFiles.size, 0)
     assert.equal(rt.plannerSelfScopeWarned, false)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.8.3 #1: resumeWorkerId resets waveSteps so resumed Worker gets a fresh wave budget and respects maxWorkerResumes', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-wave-reset-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    let interrupted = 0
+    const subagents = {
+      getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async () => ({ childId: 'w-wave-1', name: 'w-wave-1', result: new Promise(() => {}) }),
+      sendMessage: async () => ({ messageId: 'm-ok' }),
+      interruptByUser: async () => { interrupted += 1; return { accepted: true } },
+    }
+    const controller = new OrchestratorController({
+      store,
+      llm: createMockLlm(),
+      getSubagents: () => subagents,
+      workerNudgeSteps: 3,
+      workerWrapSteps: 4,
+      workerMaxSteps: 5,
+      maxWorkerResumes: 2,
+    })
+    const agent = createMockAgent('sess-wave')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    const h1 = await controller.executeHandoff({
+      mode: 'isolated',
+      summary: 'Wave 1',
+      plan: '- Do wave 1',
+      targetFiles: ['src/a.js'],
+    }, { agent, callId: 'hw1', signal: new AbortController().signal })
+    assert.equal(h1.handedOff, true)
+
+    const child = { id: 'w-wave-1', header: { parentSessionId: 'sess-wave', origin: 'subagent' } }
+    for (let s = 1; s <= 5; s += 1) {
+      controller.onChildSessionEvent(child, { type: 'assistant/message', data: { step: s } }, 'sess-wave')
+    }
+    assert.equal(interrupted, 1)
+    controller.onSubagentEnd({ childId: 'w-wave-1', stopReason: 'aborted' })
+
+    // Resume for Wave 2 -> step 1 (cumulative step 6) must NOT trigger hard cap immediately!
+    const h2 = await controller.executeHandoff({
+      mode: 'isolated',
+      resumeWorkerId: 'w-wave-1',
+      summary: 'Wave 2',
+      plan: '- Finish tests',
+    }, { agent, callId: 'hw2', signal: new AbortController().signal })
+    assert.equal(h2.handedOff, true)
+    controller.onChildSessionEvent(child, { type: 'assistant/message', data: { step: 6 } }, 'sess-wave')
+    assert.equal(interrupted, 1)
+    assert.equal(controller.workers.getWorker('w-wave-1').waveSteps, 1)
+    assert.equal(controller.workers.getWorker('w-wave-1').steps, 6)
+
+    // Hitting wave ceiling again triggers 2nd interrupt at waveSteps === 5
+    for (let s = 7; s <= 10; s += 1) {
+      controller.onChildSessionEvent(child, { type: 'assistant/message', data: { step: s } }, 'sess-wave')
+    }
+    assert.equal(interrupted, 2)
+    controller.onSubagentEnd({ childId: 'w-wave-1', stopReason: 'aborted' })
+
+    // Wave 3 (2nd resume) succeeds, then Wave 4 (3rd resume) is rejected by maxWorkerResumes: 2
+    const h3 = await controller.executeHandoff({ mode: 'isolated', resumeWorkerId: 'w-wave-1', summary: 'Wave 3', plan: '- Last try' }, { agent, callId: 'hw3', signal: new AbortController().signal })
+    assert.equal(h3.handedOff, true)
+    controller.onSubagentEnd({ childId: 'w-wave-1', stopReason: 'completed' })
+
+    const h4 = await controller.executeHandoff({ mode: 'isolated', resumeWorkerId: 'w-wave-1', summary: 'Wave 4', plan: '- Too many' }, { agent, callId: 'hw4', signal: new AbortController().signal })
+    assert.equal(h4.handedOff, false)
+    assert.match(h4.error, /max resume waves \(2\)/)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.8.3 #2 & #3: read-only shell guard fixes and final_review verifyCommand pass-through', () => {
+  const allowCmds = [
+    'for f in .github/workflows/*; do cat "$f"; done',
+    "PYTHONPATH=src .venv/bin/python - <<'EOF'\nimport warnings\nimport click\nif 2 > 1:\n  print(click.__version__)\nEOF",
+    'git -C . status --porcelain',
+    'git -c core.pager=cat show HEAD:src/a.js',
+    '/usr/bin/git --version 2>&1',
+    'env -u SDKROOT -u DEVELOPER_DIR git status',
+    'export PATH=/usr/bin:$PATH; git diff --stat',
+    'unset PAGER; git status',
+    'npx tsc --project tsconfig.dist.json --noEmit',
+    'npx jest --silent',
+    'npx eslint lib',
+    'npx prettier --check lib',
+    'uv lock --check',
+  ]
+  for (const cmd of allowCmds) {
+    assert.equal(detectMutatingShellCommand(cmd).mutating, false, `expected ALLOW: ${cmd}`)
+  }
+
+  const blockCmds = [
+    'for f in *.log; do rm "$f"; done',
+    "python3 - <<'EOF'\nopen('x.txt', 'w').write('hi')\nEOF",
+    'git -C . commit -m x',
+    'npx prettier --write lib',
+    'npx eslint --fix lib',
+    'npx del-cli dist',
+    'uv pip install requests',
+    "bash <<'EOF'\nrm -rf build\nEOF",
+  ]
+  for (const cmd of blockCmds) {
+    assert.equal(detectMutatingShellCommand(cmd).mutating, true, `expected BLOCK: ${cmd}`)
+  }
+
+  // final_review pass-through allows exact/wrapped verifyCommand but blocks unrelated writes
+  const eff = { enabled: true, enforceReadOnlyInPlan: true, blockShellInPlan: false, executor: { provider: 'p', model: 'm' } }
+  const opts = { verifyCommand: 'npm test && npx prettier --write dist' }
+  assert.equal(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'npm test && npx prettier --write dist 2>&1 | tail -5' }, null, opts), undefined)
+  assert.ok(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'rm -rf dist' }, null, opts))
+})
+
+test('v0.8.3 #4: matchVerifyCommand handles 2>&1, echo markers, and | tail while rejecting extra mutating commands', async () => {
+  assert.deepEqual(matchVerifyCommand('pytest -q tests 2>&1', 'pytest -q tests'), { matched: true, matchedSubs: ['pytest -q tests'], pipedDisplay: false })
+  assert.deepEqual(matchVerifyCommand('pytest -q tests && echo ALL_PASS', 'pytest -q tests'), { matched: true, matchedSubs: ['pytest -q tests'], pipedDisplay: false })
+  assert.deepEqual(matchVerifyCommand('pytest -q tests 2>&1 | tail -5', 'pytest -q tests'), { matched: true, matchedSubs: ['pytest -q tests'], pipedDisplay: true })
+  assert.equal(matchVerifyCommand('npm test && rm -rf x', 'npm test').matched, false)
+
+  // Integration: Inline run with `2>&1 | tail -5` marks unconfirmed (not not-observed) -> skips smart final review
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-verify-pipe-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'smart',
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const agent = createMockAgent('sess-vpipe')
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    await controller.executeHandoff({
+      mode: 'inline',
+      summary: 'Fix short help',
+      plan: '- Edit utils.py',
+      targetFiles: ['src/utils.py'],
+      verifyCommand: 'pytest -q tests',
+    }, { agent, callId: 'hv1', signal: new AbortController().signal })
+
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { callId: 'e1', name: 'edit', arguments: JSON.stringify({ filePath: '/workspace/app/src/utils.py' }) } })
+    controller.onSessionEvent(agent.session, { type: 'tool/call', data: { callId: 'b1', name: 'bash', arguments: JSON.stringify({ command: 'pytest -q tests 2>&1 | tail -5' }) } })
+    controller.onToolPostExecute({ agent, callId: 'b1' }, { output: { exitCode: 0, timedOut: false, aborted: false, signal: null }, isError: false })
+    controller.onSessionEvent(agent.session, { type: 'tool/result', data: { callId: 'b1', isError: false } })
+
+    assert.equal(controller._runtimeFor('sess-vpipe').verifyEvidence.status, 'unconfirmed')
+    assert.equal(Boolean(controller.onTurnStopping({ agent })), false)
+    assert.equal(agent.steered.length, 0)
+    assert.equal(store.getSession('sess-vpipe').firstPassTurns, 1)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.8.3 #5 & #6: high-context upgrades inline hint, escalating planning nudges, shell-write tracking & deleted temp OOB filter', async () => {
+  // 1. >=100K overrides requestedMode: 'inline' under policyMode: 'auto'
+  assert.deepEqual(
+    resolveExecutionMode({ policyMode: 'auto', requestedMode: 'inline', lastBilledInput: 120000, autoIsolatedContextTokens: 100000 }),
+    { mode: 'isolated', reason: 'high_context' },
+  )
+
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v083-combo-'))
+  let store
+  try {
+    await mkdir(join(dir, 'src'), { recursive: true })
+    await writeFile(join(dir, 'src/a.js'), 'export const a = 1\n')
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      finalReview: 'smart',
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    const subagents = {
+      getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async () => ({ childId: 'w-sh-1', name: 'w-sh-1', result: new Promise(() => {}) }),
+      sendMessage: async () => ({ messageId: 'm1' }),
+    }
+    const controller = new OrchestratorController({ store, llm: createMockLlm(), getSubagents: () => subagents })
+    assert.equal(controller.maxPlanNudgesPerPhase, 5)
+
+    const agent = createMockAgent('sess-combo', dir)
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    // 2. Escalating planning nudges fire at 5, 10, 15 (URGENT)
+    const nudges = []
+    for (let s = 1; s <= 15; s += 1) {
+      const dec = await controller.onPreStep({ agent, messages: [], step: s, signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [] }))
+      if (dec.messages.length > 0) nudges.push({ step: s, text: dec.messages[0].content[0].text })
+    }
+    assert.equal(nudges.length, 3)
+    assert.match(nudges[2].text, /URGENT/)
+
+    // 3. Deleted temp OOB file inside existing workspaceRoot is filtered out
+    const filtered = controller._filterExistingOutOfBounds(['src/a.js', '.tmp-check/deleted.mjs'], dir)
+    assert.deepEqual(filtered, ['src/a.js'])
+
+    // 4. Isolated Worker doing shell-scripted edits does not falsely report missedTargetFiles
+    await controller.executeHandoff({
+      mode: 'isolated',
+      summary: 'Bulk update',
+      plan: '- Update via script',
+      targetFiles: ['src/a.js', 'src/b.js'],
+      verifyCommand: 'npm test',
+    }, { agent, callId: 'hs1', signal: new AbortController().signal })
+    const child = { id: 'w-sh-1', header: { parentSessionId: 'sess-combo', origin: 'subagent' } }
+    controller.onChildSessionEvent(child, { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'python3 -c "open(\'src/a.js\',\'w\').write(\'x\')"' }) } }, 'sess-combo')
+    controller.onChildSessionEvent(child, { type: 'tool/call', data: { callId: 'c2', name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } }, 'sess-combo')
+    controller.onToolPostExecute({ agent: { id: 'w-sh-1' }, callId: 'c2' }, { output: { exitCode: 0, timedOut: false, aborted: false, signal: null }, isError: false })
+    controller.onChildSessionEvent(child, { type: 'tool/result', data: { callId: 'c2', isError: false } }, 'sess-combo')
+    controller.onSubagentEnd({ childId: 'w-sh-1', stopReason: 'completed' })
+
+    const sess = store.getSession('sess-combo')
+    assert.ok(sess.history.some((h) => h.type === 'isolated_complete' && h.summary.includes('shell-scripted edits')))
+    controller.onTurnStopping({ agent })
+    if (agent.steered.length > 0) {
+      assert.doesNotMatch(agent.steered[0].content[0].text, /Unmodified targetFiles/)
+    }
   } finally {
     if (store) await store.flush()
     await rm(dir, { recursive: true, force: true })

@@ -33,7 +33,7 @@ export function buildToolDefinitions({ controller }) {
       plan: {
         type: 'string',
         required: true,
-        description: 'Concise bullets for small tasks or structured milestone spec (never paste full function bodies—leave coding and builds to the Executor).',
+        description: 'Concise bullets for small tasks or structured milestone spec (never paste full function bodies—leave coding and builds to the Executor). For mode: "self", pass ONLY a 1–3 line scope note.',
       },
       targetFiles: {
         type: 'array',
@@ -88,7 +88,7 @@ export function buildToolDefinitions({ controller }) {
       render: (_args, res) => {
         const extras = []
         if (Array.isArray(res.targetFiles) && res.targetFiles.length > 0) extras.push(`Target files: ${res.targetFiles.join(', ')}`)
-        if (res.verifyCommand) extras.push(`Verify: ${res.verifyCommand}`)
+        if (res.verifyCommand) extras.push(`Verify (run verbatim, no | tail/| head): ${res.verifyCommand}`)
         if (Array.isArray(res.replanIf) && res.replanIf.length > 0) extras.push(`Re-plan if: ${res.replanIf.join('; ')}`)
         if (res.review && res.review !== 'auto') extras.push(`Review: ${res.review}`)
         if (res.fallbackReason) extras.push(`Note: ${res.fallbackReason}`)
