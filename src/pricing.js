@@ -12,7 +12,7 @@ function numOr(v, fallback = 0) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : fallback
 }
 
-export const PRICE_TABLE_VERIFIED_AT = '2026-12-03'
+export const PRICE_TABLE_VERIFIED_AT = '2026-12-07'
 
 function freezeRate(entry) {
   const rate = {
@@ -142,6 +142,7 @@ export const OFFICIAL_MODEL_PRICING = Object.freeze({
   // ---- Google Gemini ----
   'gemini-4-neon': freezeRate({ input: 3.0, cacheRead: 0.15, cacheWrite: 3.0, output: 15.0, source: 'Google Gemini Official' }),
   'gemini-4-argon': freezeRate({ input: 2.0, cacheRead: 0.1, cacheWrite: 2.0, output: 10.0, source: 'Google Gemini Official' }),
+  'gemini-4-hydrogen': freezeRate({ input: 1.5, cacheRead: 0.075, cacheWrite: 1.5, output: 7.5, source: 'Google Gemini Official' }),
   'gemini-3.8-flash': freezeRate({ input: 0.75, cacheRead: 0.075, cacheWrite: 0.75, output: 3.75, source: 'Google Gemini Official' }),
   'gemini-3.7-flash': freezeRate({ input: 0.75, cacheRead: 0.075, cacheWrite: 0.75, output: 3.75, source: 'Google Gemini Official' }),
   'gemini-3.6-flash': freezeRate({ input: 0.75, cacheRead: 0.075, cacheWrite: 0.75, output: 3.75, source: 'Google Gemini Official' }),
