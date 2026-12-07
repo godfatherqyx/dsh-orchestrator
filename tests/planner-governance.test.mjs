@@ -606,11 +606,82 @@ test('v0.8.3 #2 & #3: read-only shell guard fixes and final_review verifyCommand
     assert.equal(detectMutatingShellCommand(cmd).mutating, true, `expected BLOCK: ${cmd}`)
   }
 
-  // final_review pass-through allows exact/wrapped verifyCommand but blocks unrelated writes
+  // final_review pass-through allows safe verification/build runners in verifyCommand,
+  // but blocks package installers (`npm ci`) or in-place formatters (`--write`), and logs pass-throughs.
   const eff = { enabled: true, enforceReadOnlyInPlan: true, blockShellInPlan: false, executor: { provider: 'p', model: 'm' } }
-  const opts = { verifyCommand: 'npm test && npx prettier --write dist' }
-  assert.equal(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'npm test && npx prettier --write dist 2>&1 | tail -5' }, null, opts), undefined)
+  const logged = []
+  const opts = {
+    verifyCommand: 'npm run build && npx ava test/foo.ts',
+    onVerifyPassThrough: (cmd) => logged.push(cmd),
+  }
+  assert.equal(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'npm run build && npx ava test/foo.ts 2>&1 | tail -5' }, null, opts), undefined)
+  assert.equal(logged.length, 1)
   assert.ok(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'rm -rf dist' }, null, opts))
+  assert.ok(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'npm ci && npm test' }, null, { verifyCommand: 'npm ci && npm test' }))
+  assert.ok(checkToolGuard('bash', { phase: 'planning' }, eff, 'final_review', { command: 'npm test && npx prettier --write dist' }, null, { verifyCommand: 'npm test && npx prettier --write dist' }))
+})
+
+test('v0.8.5: P1/P2/P3 read-only shell guard closes prefix-wrapper, subcommand, and final_review bypasses', () => {
+  const mustAllow = [
+    "awk '{ if ($1 > 10) print $2 }' in.txt",
+    "awk '{ print ($1 > 10) }' in.txt",
+    "sed -n '1,20p' src/app.js",
+    "sed 's/foo/bar/g' src/app.js",
+    'sort -u names.txt',
+    'uniq -c names.txt',
+    'git remote -v',
+    'git remote show origin',
+    'gh pr list',
+    'gh api repos/org/repo',
+    'go test ./...',
+    'go vet ./...',
+    'go mod graph',
+    'cargo check',
+    'cargo test',
+    'cargo clippy',
+    'cargo fmt --check',
+    'npm test',
+    'npm run lint',
+    'npm pkg get version',
+    'npm pack --dry-run',
+  ]
+  for (const cmd of mustAllow) {
+    assert.equal(detectMutatingShellCommand(cmd).mutating, false, `expected ALLOW: ${cmd}`)
+  }
+
+  // Appendix A (14 bypasses + 2 controls) plus additional P1/P2 cases
+  const mustBlock = [
+    "CI=1 bash -c 'rm -rf dist'",
+    "timeout 60 sh -c 'git checkout .'",
+    "timeout -s KILL 60 sh -c 'rm x'",
+    "cat list.txt | nohup xargs rm",
+    "nice find . -name '*.orig' -exec rm {} +",
+    "nice -n 10 bash -c 'rm x'",
+    'time eval "mv a b"',
+    'sort -o out.txt in.txt',
+    'uniq in.txt out.txt',
+    "yq -i '.a = 1' config.yaml",
+    "awk '{ print > \"out.txt\" }' in.txt",
+    "sed 'w out.txt' in.txt",
+    'git remote add upstream https://example.com/x.git',
+    'git remote set-url origin https://example.com/x.git',
+    'gh pr merge 12',
+    'gh api -X POST /repos/o/r',
+    'gh api -f a=1 /repos/o/r',
+    'go mod tidy',
+    'go fmt ./...',
+    'cargo fmt',
+    'cargo clippy --fix',
+    'npm exec -- prettier --write .',
+    'npm pkg set version=2.0.0',
+    'pnpm dlx prettier --write .',
+    'yarn dlx rimraf dist',
+    'cat list.txt | xargs rm',
+    "bash -c 'rm -rf dist'",
+  ]
+  for (const cmd of mustBlock) {
+    assert.equal(detectMutatingShellCommand(cmd).mutating, true, `expected BLOCK: ${cmd}`)
+  }
 })
 
 test('v0.8.3 #4: matchVerifyCommand handles 2>&1, echo markers, and | tail while rejecting extra mutating commands', async () => {

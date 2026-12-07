@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.4-f59e0b?style=flat-square" alt="Version 0.8.4" />
+  <img src="https://img.shields.io/badge/Version-0.8.5-f59e0b?style=flat-square" alt="Version 0.8.5" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -65,15 +65,18 @@ In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](http
 - **Arm C (DSH-Orchestrator `auto`)**: Flagship Planner + economical Executor with `executionMode: "auto"`, `finalReview: "smart"`, **no dedicated Reviewer and no Fallback Executor**
 - **Uniform Guardrails**: Identical `$1.50`/task budget cap (`$4.00`/task for the higher-rate `gpt-6.2-sol` campaign), 20-minute wall-clock timeout, and frozen per-token price table across all arms; every task is kept in every table, including micro-tasks where orchestration does not pay off.
 
-### Core Track Summary (10 Real-World Tasks, Round 1)
+### Core Track Summary (10 Dev-Set Tasks, `n = 1` per cell, measured on `v0.8.2` / `v0.8.3`)
 
-| Model Pair (Planner + Executor) | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | Runs Breaking Tests (A / B / C) | Counterfactual Calibration |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-max` + `qwen3.8-flash`** | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | **26%** | **40%** | 0 / 2 / **0** | +9.7% ($4.75 vs $4.33) |
-| **`hy4std` + `hy4flash`** \* | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | **30%** | **39%** | 1 / 1 / **0** | -4.0% ($3.14 vs $3.27) |
-| **`gpt-6.2-sol` + `hy4flash`** \* | 80% / 80% / 70% | $4.44 / $0.26 / **$3.04** | **31%** | **53%** | 0 / 0 / **0** | +71.9% ($7.62 vs $4.44) |
+> **Version & Sample-Size Disclosure**: The figures below are **Round 1 Dev Set** results (`10 core tasks × 1 run` per pair; Qwen and Hunyuan ran on `v0.8.2`, `gpt-6.2-sol` ran on `v0.8.3`). Fresh isolated `n = 3` repeats and held-out evaluation are pending for `v0.8.5`.
+
+| Model Pair (Planner + Executor) | Measured Version | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost / Pass USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | Runs Breaking Tests (A / B / C) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-max` + `qwen3.8-flash`** | `v0.8.2` | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | $0.54 / $0.46 / **$0.36** | **26%** | **40%** | 0 / 2 / **0** |
+| **`hy4std` + `hy4flash`** \* | `v0.8.2` | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | $0.41 / **$0.05** / $0.29 | **30%** | **39%** | 1 / 1 / **0** |
+| **`gpt-6.2-sol` + `hy4flash`** \* | `v0.8.3` | 80% / 80% / 70% | $4.44 / $0.26 / **$3.04** | $0.56 / **$0.03** / $0.43 | **31%** | **53%** | 0 / 0 / **0** |
 
 > \* **Pricing Transparency Note**: The `hy4std + hy4flash` campaign initially ran 25 of 30 Core cells on `workbuddy/hy4flash-free` before hitting an upstream daily quota limit (HTTP 429) on the final 5 cells (re-run on paid `workbuddy/hy4flash`); the `gpt-6.2-sol + hy4flash` campaign completed all 36 cells with zero 429 errors on `workbuddy/hy4flash-free` via a two-account pool. Both campaigns were uniformly repriced using official paid `hy4flash` rates (`$0.07` input / `$0.003` cache read / `$0.07` cache write / `$0.28` output per 1M tokens).
+> \* **Cost per Passed Task vs Arm B**: When the cheap model is strong on its own (both `hy4flash` pairs), **standalone Arm B achieved the lowest cost per passed task (`\$0.03–\$0.05` vs `\$0.29–\$0.43` for Arm C)**. Arm C's value is **matching flagship reliability on hard tasks Arm B fails (`T03`/`T10`) while cutting flagship steps/quota by 39%–53%**; when you know a task is easy for the small model, use **Direct mode** or the small model directly.
 
 ### Extension Track Summary (Multi-Turn `E01` & High-Context `E02`)
 
@@ -228,7 +231,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.8.4` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Counterfactual `plannerOnlyUsd` verbosity cap (`1.5×` observed Planner avg output) & Planner steady-hit normalization for Executor steps, plus read-only shell guard fixes for `command -v`/`-V`, `uv python list|find|dir`, and `exit`/`return` |
+| `v0.8.5` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 read-only shell guard hardening (unwrap `CI=1`/`timeout`/`nice` prefixes before inspecting wrapped shells/`ssh`; tighten `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` subcommand rules; restrict `final_review` `verifyCommand` pass-through to safe runners with audit history), plus benchmark version/`n`/cost-per-pass transparency in README |
+| `v0.8.4` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Counterfactual `plannerOnlyUsd` verbosity cap (`1.5×` observed Planner avg output) & Planner steady-hit normalization for Executor steps, plus read-only shell guard fixes for `command -v`/`-V`, `uv python list|find|dir`, and `exit`/`return` |
 | `v0.8.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Six benchmark-driven fixes: per-wave `waveSteps` reset on `resumeWorkerId`, read-only shell guard fixes + `final_review` `verifyCommand` pass-through, safe `verifyCommand` normalization, deleted temp OOB filtering, `>=100K` auto-isolation priority + escalating 15-step planning nudges, and Worker shell-edit tracking |
 | `v0.8.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Composer capsule `pairEconomics` fix (free-Executor exemption, unpriced model hints, RPC race & live refresh), `mode: "self"` runtime scope guardrail, expanded Go/Python/Java/Kotlin/C#/Ruby test-file regex, dynamic export version & docs/CI sync |
 | `v0.8.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Planner intelligence (`auto` deterministic routing, `mode: "self"`), anti-thrashing governance (micro-edit/1-tool loop audits, 45-step checkpoints, Worker 25/40/50-step governance), prose `verifyCommand` classification & skeptical evidence-first review |

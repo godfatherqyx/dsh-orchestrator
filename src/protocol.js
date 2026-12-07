@@ -464,15 +464,14 @@ function extractCommandSubstitutions(cmd) {
 }
 
 function extractSshRemoteCommand(rawCommand) {
-  // Find ssh segment(s) in raw command, skipping ssh options & target host.
+  // Find ssh segment(s) in raw command, skipping leading wrappers, ssh options & target host.
   const segments = splitShellSegments(String(rawCommand || ''))
   const remotes = []
   for (const seg of segments) {
-    const tokens = tokenizeShellSegment(seg)
-    let idx = 0
-    if (tokens[0] === 'sudo') idx += 1
-    if (tokens[idx] !== 'ssh') continue
-    idx += 1
+    const tokens = unwrapCommandTokens(tokenizeShellSegment(seg))
+    if (tokens.length === 0) continue
+    if (stripCommandWord(tokens[0]).toLowerCase() !== 'ssh') continue
+    let idx = 1
     while (idx < tokens.length) {
       const tok = tokens[idx]
       if (tok === '--') { idx += 1; break }
@@ -497,20 +496,17 @@ function extractSshRemoteCommand(rawCommand) {
 function extractWrappedShellCommands(rawCommand) {
   const out = []
   for (const seg of splitShellSegments(String(rawCommand || ''))) {
-    const tokens = tokenizeShellSegment(seg)
-    if (tokens.length === 0) continue
-    let idx = 0
-    if (tokens[0] === 'sudo') idx += 1
-    if (idx >= tokens.length) continue
-    const head = tokens[idx]
+    const unwrapped = unwrapCommandTokens(tokenizeShellSegment(seg))
+    if (unwrapped.length === 0) continue
+    const head = stripCommandWord(unwrapped[0])
     const headLower = head.toLowerCase()
 
     if (head === 'bash' || head === 'sh' || head === 'zsh' || head === 'dash' || head === 'ksh') {
-      for (let i = idx + 1; i < tokens.length; i += 1) {
-        const tok = tokens[i]
+      for (let i = 1; i < unwrapped.length; i += 1) {
+        const tok = unwrapped[i]
         if (tok === '--') break
-        if (/^-[a-zA-Z]*c$/.test(tok) && i + 1 < tokens.length) {
-          out.push({ cmd: tokens[i + 1], shell: 'bash' })
+        if (/^-[a-zA-Z]*c$/.test(tok) && i + 1 < unwrapped.length) {
+          out.push({ cmd: unwrapped[i + 1], shell: 'bash' })
           break
         }
       }
@@ -518,17 +514,17 @@ function extractWrappedShellCommands(rawCommand) {
     }
 
     if (head === 'eval') {
-      let start = idx + 1
-      if (tokens[start] === '--') start += 1
-      const inner = tokens.slice(start).join(' ').trim()
+      let start = 1
+      if (unwrapped[start] === '--') start += 1
+      const inner = unwrapped.slice(start).join(' ').trim()
       if (inner) out.push({ cmd: inner, shell: null })
       continue
     }
 
     if (head === 'xargs') {
-      let i = idx + 1
-      while (i < tokens.length) {
-        const tok = tokens[i]
+      let i = 1
+      while (i < unwrapped.length) {
+        const tok = unwrapped[i]
         if (tok === '--') { i += 1; break }
         if (tok.startsWith('-')) {
           if (XARGS_VALUE_FLAGS.has(tok)) i += 2
@@ -537,18 +533,18 @@ function extractWrappedShellCommands(rawCommand) {
         }
         break
       }
-      const inner = tokens.slice(i).join(' ').trim()
+      const inner = unwrapped.slice(i).join(' ').trim()
       if (inner) out.push({ cmd: inner, shell: null })
       continue
     }
 
     if (head === 'find') {
-      for (let i = idx + 1; i < tokens.length; i += 1) {
-        if (tokens[i] === '-exec' || tokens[i] === '-execdir' || tokens[i] === '-ok' || tokens[i] === '-okdir') {
+      for (let i = 1; i < unwrapped.length; i += 1) {
+        if (unwrapped[i] === '-exec' || unwrapped[i] === '-execdir' || unwrapped[i] === '-ok' || unwrapped[i] === '-okdir') {
           const collected = []
-          for (let j = i + 1; j < tokens.length; j += 1) {
-            if (tokens[j] === ';' || tokens[j] === '+') { i = j; break }
-            if (tokens[j] !== '{}') collected.push(tokens[j])
+          for (let j = i + 1; j < unwrapped.length; j += 1) {
+            if (unwrapped[j] === ';' || unwrapped[j] === '+') { i = j; break }
+            if (unwrapped[j] !== '{}') collected.push(unwrapped[j])
           }
           const inner = collected.join(' ').trim()
           if (inner) out.push({ cmd: inner, shell: null })
@@ -558,14 +554,14 @@ function extractWrappedShellCommands(rawCommand) {
     }
 
     if (headLower === 'pwsh' || headLower === 'powershell' || headLower === 'powershell.exe') {
-      for (let i = idx + 1; i < tokens.length; i += 1) {
-        const low = tokens[i].toLowerCase()
+      for (let i = 1; i < unwrapped.length; i += 1) {
+        const low = unwrapped[i].toLowerCase()
         if (low === '-encodedcommand' || low === '-enc' || low === '-ec') {
           out.push({ encodedPwsh: true })
           break
         }
-        if ((low === '-c' || low === '-command') && i + 1 < tokens.length) {
-          const inner = tokens.slice(i + 1).join(' ').trim()
+        if ((low === '-c' || low === '-command') && i + 1 < unwrapped.length) {
+          const inner = unwrapped.slice(i + 1).join(' ').trim()
           if (inner) out.push({ cmd: inner, shell: 'pwsh' })
           break
         }
@@ -604,7 +600,7 @@ const ALWAYS_MUTATING_COMMANDS = new Set([
 
 const GIT_READ_ONLY_SUBCOMMANDS = new Set([
   'status', 'diff', 'log', 'show', 'blame', 'rev-parse', 'ls-files', 'ls-tree', 'describe', 'shortlog', 'grep',
-  'cat-file', 'name-rev', 'for-each-ref', 'symbolic-ref', 'remote', 'fetch', 'version', '--version', 'help',
+  'cat-file', 'name-rev', 'for-each-ref', 'symbolic-ref', 'fetch', 'version', '--version', 'help',
 ])
 
 function stripCommandWord(rawTok) {
@@ -619,6 +615,18 @@ function stripCommandWord(rawTok) {
 }
 
 const ENV_ARG_FLAGS = new Set(['-u', '-C', '-S', '--unset', '--chdir', '--split-string'])
+const NICE_ARG_FLAGS = new Set(['-n', '--adjustment'])
+const TIMEOUT_ARG_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal'])
+const SUDO_ARG_FLAGS = new Set(['-u', '-g', '-C', '-h', '-p', '-r', '-t', '-T', '--user', '--group', '--chdir'])
+const IONICE_ARG_FLAGS = new Set(['-c', '-n', '-p'])
+const UNIQ_ARG_FLAGS = new Set(['-f', '-s', '-w', '--skip-fields', '--skip-chars', '--check-chars'])
+const GH_READ_ONLY_VERBS = new Set(['list', 'ls', 'view', 'status', 'diff', 'checks'])
+const GH_RESOURCE_SUBCOMMANDS = new Set(['pr', 'issue', 'repo', 'release', 'run', 'workflow', 'gist', 'cache', 'label', 'project', 'ruleset', 'variable', 'secret'])
+const GO_READ_ONLY_SUBCOMMANDS = new Set(['version', 'env', 'list', 'doc', 'vet', 'test', 'help'])
+const CARGO_READ_ONLY_SUBCOMMANDS = new Set(['metadata', 'tree', 'pkgid', 'verify-project', 'version', 'help', 'test', 'check'])
+const NPM_READ_ONLY_SUBCOMMANDS = new Set(['test', 't', 'ls', 'list', 'll', 'la', 'view', 'info', 'show', 'outdated', 'why', 'explain', 'root', 'prefix', 'bin', 'licenses', 'fund', 'query', 'search', 'help', 'version-check'])
+const SAFE_VERIFY_SCRIPT_RE = /^(?:test|tests|lint|typecheck|type-check|types|check|verify|validate|coverage|cov|vet|inspect|status)(?:[:_-](?:unit|e2e|integration|types?|lint|check|ci|all|fast|watch|coverage|js|ts|py|api|web))?$/i
+const SAFE_VERIFY_SCRIPT_EXCLUDE_RE = /(?:fix|write|format|fmt|clean|deploy|publish|migrate|reset|seed|gen|generate)/i
 const GIT_GLOBAL_ARG_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env'])
 const NPX_READONLY_TOOLS = new Set(['tsc', 'jest', 'vitest', 'ava', 'tsd', 'mocha', 'tap', 'playwright', 'mypy', 'pyright', 'oxlint', 'eslint', 'prettier', 'ruff', 'biome'])
 
@@ -659,7 +667,13 @@ function unwrapCommandTokens(rawTokens) {
     }
     if (low === 'timeout') {
       idx += 1
-      while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1
+      while (idx < tokens.length) {
+        const t = tokens[idx]
+        if (t === '--') { idx += 1; break }
+        if (TIMEOUT_ARG_FLAGS.has(t)) { idx += 2; continue }
+        if (t.startsWith('-')) { idx += 1; continue }
+        break
+      }
       if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[idx])) idx += 1
       continue
     }
@@ -676,7 +690,14 @@ function unwrapCommandTokens(rawTokens) {
     }
     if (TRANSPARENT_WRAPPERS.has(low)) {
       idx += 1
-      while (idx < tokens.length && tokens[idx].startsWith('-') && low !== 'time') idx += 1
+      const argFlags = low === 'sudo' ? SUDO_ARG_FLAGS
+        : (low === 'nice' ? NICE_ARG_FLAGS : (low === 'ionice' ? IONICE_ARG_FLAGS : null))
+      while (idx < tokens.length && tokens[idx].startsWith('-') && low !== 'time') {
+        const t = tokens[idx]
+        if (t === '--') { idx += 1; break }
+        if (argFlags && argFlags.has(t)) { idx += 2; continue }
+        idx += 1
+      }
       continue
     }
     break
@@ -702,6 +723,80 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
   }
   if ((cmdLow === 'sed' || cmdLow === 'perl' || cmdLow === 'ruby') && rest.some((t) => /^-[a-zA-Z]*i/.test(t) || t === '--in-place' || t.startsWith('--in-place='))) {
     return { mutating: true, pattern: `in-place ${cmdLow} edit` }
+  }
+  if (cmdLow === 'yq' && rest.some((t) => /^-[a-zA-Z]*i/.test(t) || t === '--inplace' || t.startsWith('--inplace='))) {
+    return { mutating: true, pattern: 'in-place yq edit' }
+  }
+  if (cmdLow === 'sort' && rest.some((t) => /^-[a-zA-Z]*o$/.test(t) || t === '--output' || t.startsWith('--output='))) {
+    return { mutating: true, pattern: 'mutating sort -o output' }
+  }
+  if (cmdLow === 'uniq') {
+    const positionals = []
+    let afterEnd = false
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i]
+      if (!afterEnd && t === '--') { afterEnd = true; continue }
+      if (!afterEnd && t.startsWith('-')) {
+        if (UNIQ_ARG_FLAGS.has(t)) i += 1
+        continue
+      }
+      positionals.push(t)
+    }
+    if (positionals.length >= 2 && positionals[1] !== '-') {
+      return { mutating: true, pattern: 'mutating uniq output file' }
+    }
+  }
+  if (cmdLow === 'sed') {
+    const scripts = []
+    let hasExprFlag = false
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i]
+      if (t === '-e' || t === '--expression') {
+        hasExprFlag = true
+        if (i + 1 < rest.length) { scripts.push(rest[i + 1]); i += 1 }
+      } else if (t.startsWith('--expression=')) {
+        hasExprFlag = true
+        scripts.push(t.slice('--expression='.length))
+      } else if (t === '-f' || t === '--file') {
+        hasExprFlag = true
+        i += 1
+      } else if (!hasExprFlag && !t.startsWith('-')) {
+        scripts.push(t)
+        break
+      }
+    }
+    for (const sc of scripts) {
+      if (/(?:^|[;:\n])\s*(?:\d+(?:,\s*(?:\d+|\$))?\s*)?w\s+\S/.test(sc)
+        || /s(.)(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[a-zA-Z0-9]*w\s+\S/.test(sc)
+        || /(?:^|[;:\n])\s*(?:\d+(?:,\s*(?:\d+|\$))?\s*)?e(?:\s+\S|$)/.test(sc)) {
+        return { mutating: true, pattern: 'mutating sed write/exec' }
+      }
+    }
+  }
+  if (cmdLow === 'awk' || cmdLow === 'gawk' || cmdLow === 'mawk' || cmdLow === 'nawk') {
+    const scripts = []
+    let hasSourceFlag = false
+    for (let i = 0; i < rest.length; i += 1) {
+      const t = rest[i]
+      if (t === '-e' || t === '--source') {
+        hasSourceFlag = true
+        if (i + 1 < rest.length) { scripts.push(rest[i + 1]); i += 1 }
+      } else if (t.startsWith('--source=')) {
+        hasSourceFlag = true
+        scripts.push(t.slice('--source='.length))
+      } else if (t === '-F' || t === '-v' || t === '-f' || t === '--file' || t === '--field-separator' || t === '--assign') {
+        if (t === '-f' || t === '--file') hasSourceFlag = true
+        i += 1
+      } else if (!hasSourceFlag && !t.startsWith('-')) {
+        scripts.push(t)
+        break
+      }
+    }
+    for (const sc of scripts) {
+      if (/(?:\bprint(?:f)?\b[^;}\n()]*>>?\s*(?:["'][^"']+["']|[A-Za-z_./$])|\bprint(?:f)?\b[^;}\n]*\|\s*["']|\bsystem\s*\()/.test(sc)) {
+        return { mutating: true, pattern: 'mutating awk output/system' }
+      }
+    }
   }
   if (cmdLow === 'git') {
     let subIdx = -1
@@ -731,9 +826,88 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
       if (!subRest.some((t) => t === '--get' || t === '--get-all' || t === '--list' || t === '-l')) {
         return { mutating: true, pattern: 'mutating git config' }
       }
+    } else if (sub === 'remote') {
+      const remoteSub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (remoteSub && remoteSub !== 'show' && remoteSub !== 'get-url') {
+        return { mutating: true, pattern: `mutating git remote ${remoteSub}` }
+      }
     } else if (!GIT_READ_ONLY_SUBCOMMANDS.has(sub)) {
       return { mutating: true, pattern: `mutating git ${sub}` }
     }
+  }
+  if (cmdLow === 'gh') {
+    if (rest.length === 0 || rest.some((t) => t === '--version' || t === '--help' || t === '-h')) {
+      return { mutating: false }
+    }
+    const sub = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+    const subIdx = rest.findIndex((t) => !t.startsWith('-'))
+    const subRest = subIdx >= 0 ? rest.slice(subIdx + 1) : []
+    if (!sub || sub === 'status' || sub === 'search' || sub === 'help') {
+      return { mutating: false }
+    }
+    if (sub === 'auth') {
+      const authSub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (authSub === 'status') return { mutating: false }
+      return { mutating: true, pattern: `mutating gh auth ${authSub}`.trim() }
+    }
+    if (sub === 'api') {
+      for (let i = 0; i < subRest.length; i += 1) {
+        const t = subRest[i]
+        if (t === '-f' || t === '-F' || t === '--field' || t === '--raw-field' || t === '--input'
+          || t.startsWith('--field=') || t.startsWith('--raw-field=') || t.startsWith('--input=')) {
+          return { mutating: true, pattern: 'mutating gh api' }
+        }
+        if (t === '-X' || t === '--method') {
+          const m = (subRest[i + 1] || '').toUpperCase()
+          if (m && m !== 'GET' && m !== 'HEAD') return { mutating: true, pattern: `mutating gh api -X ${m}` }
+          i += 1
+        } else if (/^-X(?!GET$|HEAD$).+/i.test(t) || (/^--method=/i.test(t) && !/^--method=(?:GET|HEAD)$/i.test(t))) {
+          return { mutating: true, pattern: 'mutating gh api' }
+        }
+      }
+      return { mutating: false }
+    }
+    if (GH_RESOURCE_SUBCOMMANDS.has(sub)) {
+      const verb = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (GH_READ_ONLY_VERBS.has(verb)) return { mutating: false }
+      return { mutating: true, pattern: `mutating gh ${sub} ${verb}`.trim() }
+    }
+    return { mutating: true, pattern: `mutating gh ${sub}` }
+  }
+  if (cmdLow === 'go') {
+    if (rest.length === 0 || rest.some((t) => t === '--version' || t === '--help' || t === '-h')) {
+      return { mutating: false }
+    }
+    const subIdx = rest.findIndex((t) => !t.startsWith('-'))
+    const sub = subIdx >= 0 ? rest[subIdx].toLowerCase() : ''
+    const subRest = subIdx >= 0 ? rest.slice(subIdx + 1) : []
+    if (!sub || GO_READ_ONLY_SUBCOMMANDS.has(sub)) return { mutating: false }
+    if (sub === 'mod') {
+      const modSub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (modSub === 'graph' || modSub === 'why' || modSub === 'verify') return { mutating: false }
+      return { mutating: true, pattern: `mutating go mod ${modSub}`.trim() }
+    }
+    return { mutating: true, pattern: `mutating go ${sub}` }
+  }
+  if (cmdLow === 'cargo') {
+    if (rest.length === 0 || rest.some((t) => t === '--version' || t === '-V' || t === '--help' || t === '-h')) {
+      return { mutating: false }
+    }
+    const subIdx = rest.findIndex((t) => !t.startsWith('-') && !t.startsWith('+'))
+    const sub = subIdx >= 0 ? rest[subIdx].toLowerCase() : ''
+    const subRest = subIdx >= 0 ? rest.slice(subIdx + 1) : []
+    if (!sub || CARGO_READ_ONLY_SUBCOMMANDS.has(sub)) return { mutating: false }
+    if (sub === 'clippy') {
+      if (subRest.some((t) => t === '--fix' || t === '--allow-dirty' || t === '--allow-staged')) {
+        return { mutating: true, pattern: 'mutating cargo clippy' }
+      }
+      return { mutating: false }
+    }
+    if (sub === 'fmt') {
+      if (subRest.includes('--check')) return { mutating: false }
+      return { mutating: true, pattern: 'mutating cargo fmt' }
+    }
+    return { mutating: true, pattern: `mutating cargo ${sub}` }
   }
   if (cmdLow === 'npx') {
     let toolIdx = -1
@@ -788,10 +962,39 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
     return { mutating: true, pattern: `mutating uv ${uvSub}` }
   }
   if (cmdLow === 'npm' || cmdLow === 'pnpm' || cmdLow === 'yarn') {
-    const sub = rest[0]?.toLowerCase() || ''
-    if (/^(?:install|ci|i|add|remove|rm|uninstall|publish|version|init|update|upgrade|link|unlink)$/.test(sub)) {
-      return { mutating: true, pattern: `mutating ${cmdLow} ${sub}` }
+    if (rest.length === 0 || rest.some((t) => t === '--version' || t === '-v' || t === '--help' || t === '-h')) {
+      return { mutating: false }
     }
+    const subIdx = rest.findIndex((t) => !t.startsWith('-'))
+    const sub = subIdx >= 0 ? rest[subIdx].toLowerCase() : ''
+    const subRest = subIdx >= 0 ? rest.slice(subIdx + 1) : []
+    if (!sub || NPM_READ_ONLY_SUBCOMMANDS.has(sub)) return { mutating: false }
+    if (sub === 'audit') {
+      if (subRest.some((t) => t.toLowerCase() === 'fix')) return { mutating: true, pattern: `mutating ${cmdLow} audit fix` }
+      return { mutating: false }
+    }
+    if (sub === 'config') {
+      const csub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (csub === 'get' || csub === 'list' || csub === 'ls') return { mutating: false }
+      return { mutating: true, pattern: `mutating ${cmdLow} config ${csub}`.trim() }
+    }
+    if (sub === 'pkg') {
+      const psub = subRest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (psub === 'get') return { mutating: false }
+      return { mutating: true, pattern: `mutating ${cmdLow} pkg ${psub}`.trim() }
+    }
+    if (sub === 'pack') {
+      if (subRest.includes('--dry-run')) return { mutating: false }
+      return { mutating: true, pattern: `mutating ${cmdLow} pack` }
+    }
+    if (sub === 'run' || sub === 'run-script') {
+      const script = subRest.find((t) => !t.startsWith('-')) || ''
+      if (script && SAFE_VERIFY_SCRIPT_RE.test(script) && !SAFE_VERIFY_SCRIPT_EXCLUDE_RE.test(script)) {
+        return { mutating: false }
+      }
+      return { mutating: true, pattern: `mutating ${cmdLow} ${sub} ${script}`.trim() }
+    }
+    return { mutating: true, pattern: `mutating ${cmdLow} ${sub}` }
   }
   if (cmdLow === 'pip' || cmdLow === 'pip3' || ((cmdLow === 'python' || cmdLow === 'python3') && rest.includes('-m') && rest.includes('pip'))) {
     if (rest.some((t) => /^(?:install|uninstall|download)$/.test(t.toLowerCase()))) {
@@ -900,6 +1103,74 @@ export function detectMutatingShellCommand(command, { shell = null, _depth = 0 }
   }
 
   return { mutating: false }
+}
+
+const SAFE_VERIFY_RUNNERS = new Set([
+  'tsc', 'mypy', 'pyright', 'pytest', 'vitest', 'jest', 'ava', 'tsd', 'mocha', 'tap',
+  'playwright', 'eslint', 'prettier', 'ruff', 'biome', 'oxlint',
+])
+
+/**
+ * Validate whether a Planner-declared verifyCommand is safe to pass through during Final Review
+ * (test/lint/typecheck/build-check runners only; never package installers, file writers, or redirections).
+ */
+export function isSafeFinalVerifyCommand(command) {
+  if (typeof command !== 'string' || !command.trim()) return false
+  const stripped = stripQuotedLiterals(command)
+    .replace(/(?:\d*>>?\s*\/dev\/null|\d+>&\d+)/g, ' ')
+  if (/(?:^|[^<])(?:>>?|&>|\|>|<>)(?!\s*&\d)/.test(stripped)) return false
+  if (extractCommandSubstitutions(command).length > 0) return false
+  if (extractWrappedShellCommands(command).length > 0) return false
+  if (/\s--(?:write|fix|apply|in-place)\b|\s-[a-zA-Z]*[iw]\b/.test(command)) return false
+
+  const segments = splitShellSegments(command)
+  if (segments.length === 0) return false
+  for (const seg of segments) {
+    const tokens = tokenizeShellSegment(seg)
+    const unwrapped = unwrapCommandTokens(tokens)
+    if (unwrapped.length === 0) continue
+    const head = stripCommandWord(unwrapped[0]).toLowerCase()
+    const rest = unwrapped.slice(1).filter((t) => !/^\d*(?:>>?\/dev\/null|>&\d+)$/.test(t))
+    if (ALWAYS_MUTATING_COMMANDS.has(head)) return false
+    if (!checkSegmentMutating(tokens).mutating) continue
+
+    if (head === 'npm' || head === 'pnpm' || head === 'yarn') {
+      const sub = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (sub === 'test' || sub === 't') continue
+      if (sub === 'run' || sub === 'run-script') {
+        const subIdx = rest.findIndex((t) => !t.startsWith('-'))
+        const script = rest.slice(subIdx + 1).find((t) => !t.startsWith('-')) || ''
+        if (script && /^(?:test|tests|lint|typecheck|type-check|types|check|verify|validate|build|compile|dist|coverage|cov|vet)(?:[:_-][a-z0-9_-]+)?$/i.test(script)
+          && !SAFE_VERIFY_SCRIPT_EXCLUDE_RE.test(script)) {
+          continue
+        }
+      }
+      return false
+    }
+    if (head === 'npx') {
+      const tool = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (tool && NPX_READONLY_TOOLS.has(tool)) continue
+      return false
+    }
+    if (SAFE_VERIFY_RUNNERS.has(head)) {
+      if (head === 'tsc' && rest.some((t) => t === '--watch' || t === '-w')) return false
+      continue
+    }
+    if (head === 'python' || head === 'python3') {
+      const mIdx = rest.indexOf('-m')
+      const mod = mIdx >= 0 ? (rest[mIdx + 1] || '').toLowerCase() : ''
+      if (mod === 'pytest' || mod === 'unittest' || mod === 'mypy' || mod === 'pyright') continue
+      return false
+    }
+    if (head === 'node' && rest.includes('--test')) continue
+    if (head === 'make') {
+      const target = rest.find((t) => !t.startsWith('-'))?.toLowerCase() || ''
+      if (/^(?:test|check|lint|build|typecheck)$/.test(target)) continue
+      return false
+    }
+    return false
+  }
+  return true
 }
 
 /**
@@ -1251,9 +1522,12 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
           (isReviewing || activeReviewKind === 'final_review')
           && options?.verifyCommand
           && matchVerifyCommand(cmd, options.verifyCommand, extractVerifySubcommands(options.verifyCommand)).matched
-          && !/file redirection|file-mutating command/.test(det.pattern || ''),
+          && isSafeFinalVerifyCommand(cmd),
         )
         if (allowFinalVerify) {
+          if (typeof options?.onVerifyPassThrough === 'function') {
+            options.onVerifyPassThrough(cmd, det.pattern || '')
+          }
           return undefined
         }
         return {

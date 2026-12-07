@@ -2188,6 +2188,12 @@ export class OrchestratorController {
     return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
+      onVerifyPassThrough: (cmd, pattern) => {
+        this.store.appendHistory(sessionId, {
+          type: 'final_verify_passthrough',
+          detail: `${cmd.slice(0, 160)}${pattern ? ` (${pattern})` : ''}`,
+        })
+      },
     })
   }
 

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.4-f59e0b?style=flat-square" alt="Version 0.8.4" />
+  <img src="https://img.shields.io/badge/Version-0.8.5-f59e0b?style=flat-square" alt="Version 0.8.5" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -65,15 +65,18 @@ flowchart LR
 - **Arm C（DSH-Orchestrator `auto`）**：旗舰 Planner + 经济 Executor，`executionMode: "auto"`、`finalReview: "smart"`，**不启用独立 Reviewer 或 Fallback Executor**
 - **统一约束**：所有组别共享相同的 `$1.50`/任务预算上限（`gpt-6.2-sol` 组因单价更高调至 `$4.00`/任务）、20 分钟墙钟超时与冻结单价表（`$/1M tokens`），全部 12 道题目（含编排不占优的微任务）均完整保留在统计中。
 
-### Core Track 汇总（10 道真实工程任务，Round 1）
+### Core Track 汇总（10 道开发集任务，每格 `n = 1`，测于 `v0.8.2` / `v0.8.3`）
 
-| 模型组合（Planner + Executor） | 通过率 (A / B / C) | 总花费 USD (A / B / C) | C 相对 A 省费 | 前沿步数节省 | 破坏已有测试 (A / B / C) | 反事实估算误差 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-max` + `qwen3.8-flash`** | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | **26%** | **40%** | 0 / 2 / **0** | +9.7%（$4.75 vs $4.33） |
-| **`hy4std` + `hy4flash`** \* | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | **30%** | **39%** | 1 / 1 / **0** | -4.0%（$3.14 vs $3.27） |
-| **`gpt-6.2-sol` + `hy4flash`** \* | 80% / 80% / 70% | $4.44 / $0.26 / **$3.04** | **31%** | **53%** | 0 / 0 / **0** | +71.9%（$7.62 vs $4.44） |
+> **版本与样本量透明声明**：下方数据为 **Round 1 Dev Set**（每组 `10 核心任务 × 1 次`，共 30 Core cell；Qwen 与 Hunyuan 组测于 `v0.8.2`，`gpt-6.2-sol` 组测于 `v0.8.3`）。`v0.8.5` 正在补齐外部沙盒隔离下的 `n = 3` 重复跑与 Held-out 盲测验证。
+
+| 模型组合（Planner + Executor） | 实测插件版本 | 通过率 (A / B / C) | 总花费 USD (A / B / C) | 单通过成本 USD/pass (A / B / C) | C 相对 A 省费 | 前沿步数节省 | 破坏已有测试 (A / B / C) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-max` + `qwen3.8-flash`** | `v0.8.2` | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | $0.54 / $0.46 / **$0.36** | **26%** | **40%** | 0 / 2 / **0** |
+| **`hy4std` + `hy4flash`** \* | `v0.8.2` | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | $0.41 / **$0.05** / $0.29 | **30%** | **39%** | 1 / 1 / **0** |
+| **`gpt-6.2-sol` + `hy4flash`** \* | `v0.8.3` | 80% / 80% / 70% | $4.44 / $0.26 / **$3.04** | $0.56 / **$0.03** / $0.43 | **31%** | **53%** | 0 / 0 / **0** |
 
 > \* **计价透明度说明**：`hy4std + hy4flash` 组最初使用 `workbuddy/hy4flash-free` 完成前 25 个 Core cell，随后触发上游每日限流（HTTP 429）导致最后 5 个 cell 中断并改用付费 `workbuddy/hy4flash` 补跑；`gpt-6.2-sol + hy4flash` 组通过 CN 双账号池由 `workbuddy/hy4flash-free` 零 429 跑通全部 36 个 cell。两组均已使用 `hy4flash` 官方付费单价（`$0.07` 输入 / `$0.003` 读缓存 / `$0.07` 写缓存 / `$0.28` 输出，每百万 tokens）对全部 Core 与 Extension cell 统一重算。
+> \* **单通过成本诚实对比（C vs B）**：当经济模型自身已很强时（两组 `hy4flash`），**Arm B 单跑的每通过任务成本（`\$0.03–\$0.05`）显著低于 Arm C（`\$0.29–\$0.43`）**；Arm C 的核心价值在于**对标旗舰稳健度兜底（救回 Arm B 失败的 `T03`/`T10` 等复杂任务）的同时，把旗舰模型步数/订阅额度消耗砍半（39%–53%）**。如果您能提前确定任务对小模型足够简单，直接开 **Direct 模式**或用小模型单跑最省钱。
 
 ### Extension Track 汇总（多轮交互 `E01` & 高上下文维护 `E02`）
 
@@ -228,7 +231,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.8.4`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 反事实 `plannerOnlyUsd` 增加 `1.5×` Planner 平均输出封顶与 Planner 稳态命中率归一化（消除啰嗦/低缓存 Executor 虚高），补齐 `command -v`/`-V`、`uv python list|find|dir`、`exit`/`return` 只读守卫边角 |
+| `v0.8.5`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 只读 Shell 守卫加固（先 `unwrapCommandTokens` 再拆解 `bash -c`/`xargs`/`find -exec`/`eval`/`ssh`，封堵 `CI=1`/`timeout`/`nice` 前缀绕过；细化 `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` 只读子命令；收紧 `final_review` `verifyCommand` 放行并记录审计），README 补全实测版本号、`n` 与单通过成本 |
+| `v0.8.4` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 反事实 `plannerOnlyUsd` 增加 `1.5×` Planner 平均输出封顶与 Planner 稳态命中率归一化（消除啰嗦/低缓存 Executor 虚高），补齐 `command -v`/`-V`、`uv python list|find|dir`、`exit`/`return` 只读守卫边角 |
 | `v0.8.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 基于两轮 12 题实战基准的 6 项核心修复：Worker 续跑重置波次步数（`waveSteps`）、修复只读 Shell 守卫误杀与终审验收放行、`verifyCommand` 安全归一化、过滤已删临时越界文件、`>=100K` 高上下文优先隔离与 15 步强催促、Worker 脚本改文件计数 |
 | `v0.8.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复对话胶囊 `pairEconomics`（免费 Executor 豁免、未定价模型提示、RPC 竞态与即时刷新）、`mode: "self"` 运行态越界护栏、扩展 Go/Python/Java/Kotlin/C#/Ruby 测试篡改正则、动态导出版本与文档/CI 同步 |
 | `v0.8.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Planner 智能分级（`auto` 确定性路由、`mode: "self"`）、反抖动治理（微编辑/单工具串行审计、45 步检查点、Worker 25/40/50 步治理）、散文 `verifyCommand` 归类与怀疑式证据终审 |

@@ -1,4 +1,4 @@
-# DSH-Orchestrator (v0.8.4)
+# DSH-Orchestrator (v0.8.5)
 
 DSH-Orchestrator brings **Planner ↔ Executor** (inline same-session routing plus optional **Isolated Worker** `spawn` sub-sessions via `ctx.subagents` with `maxDepth: 1` and optional dedicated **Reviewer**) and **quantified cost savings** to DeepSeek Harness (DSH), while preserving the prompt prefix / KV-cache.
 

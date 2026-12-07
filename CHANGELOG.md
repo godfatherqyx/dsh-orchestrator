@@ -2,6 +2,13 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.5
+
+- **Read-only Shell Guard Wrapper Unwrapping (P1)**: `extractWrappedShellCommands()` and `extractSshRemoteCommand()` now run `unwrapCommandTokens()` before inspecting the command head, closing bypasses with leading env assignments (`CI=1 bash -c ...`) or wrappers (`timeout`, `nohup`, `nice`, `time`, `sudo`, `ionice`, `command`).
+- **Tighter Subcommand & Write Allow-Lists (P2)**: Blocked `sort -o`, `uniq` 2-file output, `yq -i`, quoted `sed` `w`/`e` writes, quoted `awk` redirection/`system()`, `git remote` mutating verbs (`add`/`remove`/`set-url`/etc.), mutating `gh`/`go`/`cargo` subcommands, and `npm`/`pnpm`/`yarn` `exec`/`dlx`/`pkg set`/arbitrary `run` scripts.
+- **Scoped `final_review` Verification Pass-Through (P3)**: Added `isSafeFinalVerifyCommand()` so `final_review` only passes through safe test/lint/typecheck/build-check runners matching `verifyCommand` (blocking package installers like `npm ci` or `--write`/`--fix` formatters) and logs `final_verify_passthrough` in session history.
+- **Benchmark Reporting Transparency (P5)**: Updated `README.md` / `README_en.md` benchmark tables with measured plugin versions (`v0.8.2`/`v0.8.3`), explicit `n = 1` sample-size disclosure, and cost-per-passed-task comparisons alongside Arm B.
+
 ## 0.8.4 — Counterfactual Verbosity Calibration & Shell Guard Edge Cases
 
 - **Counterfactual Ledger Calibration (`src/pricing.js`)**:
