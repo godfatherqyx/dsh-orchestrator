@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.3-f59e0b?style=flat-square" alt="Version 0.8.3" />
+  <img src="https://img.shields.io/badge/Version-0.8.4-f59e0b?style=flat-square" alt="Version 0.8.4" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -228,7 +228,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.8.3`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 基于两轮 12 题实战基准的 6 项核心修复：Worker 续跑重置波次步数（`waveSteps`）、修复只读 Shell 守卫误杀与终审验收放行、`verifyCommand` 安全归一化、过滤已删临时越界文件、`>=100K` 高上下文优先隔离与 15 步强催促、Worker 脚本改文件计数 |
+| `v0.8.4`（当前） | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 反事实 `plannerOnlyUsd` 增加 `1.5×` Planner 平均输出封顶与 Planner 稳态命中率归一化（消除啰嗦/低缓存 Executor 虚高），补齐 `command -v`/`-V`、`uv python list|find|dir`、`exit`/`return` 只读守卫边角 |
+| `v0.8.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 基于两轮 12 题实战基准的 6 项核心修复：Worker 续跑重置波次步数（`waveSteps`）、修复只读 Shell 守卫误杀与终审验收放行、`verifyCommand` 安全归一化、过滤已删临时越界文件、`>=100K` 高上下文优先隔离与 15 步强催促、Worker 脚本改文件计数 |
 | `v0.8.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 修复对话胶囊 `pairEconomics`（免费 Executor 豁免、未定价模型提示、RPC 竞态与即时刷新）、`mode: "self"` 运行态越界护栏、扩展 Go/Python/Java/Kotlin/C#/Ruby 测试篡改正则、动态导出版本与文档/CI 同步 |
 | `v0.8.1` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Planner 智能分级（`auto` 确定性路由、`mode: "self"`）、反抖动治理（微编辑/单工具串行审计、45 步检查点、Worker 25/40/50 步治理）、散文 `verifyCommand` 归类与怀疑式证据终审 |
 | `v0.8.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 遥测 JSONL WAL 防丢落盘与重启 Worker 对账、`direct_exit` 预瘦身与 KV 冷却提醒、计划漏改/测试篡改审计、卡顿提纯简报（`/orchestrator brief`）、编排税与单次通过成本、订阅制/免费档视角、软预算护栏（`/orchestrator budget`）、实测战绩榜、JSON/CSV 导出（`/orchestrator export`）与模块化 `client-src/` |

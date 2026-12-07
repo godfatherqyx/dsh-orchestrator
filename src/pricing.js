@@ -708,6 +708,23 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
   let sameBilled = 0
   let sameRead = 0
   let sameCacheWrite = 0
+  let samePlannerBilled = 0
+  let samePlannerRead = 0
+  let samePlannerCacheWrite = 0
+  let plannerOutSum = 0
+  let plannerOutCount = 0
+  for (const s of orchSteps) {
+    if (s?.role === 'planner') {
+      const out = numOr(s?.output, 0)
+      if (out > 0) {
+        plannerOutSum += out
+        plannerOutCount += 1
+      }
+    }
+  }
+  const plannerAvgOutput = plannerOutCount >= 3 ? plannerOutSum / plannerOutCount : 0
+  const executorCfOutputCap = plannerAvgOutput > 0 ? Math.round(plannerAvgOutput * 1.5) : Infinity
+
   for (const group of sessionGroups) {
     const gOrch = group.filter((s) => s?.role !== 'single')
     for (let i = 1; i < gOrch.length; i += 1) {
@@ -717,15 +734,24 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
       const pk = stepRouteKeyForPricing(prev)
       if (ck && pk && ck === pk) {
         const bi = numOr(cur?.billedInput, numOr(cur?.uncachedInput, 0) + numOr(cur?.cacheRead, 0) + numOr(cur?.cacheWrite, 0))
+        const cr = numOr(cur?.cacheRead, 0)
+        const cw = numOr(cur?.cacheWrite, 0)
         sameBilled += bi
-        sameRead += numOr(cur?.cacheRead, 0)
-        sameCacheWrite += numOr(cur?.cacheWrite, 0)
+        sameRead += cr
+        sameCacheWrite += cw
+        if (cur?.role === 'planner') {
+          samePlannerBilled += bi
+          samePlannerRead += cr
+          samePlannerCacheWrite += cw
+        }
       }
     }
   }
   const steadyHitEstimated = sameBilled === 0
   const steadyHit = sameBilled > 0 ? Math.min(0.98, Math.max(0, sameRead / sameBilled)) : 0.90
   const steadyWriteRatio = sameBilled > 0 ? Math.min(Math.max(0, 1 - steadyHit), Math.max(0, sameCacheWrite / sameBilled)) : 0
+  const plannerSteadyHit = samePlannerBilled > 0 ? Math.min(0.98, Math.max(0, samePlannerRead / samePlannerBilled)) : 0
+  const plannerSteadyWriteRatio = samePlannerBilled > 0 ? Math.min(Math.max(0, 1 - plannerSteadyHit), Math.max(0, samePlannerCacheWrite / samePlannerBilled)) : 0
 
   const resolveCounterfactualPlannerPricing = (step) => {
     if (step?.role === 'planner') {
@@ -776,22 +802,38 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
 
       const bi = numOr(s?.billedInput, numOr(s?.uncachedInput, 0) + numOr(s?.cacheRead, 0) + numOr(s?.cacheWrite, 0))
       const curHit = bi > 0 ? numOr(s?.cacheRead, 0) / bi : 1
+      const rawOut = numOr(s?.output, 0)
+      const cfOutput = s?.role === 'executor' ? Math.min(rawOut, executorCfOutputCap) : rawOut
+      const cfHit = plannerSteadyHit > 0 ? plannerSteadyHit : steadyHit
+      const cfWriteRatio = plannerSteadyHit > 0 ? plannerSteadyWriteRatio : steadyWriteRatio
 
       if (isSwitch && bi > 0 && curHit < steadyHit) {
-        const cfCacheRead = Math.round(bi * steadyHit)
-        const cfCacheWrite = Math.round(bi * steadyWriteRatio)
+        const swCacheRead = Math.round(bi * steadyHit)
+        const swCacheWrite = Math.round(bi * steadyWriteRatio)
+        const swUncached = Math.max(0, bi - swCacheRead - swCacheWrite)
+        const steadyActualUsd = calculateStepCost({
+          uncachedInput: swUncached,
+          cacheRead: swCacheRead,
+          cacheWrite: swCacheWrite,
+          billedInput: bi,
+          output: rawOut,
+        }, actualStepPricing)
+        switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
+      }
+
+      if ((isSwitch || s?.role === 'executor') && bi > 0 && cfHit > 0 && curHit < cfHit) {
+        const cfCacheRead = Math.round(bi * cfHit)
+        const cfCacheWrite = Math.round(bi * cfWriteRatio)
         const cfUncached = Math.max(0, bi - cfCacheRead - cfCacheWrite)
-        const cfStep = {
+        plannerOnlyUsd += calculateStepCost({
           uncachedInput: cfUncached,
           cacheRead: cfCacheRead,
           cacheWrite: cfCacheWrite,
           billedInput: bi,
-          output: numOr(s?.output, 0),
-        }
-        plannerOnlyUsd += calculateStepCost(cfStep, stepPlannerPricing)
-
-        const steadyActualUsd = calculateStepCost(cfStep, actualStepPricing)
-        switchTaxUsd += Math.max(0, actualStepUsd - steadyActualUsd)
+          output: cfOutput,
+        }, stepPlannerPricing)
+      } else if (s?.role === 'executor' && cfOutput !== rawOut) {
+        plannerOnlyUsd += calculateStepCost({ ...s, output: cfOutput }, stepPlannerPricing)
       } else {
         plannerOnlyUsd += calculateStepCost(s, stepPlannerPricing)
       }

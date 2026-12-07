@@ -586,7 +586,7 @@ const PIPE_TO_SHELL_EXECUTABLES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', '
 const READ_ONLY_SHELL_ALLOWLIST = new Set([
   'ls', 'll', 'la', 'dir', 'pwd', 'cd', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'fd',
   'find', 'stat', 'file', 'which', 'where', 'whereis', 'type', 'readlink', 'realpath', 'dirname', 'basename',
-  'echo', 'printf', 'true', 'false', 'test', '[', '[[', 'sort', 'uniq', 'cut', 'tr', 'diff', 'cmp', 'comm',
+  'echo', 'printf', 'true', 'false', 'exit', 'return', 'test', '[', '[[', 'sort', 'uniq', 'cut', 'tr', 'diff', 'cmp', 'comm',
   'jq', 'yq', 'tree', 'du', 'df', 'env', 'printenv', 'export', 'unset', 'uname', 'whoami', 'id', 'date', 'ps', 'lsof', 'uptime',
   'arch', 'od', 'nl', 'seq',
   'sed', 'awk', 'git', 'gh', 'node', 'python', 'python3', 'ruby', 'perl', 'ssh', 'curl', 'wget', 'docker',
@@ -661,6 +661,17 @@ function unwrapCommandTokens(rawTokens) {
       idx += 1
       while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1
       if (idx < tokens.length && /^\d+(?:\.\d+)?[smhd]?$/i.test(tokens[idx])) idx += 1
+      continue
+    }
+    if (low === 'command') {
+      idx += 1
+      let lookupOnly = false
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        if (tokens[idx] === '--') { idx += 1; break }
+        if (/^-[a-zA-Z]*[vV][a-zA-Z]*$/.test(tokens[idx])) lookupOnly = true
+        idx += 1
+      }
+      if (lookupOnly) return []
       continue
     }
     if (TRANSPARENT_WRAPPERS.has(low)) {
@@ -769,6 +780,9 @@ function checkSegmentMutating(segTokens, { shell = null } = {}) {
       return { mutating: false }
     }
     if (uvSub === 'pip' && /^(?:list|show|freeze|check)$/.test(uvSubs[1] || '')) {
+      return { mutating: false }
+    }
+    if (uvSub === 'python' && /^(?:list|find|dir)$/.test(uvSubs[1] || '')) {
       return { mutating: false }
     }
     return { mutating: true, pattern: `mutating uv ${uvSub}` }

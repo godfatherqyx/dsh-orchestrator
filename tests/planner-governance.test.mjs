@@ -580,6 +580,11 @@ test('v0.8.3 #2 & #3: read-only shell guard fixes and final_review verifyCommand
     'npx eslint lib',
     'npx prettier --check lib',
     'uv lock --check',
+    'command -v ruff',
+    'command -V rm',
+    'uv python list',
+    'uv python find',
+    'arch -arm64 git --version || exit 0',
   ]
   for (const cmd of allowCmds) {
     assert.equal(detectMutatingShellCommand(cmd).mutating, false, `expected ALLOW: ${cmd}`)
@@ -593,6 +598,8 @@ test('v0.8.3 #2 & #3: read-only shell guard fixes and final_review verifyCommand
     'npx eslint --fix lib',
     'npx del-cli dist',
     'uv pip install requests',
+    'command rm x',
+    'uv python install 3.12',
     "bash <<'EOF'\nrm -rf build\nEOF",
   ]
   for (const cmd of blockCmds) {

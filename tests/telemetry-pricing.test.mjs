@@ -339,3 +339,24 @@ test('v0.7.0: per-segment active Planner baseline & tier-cliff / cold-switch hel
   const sv = calculateOrchestratorSavings(steps, { provider: 'cheap', model: 'planner' }, overrides)
   assert.ok(sv.savedUsd > 0, `expected positive savedUsd, got ${sv.savedUsd}`)
 })
+
+test('v0.8.4: counterfactual plannerOnlyUsd caps verbose Executor output at 1.5x Planner avg and normalizes Executor cache hit', () => {
+  const overrides = {
+    'concise/planner': { input: 2.0, cacheRead: 0.1, cacheWrite: 2.5, output: 10.0 },
+    'verbose/executor': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+  }
+  const steps = [
+    extractStepUsage({ ts: 1000, turn: 1, step: 1, role: 'planner', provider: 'concise', model: 'planner', usage: { inputTokens: 5_000, cacheReadTokens: 95_000, outputTokens: 200 } }),
+    extractStepUsage({ ts: 2000, turn: 1, step: 2, role: 'planner', provider: 'concise', model: 'planner', usage: { inputTokens: 5_000, cacheReadTokens: 95_000, outputTokens: 200 } }),
+    extractStepUsage({ ts: 3000, turn: 1, step: 3, role: 'planner', provider: 'concise', model: 'planner', usage: { inputTokens: 5_000, cacheReadTokens: 95_000, outputTokens: 200 } }),
+    // Verbose + lower-cache-hit Executor step (same route steady hit is 95%, step hit is 50%, output is 1000 vs Planner avg 200)
+    extractStepUsage({ ts: 4000, turn: 1, step: 4, role: 'executor', provider: 'verbose', model: 'executor', usage: { inputTokens: 50_000, cacheReadTokens: 50_000, outputTokens: 1_000 } }),
+    extractStepUsage({ ts: 5000, turn: 1, step: 5, role: 'executor', provider: 'verbose', model: 'executor', usage: { inputTokens: 50_000, cacheReadTokens: 50_000, outputTokens: 1_000 } }),
+  ]
+  const sv = calculateOrchestratorSavings(steps, { provider: 'concise', model: 'planner' }, overrides)
+  // Planner 3 steps: 3 * (5000*2 + 95000*0.1 + 200*10)/1e6 = 3 * 0.0215 = $0.0645
+  // Executor 2 steps (calibrated: 95% Planner steady hit + 300 output cap = 1.5 * 200):
+  //   each step = (5000*2 + 95000*0.1 + 300*10)/1e6 = $0.0225 -> 2 * 0.0225 = $0.045
+  // Total calibrated plannerOnlyUsd = $0.1095 (uncalibrated would be $0.0645 + 2*0.115 = $0.2945)
+  assert.equal(Number(sv.plannerOnlyUsd.toFixed(4)), 0.1095)
+})

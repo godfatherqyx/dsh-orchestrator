@@ -2,6 +2,13 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.4 — Counterfactual Verbosity Calibration & Shell Guard Edge Cases
+
+- **Counterfactual Ledger Calibration (`src/pricing.js`)**:
+  - Added cross-model output verbosity & cache-hit calibration in `calculateOrchestratorSavings()`: when `>= 3` Planner steps with output exist, counterfactual Executor output is capped at `1.5×` observed Planner average output, and Executor steps with lower cache hit than the Planner's own steady-state hit are normalized to the Planner's steady cache hit rather than penalizing a concise Planner for a verbose/cold-cache cheap Executor.
+- **Read-Only Shell Guard Edge Cases (`src/protocol.js`)**:
+  - Allowed POSIX `command -v` / `command -V` lookup-only probes (while still unwrapping and checking `command <cmd>`), `uv python list|find|dir`, and shell `exit` / `return` keywords.
+
 ## 0.8.3 — Benchmark-Driven Governance, Shell Guard & Verify Matching Fixes
 
 Six high-impact fixes derived from two full 12-task benchmark rounds (`qwen4-max` + `qwen3.8-flash` and `hy4std` + `hy4flash-free`, zero new config keys):
