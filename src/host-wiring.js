@@ -100,11 +100,11 @@ export function buildToolDefinitions({ controller }) {
         } else if (res.mode === 'self') {
           text = `[orchestrator: planner self-execute] Keeping this turn on Planner (${res.executor}): ${res.summary}.${extraText}\nFile tools (edit/write) and shell commands are UNLOCKED on Planner for THIS turn only (Read-Only Guard restores automatically on the next turn). Complete the task cleanly and verify real output.`
         } else if (res.mode === 'isolated' && res.resumed) {
-          text = `[orchestrator: isolated worker resumed] Sent follow-up fix instructions to Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax); wait for the Worker completion notice.`
+          text = `[orchestrator: isolated worker resumed] Sent follow-up fix instructions to Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax). END YOUR TURN immediately with a brief status line — do NOT call wait_agent, send_message, or bash to poll or micromanage the running Worker; DSH delivers the completion notice automatically.`
         } else if (res.mode === 'isolated') {
-          text = `[orchestrator: isolated worker started] Delegated to isolated Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax) and will receive the Worker completion notice automatically.`
+          text = `[orchestrator: isolated worker started] Delegated to isolated Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax). Unless spawning another independent parallel Worker right now, END YOUR TURN immediately with a brief status line — do NOT call wait_agent, send_message, or bash to poll or micromanage the running Worker; DSH delivers the completion notice automatically.`
         } else {
-          text = `[orchestrator: phase -> executing] Plan handed off to Executor (${res.executor}): ${res.summary}.${extraText}\nBegin carrying out the plan in batches from the next step. File tools (edit/write) are FULLY UNLOCKED in Execution phase — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
+          text = `[orchestrator: phase -> executing] YOU are now the Executor (${res.executor}) in this session (inline mode — no background Worker was spawned): ${res.summary}.${extraText}\nStart carrying out the plan directly in batches from the next step (do NOT call wait_agent). File tools (edit/write) are FULLY UNLOCKED — prefer edit/write over bash heredocs or inline python file-writing scripts. On passing all verification checks, conclude directly to the user without calling ${HANDBACK_TOOL}.`
         }
         return [{ type: 'text', text }]
       },

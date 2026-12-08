@@ -357,6 +357,26 @@ export class OrchestratorController {
     return this.workers.isManagedWorker(sessionId)
   }
 
+  _hasUnmanagedRunningSubagent(sessionId, rt) {
+    if (rt?.spawnedSubagentInExec === true) return true
+    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    if (subagents && typeof subagents.list === 'function') {
+      try {
+        for (const s of subagents.list()) {
+          if (!s) continue
+          const parentId = s.parentId || s.parentSessionId
+          if (parentId !== sessionId) continue
+          const sid = s.id || s.childId
+          if (sid && this.workers.isManagedWorker(sid)) continue
+          if (['running', 'active', 'busy'].includes(String(s.status || '').toLowerCase())) {
+            return true
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    return false
+  }
+
   onChildSessionEvent(session, event, parentSessionId) {
     if (!session?.id || !event) return
     const w = this.workers.recordChildEvent(session.id, event)
@@ -2182,12 +2202,20 @@ export class OrchestratorController {
     if (!this.isReady(effective)) return undefined
     const state = this.store.ensureSession(sessionId)
     const rt = this.runtime.get(sessionId)
+    if (state.phase === 'executing' && ['spawn_agent', 'agent', 'invoke_subagent'].includes(execution.name) && rt) {
+      rt.spawnedSubagentInExec = true
+    }
+    const activeWorkerCount = this.workers.countRunning(sessionId)
+    const hasUnmanagedSubagent = this._hasUnmanagedRunningSubagent(sessionId, rt)
     const activeReviewKind = rt?.activeReviewKind || null
     const toolArgs = execution?.arguments ?? execution?.args ?? null
     const toolMeta = execution?.tool?.metadata ?? execution?.metadata ?? null
     return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
+      activeWorkerCount,
+      hasUnmanagedSubagent,
+      hasActiveSubagent: activeWorkerCount > 0 || hasUnmanagedSubagent,
       onVerifyPassThrough: (cmd, pattern) => {
         this.store.appendHistory(sessionId, {
           type: 'final_verify_passthrough',
@@ -2358,6 +2386,14 @@ export class OrchestratorController {
           executor: formatRoute(effective.planner),
           summary,
           error: 'Dedicated Reviewer cannot use mode: "self"; approve concisely or hand off concrete fixes to Executor.',
+        }
+      }
+      if (this.workers.countRunning(sessionId) > 0) {
+        return {
+          handedOff: false,
+          executor: formatRoute(effective.planner),
+          summary,
+          error: 'Cannot start mode: "self" while an isolated Worker is still running in this workspace. End your turn now and wait for the automatic Worker completion notice before reviewing or editing.',
         }
       }
       if (normFiles.length > this.plannerSelfMaxFiles) {
@@ -2655,6 +2691,15 @@ export class OrchestratorController {
       fallbackReason = 'Isolated Worker unavailable (host subagents/spawn not ready); executed inline.'
     }
 
+    if (this.workers.countRunning(sessionId) > 0) {
+      return {
+        handedOff: false,
+        executor: formatRoute(effective.executor),
+        summary,
+        error: 'Cannot switch to inline Execution while an isolated Worker is still running in this workspace. End your turn now and wait for the automatic Worker completion notice (or spawn a non-overlapping isolated Worker).',
+      }
+    }
+
     // Atomic model switch: select Executor BEFORE mutating phase/handoffs/history.
     const selRes = this._trySelectModel(agent, effective.executor)
     if (!selRes.ok) {
@@ -2671,6 +2716,7 @@ export class OrchestratorController {
       rt.hadReviewReworkInTurn = true
     }
     rt.pendingReview = null
+    rt.spawnedSubagentInExec = false
     rt.activeReviewKind = null
     rt.scheduledReviewAfterStep = null
     rt.planningStepsInPhase = 0

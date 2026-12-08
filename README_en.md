@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.8.5-f59e0b?style=flat-square" alt="Version 0.8.5" />
+  <img src="https://img.shields.io/badge/Version-0.8.6-f59e0b?style=flat-square" alt="Version 0.8.6" />
   <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
@@ -231,7 +231,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Plugin version | Supported DSH host | Node.js | Notes |
 |---|---|---|---|
-| `v0.8.5` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 read-only shell guard hardening (unwrap `CI=1`/`timeout`/`nice` prefixes before inspecting wrapped shells/`ssh`; tighten `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` subcommand rules; restrict `final_review` `verifyCommand` pass-through to safe runners with audit history), plus benchmark version/`n`/cost-per-pass transparency in README |
+| `v0.8.6` (current) | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Block `wait_agent` deadlocks in inline Execution without an active subagent, block Planning `wait_agent` polling while managed `isolated` Workers run, and refuse `mode: "self"` / `inline` preemption during active Workers. |
+| `v0.8.5` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 read-only shell guard hardening (unwrap `CI=1`/`timeout`/`nice` prefixes before inspecting wrapped shells/`ssh`; tighten `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` subcommand rules; restrict `final_review` `verifyCommand` pass-through to safe runners with audit history), plus benchmark version/`n`/cost-per-pass transparency in README |
 | `v0.8.4` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Counterfactual `plannerOnlyUsd` verbosity cap (`1.5×` observed Planner avg output) & Planner steady-hit normalization for Executor steps, plus read-only shell guard fixes for `command -v`/`-V`, `uv python list|find|dir`, and `exit`/`return` |
 | `v0.8.3` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Six benchmark-driven fixes: per-wave `waveSteps` reset on `resumeWorkerId`, read-only shell guard fixes + `final_review` `verifyCommand` pass-through, safe `verifyCommand` normalization, deleted temp OOB filtering, `>=100K` auto-isolation priority + escalating 15-step planning nudges, and Worker shell-edit tracking |
 | `v0.8.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Composer capsule `pairEconomics` fix (free-Executor exemption, unpriced model hints, RPC race & live refresh), `mode: "self"` runtime scope guardrail, expanded Go/Python/Java/Kotlin/C#/Ruby test-file regex, dynamic export version & docs/CI sync |

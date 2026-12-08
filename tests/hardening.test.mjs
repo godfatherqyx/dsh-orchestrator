@@ -657,7 +657,10 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     const pTel = await remote.getTelemetry('p1')
     assert.equal(pTel.session.childSessions.length, 1)
 
-    // 7. Inline out-of-bounds edit triggers smart final review
+    // 7. Inline out-of-bounds edit triggers smart final review (after workers settle)
+    resolvers.forEach((r) => r())
+    await Promise.resolve()
+    await Promise.resolve()
     await controller.executeHandoff({
       summary: 'Small inline fix',
       plan: '- Edit a.js',
@@ -671,7 +674,6 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     controller.onTurnStopping({ agent: parentAgent })
     assert.match(parentAgent.lastSteer.content[0].text, /Out-of-bounds edits outside targetFiles/i)
 
-    resolvers.forEach((r) => r())
     await store.flush()
     await telemetry.flush()
   } finally {

@@ -1484,6 +1484,11 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
         reason: `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
       }
     }
+    if (isPlanning && toolName === 'wait_agent' && Number(options?.activeWorkerCount || 0) > 0 && !options?.hasUnmanagedSubagent) {
+      return {
+        reason: 'Tool "wait_agent" is blocked while Orchestrator isolated Worker(s) are running — DSH delivers completion notices automatically when you end your turn. Stop calling tools and end your turn now with a brief status line so you do not burn frontier polling steps.',
+      }
+    }
     if ((isReviewing || activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint' || activeReviewKind === 'efficiency_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
       return {
         reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Plan Review'} to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
@@ -1539,6 +1544,11 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     if (toolName === HANDOFF_TOOL) {
       return {
         reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
+      }
+    }
+    if (toolName === 'wait_agent' && !options?.hasActiveSubagent) {
+      return {
+        reason: `Tool "wait_agent" is blocked in inline Execution phase because no background Worker is running. YOU are now the Executor (${formatRoute(effective.executor)}) in this session — start editing and verifying directly (or call ${HANDBACK_TOOL} if blocked).`,
       }
     }
   }

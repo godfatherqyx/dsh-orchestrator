@@ -2,6 +2,11 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.8.6
+
+- **Inline `wait_agent` Deadlock Guard (`src/protocol.js`, `src/state-machine.js`, `src/host-wiring.js`)**: Blocked `wait_agent` during inline `executing` phase unless a real background subagent was spawned in that execution turn, and clarified inline handoff output (`YOU are now the Executor ... do NOT call wait_agent`) so lightweight Executors never hang waiting for a non-existent worker.
+- **Isolated Worker Polling & Preemption Guard**: Blocked `wait_agent` in `planning` phase while Orchestrator isolated Worker(s) are running (when no unmanaged subagent exists), refused `mode: "self"` and `inline` handoffs while an isolated Worker is still active in the workspace, and tightened isolated handoff/resume messages to instruct ending the turn immediately for automatic completion delivery.
+
 ## 0.8.5
 
 - **Read-only Shell Guard Wrapper Unwrapping (P1)**: `extractWrappedShellCommands()` and `extractSshRemoteCommand()` now run `unwrapCommandTokens()` before inspecting the command head, closing bypasses with leading env assignments (`CI=1 bash -c ...`) or wrappers (`timeout`, `nohup`, `nice`, `time`, `sudo`, `ionice`, `command`).

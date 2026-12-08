@@ -802,3 +802,144 @@ test('v0.8.3 #5 & #6: high-context upgrades inline hint, escalating planning nud
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.8.6: checkToolGuard blocks wait_agent in inline executing and during active isolated workers', () => {
+  const effective = {
+    enabled: true,
+    planner: { provider: 'openai-codex', model: 'gpt-6.2-sol' },
+    executor: { provider: 'openai-codex', model: 'gpt-6-luna' },
+    enforceReadOnlyInPlan: true,
+    blockShellInPlan: false,
+    failoverConsecutiveErrors: 3,
+  }
+
+  // Inline executing without subagent -> wait_agent blocked; with subagent -> allowed
+  const execBlocked = checkToolGuard('wait_agent', { phase: 'executing' }, effective, null, { timeout_ms: 3600000 }, null, { hasActiveSubagent: false })
+  assert.ok(execBlocked)
+  assert.match(execBlocked.reason, /inline Execution phase/i)
+
+  assert.equal(
+    checkToolGuard('wait_agent', { phase: 'executing' }, effective, null, { timeout_ms: 10000 }, null, { hasActiveSubagent: true }),
+    undefined,
+  )
+
+  // Planning with active managed isolated worker -> wait_agent blocked; without -> allowed; with unmanaged -> allowed
+  const planBlocked = checkToolGuard('wait_agent', { phase: 'planning' }, effective, null, { timeout_ms: 10000 }, null, { activeWorkerCount: 1, hasUnmanagedSubagent: false })
+  assert.ok(planBlocked)
+  assert.match(planBlocked.reason, /isolated Worker/i)
+
+  assert.equal(
+    checkToolGuard('wait_agent', { phase: 'planning' }, effective, null, { timeout_ms: 10000 }, null, { activeWorkerCount: 0, hasUnmanagedSubagent: false }),
+    undefined,
+  )
+  assert.equal(
+    checkToolGuard('wait_agent', { phase: 'planning' }, effective, null, { timeout_ms: 10000 }, null, { activeWorkerCount: 1, hasUnmanagedSubagent: true }),
+    undefined,
+  )
+})
+
+test('v0.8.6: controller blocks wait_agent polling & self/inline preemption while isolated Worker runs, and renders clear handoff guidance', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v086-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      enforceReadOnlyInPlan: true,
+      planner: { provider: 'qwen-token-plan-cn', model: 'qwen4-max' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    let settleWorker
+    const workerPromise = new Promise((resolve) => { settleWorker = resolve })
+    const subagents = {
+      getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async () => ({ childId: 'w-86-1', name: 'w-86-1', result: workerPromise }),
+      sendMessage: async () => ({ messageId: 'm-86-1' }),
+    }
+    const controller = new OrchestratorController({ store, llm: createMockLlm(), getSubagents: () => subagents })
+    const agent = createMockAgent('sess-v086', dir)
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    // 1. Spawn isolated worker -> blocks wait_agent, self, and inline while active
+    const isoRes = await controller.executeHandoff({
+      mode: 'isolated',
+      summary: 'Implement feature',
+      plan: '- Update src/a.js',
+      targetFiles: ['src/a.js'],
+    }, { agent, callId: 'h1', signal: new AbortController().signal })
+    assert.equal(isoRes.handedOff, true)
+    assert.equal(isoRes.mode, 'isolated')
+
+    const waitBlock = controller.checkGuard({ agent, name: 'wait_agent', arguments: { timeout_ms: 10000 } })
+    assert.ok(waitBlock)
+    assert.match(waitBlock.reason, /isolated Worker/i)
+
+    const selfBlocked = await controller.executeHandoff({
+      mode: 'self',
+      summary: 'Premature self edit',
+      plan: '- Touch src/a.js',
+      targetFiles: ['src/a.js'],
+    }, { agent, callId: 'h2', signal: new AbortController().signal })
+    assert.equal(selfBlocked.handedOff, false)
+    assert.match(selfBlocked.error, /isolated Worker is still running/)
+
+    const inlineBlocked = await controller.executeHandoff({
+      mode: 'inline',
+      summary: 'Premature inline',
+      plan: '- Touch src/b.js',
+      targetFiles: ['src/b.js'],
+    }, { agent, callId: 'h3', signal: new AbortController().signal })
+    assert.equal(inlineBlocked.handedOff, false)
+    assert.match(inlineBlocked.error, /isolated Worker is still running/)
+
+    // Settle worker -> mode: "self" succeeds
+    settleWorker({ stopReason: 'completed' })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const selfOk = await controller.executeHandoff({
+      mode: 'self',
+      summary: 'Small cleanup after worker finished',
+      plan: '- Clean comment',
+      targetFiles: ['src/a.js'],
+    }, { agent, callId: 'h4', signal: new AbortController().signal })
+    assert.equal(selfOk.handedOff, true)
+    assert.equal(selfOk.mode, 'self')
+
+    // 2. Inline mode blocks wait_agent until spawn_agent is invoked
+    const agentInline = createMockAgent('sess-v086-inline', dir)
+    controller.onAgentCreated(agentInline)
+    controller.onInboxClaimed(agentInline, { source: { kind: 'user' } }, 1)
+
+    const inlineOk = await controller.executeHandoff({
+      mode: 'inline',
+      summary: 'Fix parser',
+      plan: '- Fix lib/command.js',
+      targetFiles: ['lib/command.js'],
+    }, { agent: agentInline, callId: 'hi1', signal: new AbortController().signal })
+    assert.equal(inlineOk.handedOff, true)
+    assert.equal(inlineOk.mode, 'inline')
+
+    const inlineWaitBlock = controller.checkGuard({ agent: agentInline, name: 'wait_agent', arguments: { timeout_ms: 3600000 } })
+    assert.ok(inlineWaitBlock)
+    assert.match(inlineWaitBlock.reason, /YOU are now the Executor/)
+
+    assert.equal(controller.checkGuard({ agent: agentInline, name: 'spawn_agent', arguments: {} }), undefined)
+    assert.equal(controller.checkGuard({ agent: agentInline, name: 'wait_agent', arguments: { timeout_ms: 10000 } }), undefined)
+
+    // 3. Render output wording checks
+    const { buildToolDefinitions } = await import('../src/host-wiring.js')
+    const { handoffToolDef } = buildToolDefinitions({ controller })
+    const inlineTxt = handoffToolDef.output.render({}, inlineOk)[0].text
+    assert.match(inlineTxt, /YOU are now the Executor/)
+    assert.match(inlineTxt, /do NOT call wait_agent/)
+    const isoTxt = handoffToolDef.output.render({}, isoRes)[0].text
+    assert.match(isoTxt, /END YOUR TURN immediately/)
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
