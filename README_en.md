@@ -56,42 +56,35 @@ flowchart LR
 
 ---
 
-## Benchmark Results
+## Benchmark Results (`v0.8.6`)
 
-In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](https://github.com/godfatherqyx/dsh-orchestrator-benchmark)), we evaluated `DSH-Orchestrator v0.8.2` across 12 real GitHub PR tasks from `click`, `ky`, and `commander.js` (10 **Core Track** single-turn tasks including blinded rubric adjudication on `T07`/`T08`, plus 2 **Extension Track** multi-turn & high-context tasks `E01`/`E02`) under a controlled three-arm protocol:
+In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](https://github.com/godfatherqyx/dsh-orchestrator-benchmark)), we completed **5 formal `n = 3` campaigns (396 valid adjudicated records total)** on `DSH-Orchestrator v0.8.6` (`deeeb1e`):
+- **Dev Set (12 tasks × 3 runs)**: Real GitHub PRs from `click`, `ky`, and `commander.js` (10 Core single-turn tasks including 3-reviewer blinded rubrics on `T07`/`T08`, plus 2 Extension multi-turn & high-context tasks `E01`/`E02`).
+- **Held-out Blind Suite (6 tasks × 3 runs)**: 6 unseen tasks across `blinker`, `clsx`, and `supports-color`, adding **D1/D2 cheap-first escalation baselines** (`10m / $1` or `14m / $1` Stage-1 stop threshold, `25m / $4` total cap).
 
-- **Arm A (Flagship E2E)**: Flagship model end-to-end (`defaultEnabled: false`)
-- **Arm B (Economical E2E)**: Cheap/fast model end-to-end (`defaultEnabled: false`)
-- **Arm C (DSH-Orchestrator `auto`)**: Flagship Planner + economical Executor with `executionMode: "auto"`, `finalReview: "smart"`, **no dedicated Reviewer and no Fallback Executor**
-- **Uniform Guardrails**: Identical `$1.50`/task budget cap (`$4.00`/task for the higher-rate `gpt-6.2-sol` campaign), 20-minute wall-clock timeout, and frozen per-token price table across all arms; every task is kept in every table, including micro-tasks where orchestration does not pay off.
+### Dev Core Track Summary (10 tasks × 3 runs = 30 cells/arm, `v0.8.6`)
 
-### Core Track Summary (10 Dev-Set Tasks, `n = 1` per cell, measured on `v0.8.2` / `v0.8.3`)
+| Model Pair (Planner + Executor) | Pass Rate (A / B / C) | 10-Task Mean Sum USD (A / B / C) | \$/pass (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | Mean Rework (C) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`gpt-6.2-sol` + `gpt-6-luna`** | **80% / 53% / 80%** | $3.95 / $0.16 / **$2.34** | $0.493 / $0.030 / **$0.292** | **41%** | **68%** | `0.33` |
+| **`gpt-6.2-astra` + `gpt-6-luna`** \* | 80% / 53%\* / 70% | $9.09 / $0.16\* / $7.26 | $1.136 / $0.030\* / $1.038 | **20%** | **79%** | `0.03` |
+| **`gpt-6.2-sol` + `deepseek-v4.1-flash`** \* | 80%\* / **93%** / 80% | $3.95\* / **$1.25** / $2.95 | $0.493\* / **$0.134** / $0.368 | **25%** | **70%** | `0.10` |
 
-> **Version & Sample-Size Disclosure**: The figures below are **Round 1 Dev Set** results (`10 core tasks × 1 run` per pair; Qwen and Hunyuan ran on `v0.8.2`, `gpt-6.2-sol` ran on `v0.8.3`). Fresh isolated `n = 3` repeats and held-out evaluation are pending for `v0.8.5`.
+> \* **Reuse & Route Transparency**: Dev G3 reuses Arm B (`gpt-6-luna`) from Dev G2; Dev G4 reuses Arm A (`gpt-6.2-sol`) from Dev G2 and had 25 additional Core `harness_error` attempts on `workbuddy` (all-attempt `$/pass`: `$0.138` for B, `$0.427` for C). On blinded quality rubrics (`T07`/`T08`), Arm C (`4.33–4.87`) consistently outscored standalone Arm B (`3.47–4.53`).
 
-| Model Pair (Planner + Executor) | Measured Version | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost / Pass USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | Runs Breaking Tests (A / B / C) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-max` + `qwen3.8-flash`** | `v0.8.2` | 80% / 50% / **90%** | $4.33 / $2.29 / **$3.20** | $0.54 / $0.46 / **$0.36** | **26%** | **40%** | 0 / 2 / **0** |
-| **`hy4std` + `hy4flash`** \* | `v0.8.2` | 80% / 70% / **80%** | $3.27 / $0.35 / **$2.30** | $0.41 / **$0.05** / $0.29 | **30%** | **39%** | 1 / 1 / **0** |
-| **`gpt-6.2-sol` + `hy4flash`** \* | `v0.8.3` | 80% / 80% / 70% | $4.44 / $0.26 / **$3.04** | $0.56 / **$0.03** / $0.43 | **31%** | **53%** | 0 / 0 / **0** |
+### Held-out Blind Suite Summary (6 unseen tasks × 3 runs = 18 cells/arm, with D1/D2)
 
-> \* **Pricing Transparency Note**: The `hy4std + hy4flash` campaign initially ran 25 of 30 Core cells on `workbuddy/hy4flash-free` before hitting an upstream daily quota limit (HTTP 429) on the final 5 cells (re-run on paid `workbuddy/hy4flash`); the `gpt-6.2-sol + hy4flash` campaign completed all 36 cells with zero 429 errors on `workbuddy/hy4flash-free` via a two-account pool. Both campaigns were uniformly repriced using official paid `hy4flash` rates (`$0.07` input / `$0.003` cache read / `$0.07` cache write / `$0.28` output per 1M tokens).
-> \* **Cost per Passed Task vs Arm B**: When the cheap model is strong on its own (both `hy4flash` pairs), **standalone Arm B achieved the lowest cost per passed task (`\$0.03–\$0.05` vs `\$0.29–\$0.43` for Arm C)**. Arm C's value is **matching flagship reliability on hard tasks Arm B fails (`T03`/`T10`) while cutting flagship steps/quota by 39%–53%**; when you know a task is easy for the small model, use **Direct mode** or the small model directly.
-
-### Extension Track Summary (Multi-Turn `E01` & High-Context `E02`)
-
-| Model Pair | Pass Rate (A / B / C) | Total Cost USD (A / B / C) | Cost Saving (C vs A) | Frontier Steps Saved | `E01` Peak Context (A vs C) | `E02` Peak Context (A vs C) | Governance Events (C) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`qwen4-max` + `qwen3.8-flash`** | 50% / 50% / 50% | $1.98 / $0.68 / **$1.43** | **28%** | **37%** | 173K vs **148K** | 149K vs **130K** | 5 |
-| **`hy4std` + `hy4flash`** | 100% / 100% / 50% | $2.14 / $0.08 / **$0.70** | **67%** | **71%** | 150K vs **141K** | 212K vs **138K** | 0 |
-| **`gpt-6.2-sol` + `hy4flash`** | 50% / 50% / 50% | $1.85 / $0.11 / **$1.61** | **13%** | **40%** | 95K vs 121K | 121K vs **116K** | 2 |
+| Campaign (Stage-1 Threshold) | Pass Rate (A / B / C / D1 / D2) | \$/pass (A / B / C / D1 / D2) | P90 Wall (A / B / C / D2) | Key Takeaway |
+| :--- | :---: | :---: | :---: | :--- |
+| **G2 `Sol + Luna`** (`10m/$1`) | **94%** / 83% / **94%** / 83% / 83% | $0.115 / **$0.007** / $0.089 / $0.007 / $0.007 | 235s / 257s / 411s / 281s | On `H05` (compat + docs), `Luna` triggered 3/3 `publicGate` false-passes; **`Arm C` recovered 100% while saving 23% cost & 44% frontier steps vs A** |
+| **G4 `Sol + DS Flash`** (`14m/$1`, `qwen-token-plan-cn`) | 94%\* / **100% / 100%** / – / **100%** | $0.115\* / **$0.024** / $0.095 / – / **$0.025** | 235s / **132s** / 172s / 137s | On a fast, stable route, standalone `DS Flash` scored 18/18; **`B`/`D2` is ~4× cheaper and faster P90 than `C`** |
 
 ### Key Takeaways & Honest Boundaries
 
-- **26%–31% Lower Cost & 39%–53% Fewer Frontier Steps**: Across three distinct model pairs (108 Core + Extension cells total), Arm C consistently cut Core spend by **26%–31%**, cut frontier steps by **39%–53%**, and kept **zero broken existing tests** across every campaign while recovering hard Arm B failures (`T03`/`T05`/`T07` on Qwen, `T02` on Hunyuan, `T03`/`T10` on `gpt-6.2-sol + hy4flash`).
-- **Honest Trade-Off With Very Strong Executors**: When the economical Executor is already strong on its own (`hy4flash` scored 80% standalone in Campaign #3), handoff verification gaps can occasionally cost a task (`T01` missed the `py311-only` check -> 70% vs 80%), even while Arm C led on blinded rubric `T07` (`4.6` vs `4.4`/`4.2`) and recovered `T10` (100%).
-- **High-Context Relief & Micro-Task Boundaries**: On `E02` high-context maintenance, Arm C consistently reduced peak context (`130K`/`138K`/`116K` vs `149K`/`212K`/`121K`); on tiny 1–2 file edits like `T04`, planning overhead makes orchestration costlier — use `/orchestrator exec` or keep orchestration off for trivial edits.
-- **Practical Pairing Tips**: Target a **≥3× price gap** on metered APIs, and configure an account pool or **Fallback Executor** whenever your primary Executor relies on rate-limited free or promo tiers so HTTP 429 responses fail over cleanly mid-run.
+- **When Upfront Orchestration (`Arm C`) Wins**: When the cheap Executor is notably weaker than the flagship or when complex contracts (CJS/ESM/TS/docs) slip past lightweight public tests (`Sol + Luna`), `Arm C` preserves flagship reliability (Dev `80%`, Held-out `94%`) while cutting cost by **23%–41%** and frontier steps by **44%–68%**.
+- **When Cheap-First / Direct (`B / D2`) Wins**: When the cheap model is already strong on a low-latency route (`DeepSeek-V4.1-Flash` on `qwen-token-plan-cn`), running the cheap model first and escalating only on failure beats upfront flagship planning on both cost (`$0.024–$0.025/pass` vs `$0.095/pass`) and P90 latency (`132–137s` vs `172s`). Use `/orchestrator exec` for direct execution inside an orchestrated session.
+- **Upgrading the Planner Alone (`Sol → Astra6.2`)** cut frontier steps further (`79%`) and reduced rework (`0.03`), but lowered Dev Core pass (`80% → 70%`) and raised `$/pass` to `$1.038`.
+- **Full Reports**: See [report-v086-summary.en.md](https://github.com/godfatherqyx/dsh-orchestrator-benchmark/blob/main/docs/report-v086-summary.en.md) for full per-task breakdowns and provenance disclosures.
 
 ---
 
