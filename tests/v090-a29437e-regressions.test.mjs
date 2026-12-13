@@ -127,10 +127,10 @@ async function openHarness(storageDir, { mode = 'on', approval = false, userQues
   const emitHostAsync = async (ev, ...args) => {
     for (const fn of hostListeners.get(ev) || []) await fn(...args)
   }
-  const visibleTools = (targetAgent = agent) => includedProviders.flatMap((p) => p.getAll({ agent: targetAgent }))
+  const visibleTools = (targetAgent = agent) => includedProviders.flatMap((p) => p.getAll(targetAgent))
   const getTool = (name, targetAgent = agent) => {
     for (const p of includedProviders) {
-      const t = p.get(name, { agent: targetAgent })
+      const t = p.get(name, targetAgent)
       if (t) return t
     }
     return undefined
@@ -212,15 +212,31 @@ test('v0.9.0-fix #1: ctx.tools.include({ get, getAll }) scoping, fixed def reuse
     await mkdir(join(dir, 'tree'), { recursive: true })
     const h = await openHarness(dir, { mode: 'on' })
 
-    // Missing scope/agent returns [] / undefined
+    // Missing scope, preset, or wrapped { agent } returns [] / undefined
     assert.deepEqual(h.includedProviders[0].getAll(undefined), [])
     assert.equal(h.includedProviders[0].get(CONTRACT_TOOL_NAME, undefined), undefined)
+    assert.deepEqual(h.includedProviders[0].getAll({ id: 'preset' }), [])
+    assert.equal(h.includedProviders[0].get(CONTRACT_TOOL_NAME, { id: 'preset' }), undefined)
+    assert.deepEqual(h.includedProviders[0].getAll({ agent: h.agent }), [])
+    assert.equal(h.includedProviders[0].get(CONTRACT_TOOL_NAME, { agent: h.agent }), undefined)
 
     // Eligible on session: contract + handback visible, handoff hidden; same fixed object reused
     const allOn = h.visibleTools()
     assert.deepEqual(allOn.map((t) => t.name).sort(), [CONTRACT_TOOL_NAME, HANDBACK_TOOL].sort())
     assert.equal(h.getTool(CONTRACT_TOOL_NAME), allOn.find((t) => t.name === CONTRACT_TOOL_NAME))
     assert.equal(h.getTool(HANDOFF_TOOL), undefined)
+
+    // Stale declaration check: capture def while on, switch off -> hidden, guard denies, direct execute rejects
+    const staleDef = h.getTool(CONTRACT_TOOL_NAME)
+    h.store.updateSession(h.id, { contractMode: 'off' })
+    assert.equal(h.visibleTools().some((t) => t.name === CONTRACT_TOOL_NAME), false)
+    assert.equal(h.getTool(CONTRACT_TOOL_NAME), undefined)
+    assert.equal(h.isDenied(CONTRACT_TOOL_NAME, { action: 'submit' }), true)
+    const staleExec = await staleDef.execute({ action: 'submit', plan: 'p', items: [{ id: 'i1', quote: 'q', expect: 'e', checks: ['c1'] }], checks: [{ id: 'c1', command: 'npm test' }] }, { agent: h.agent })
+    assert.equal(staleExec.ok, false)
+    assert.equal(h.store.getSession(h.id).phase, 'planning')
+    assert.equal(h.agent.model.model, PLANNER.model)
+    h.store.updateSession(h.id, { contractMode: 'on' })
 
     // Subagent: zero tools, guard blocks contract, executeContract rejects
     const sub = { id: 'sub-1', session: { id: 'sub-1', header: { parentSession: h.id, origin: 'subagent' } } }
@@ -557,6 +573,188 @@ test('v0.9.0-fix #7: index.js wires getSessionUsd via createSessionUsdReader to 
 
     await store.flush()
     await telemetry.flush()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('v0.9.0-fix #8: distinctsame vs distinct, aborted frozen replacement, noresult/unrelated/settle-fail, and infra_recover', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v090-1d463ec-'))
+  try {
+    // 1. distinctsame (npm run baseline vs npm test with identical output) -> verified; distinct -> repair
+    for (const kind of ['distinctsame', 'distinct']) {
+      const d = join(dir, kind)
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['before', 'check'] }],
+        checks: [
+          { id: 'before', when: 'before', command: 'npm run baseline' },
+          { id: 'check', when: 'after', command: 'npm test', compareTo: 'before' },
+        ],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      const bash = (cmd, text = '1 passed', exitCode = 0) => h.emitTool('bash', { command: cmd, workdir: wd }, { kind: 'foreground', cwd: wd, exitCode, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text, truncated: false }, stderr: { text: '', truncated: false } })
+      await bash('npm run baseline', '1 passed')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await bash('npm test', kind === 'distinct' ? 'different result' : '1 passed')
+      const res = await h.stop()
+      assert.equal(res.action, kind === 'distinctsame' ? 'verified' : 'repair')
+    }
+
+    // 2. aborted: frozen tools/result with aborted: true invalidates prior post-execute success -> supplement
+    {
+      const d = join(dir, 'aborted')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      const callId = 'call-abort'
+      h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { turn: 1, step: 2, callId, name: 'bash', arguments: JSON.stringify({ command: 'npm test', workdir: wd }) } })
+      const initialVal = { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } }
+      h.controller.onToolPostExecute({ agent: h.agent, callId }, { isError: false, value: initialVal, content: [{ type: 'text', text: '1 passed' }] })
+      const abortedVal = { ...initialVal, aborted: true }
+      h.controller.onToolResult({ agent: h.agent, callId }, { isError: false, value: abortedVal, content: [{ type: 'text', text: '1 passed' }] })
+      h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { turn: 1, step: 2, message: { role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content: [{ type: 'text', text: '1 passed' }], isError: false } } })
+      const res = await h.stop()
+      assert.equal(res.action, 'supplement')
+    }
+
+    // 3. noresult, unrelated (npm run lint), and settleAction failure must NOT settle, deduct, or dispatch
+    for (const kind of ['noresult', 'unrelated', 'settlefail']) {
+      const d = join(dir, kind)
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test 2>&1 | tail -5', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+      const first = await h.stop()
+      const pending = first.row.pendingActionId
+      assert.equal(first.action, 'supplement')
+      assert.ok(pending)
+
+      if (kind === 'unrelated') {
+        await h.emitTool('bash', { command: 'npm run lint', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: 'lint ok', truncated: false }, stderr: { text: '', truncated: false } })
+      } else if (kind === 'settlefail') {
+        await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+        h.contracts.settleAction = async () => ({ ok: false, error: 'simulated_settle_error' })
+      }
+      const second = await h.stop()
+      assert.equal(second.action, 'paused')
+      assert.equal(second.row.settledActionIds.filter((s) => s === pending).length, 0)
+      assert.equal(second.row.pendingActionId, pending)
+      assert.equal(second.row.remainingActions.localFix, 1)
+      assert.equal(second.row.remainingActions.supplementBatch, 0)
+    }
+
+    // 4. infra_recover: 503 dispatches once, retry pass clears & allows next submit; retry 503 settles & allows next submit; no steer pauses without pending
+    {
+      const d = join(dir, 'infra-pass')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      const input = {
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }
+      await h.getTool(CONTRACT_TOOL_NAME).execute(input, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 1, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '503 Service Unavailable', truncated: false }, stderr: { text: '', truncated: false } })
+      const first = await h.stop()
+      assert.equal(first.again, true)
+      assert.ok(first.row.pendingActionId)
+      assert.equal(first.row.remainingActions.infraRecover, 0)
+      assert.match(h.notices.at(-1), /infra_recover/)
+
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+      const second = await h.stop()
+      assert.equal(second.action, 'verified')
+      assert.equal(second.row.pendingActionId, null)
+
+      h.claim('Check order', 2)
+      const nextSub = await h.getTool(CONTRACT_TOOL_NAME).execute(structuredClone(input), { agent: h.agent, callId: 'c2', signal: new AbortController().signal })
+      assert.equal(nextSub.ok, true)
+    }
+
+    {
+      const d = join(dir, 'infra-double503')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      const input = {
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }
+      await h.getTool(CONTRACT_TOOL_NAME).execute(input, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 1, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '503 Service Unavailable', truncated: false }, stderr: { text: '', truncated: false } })
+      await h.stop()
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 1, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '503 Service Unavailable', truncated: false }, stderr: { text: '', truncated: false } })
+      const second = await h.stop()
+      assert.equal(second.action, 'paused')
+      assert.equal(second.row.outcome, 'settle_partial')
+      assert.equal(second.row.pendingActionId, null)
+
+      h.claim('Check order', 2)
+      const nextSub = await h.getTool(CONTRACT_TOOL_NAME).execute(structuredClone(input), { agent: h.agent, callId: 'c2', signal: new AbortController().signal })
+      assert.equal(nextSub.ok, true)
+    }
+
+    {
+      const d = join(dir, 'infra-nosteer')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.agent.steer = undefined
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 1, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '503 Service Unavailable', truncated: false }, stderr: { text: '', truncated: false } })
+      const stopped = await h.stop()
+      assert.equal(stopped.action, 'paused')
+      assert.equal(stopped.row.pendingActionId, null)
+      assert.equal(stopped.row.remainingActions.infraRecover, 1)
+    }
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -420,16 +420,22 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
   ])
 
   if (typeof ctx.tools?.include === 'function') {
+    const resolveScopedAgent = (scope) => {
+      if (!scope || typeof scope !== 'object') return null
+      if (typeof scope.id !== 'string' || !scope.id.trim()) return null
+      if (!scope.session || typeof scope.session !== 'object' || scope.session.id !== scope.id) return null
+      return scope
+    }
     ctx.effect(() => ctx.tools.include({
       get(name, scope) {
-        const agent = scope?.agent
+        const agent = resolveScopedAgent(scope)
         if (!agent) return undefined
         const def = scopedToolMap.get(name)
         if (!def) return undefined
         return controller.isToolAdmitted(name, agent) ? def : undefined
       },
       getAll(scope) {
-        const agent = scope?.agent
+        const agent = resolveScopedAgent(scope)
         if (!agent) return []
         return scopedTools.filter((t) => controller.isToolAdmitted(t.name, agent))
       },

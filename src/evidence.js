@@ -330,7 +330,9 @@ export class EvidenceTracker {
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'partial_subcommands_only' }
       }
       effectiveDigest = reqSubs.every((s) => Boolean(target.subcommandDigests[s]))
-        ? createHash('sha256').update(JSON.stringify(reqSubs.map((s) => [s, target.subcommandDigests[s]]))).digest('hex')
+        ? (reqSubs.length === 1
+          ? target.subcommandDigests[reqSubs[0]]
+          : createHash('sha256').update(JSON.stringify(reqSubs.map((s) => [s, target.subcommandDigests[s]]))).digest('hex'))
         : null
     }
 

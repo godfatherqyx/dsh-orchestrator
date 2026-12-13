@@ -233,6 +233,7 @@ export class OrchestratorController {
         contractQuotas: { ...DEFAULT_CONTRACT_QUOTAS },
         contractDedupedFailures: [],
         contractPendingActionId: null,
+        contractPendingAction: null,
         contractCheckCallMap: new Map(),
         // Monotonic per-session user-turn counter. An approval obtained before a
         // new user turn must not be applied afterwards.
@@ -347,6 +348,7 @@ export class OrchestratorController {
     rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
     rt.contractDedupedFailures = []
     rt.contractPendingActionId = null
+    rt.contractPendingAction = null
     rt.contractCheckCallMap?.clear()
     this._resetDirectRuntime(rt)
   }
@@ -1932,6 +1934,7 @@ export class OrchestratorController {
     rt.contractTracker = null
     rt.contractLastVerifiedDigests = null
     rt.contractPendingActionId = null
+    rt.contractPendingAction = null
     rt.contractCheckCallMap?.clear()
   }
 
@@ -2694,6 +2697,12 @@ export class OrchestratorController {
         cwd: structured?.cwd || null,
         workspaceRoot: rt.workspaceRoot || '',
       })
+      if (!res?.ignored && rt.contractPendingAction) {
+        const targetIds = rt.contractPendingAction.evidenceIds || []
+        if (targetIds.length === 0 || targetIds.includes(entry.checkId)) {
+          rt.contractPendingAction.observedMatchingResult = true
+        }
+      }
       if (res?.status === EVIDENCE_STATUS.PASSED) anyPassed = true
     }
     if (anyPassed && rt.workspaceRoot) {
@@ -2717,6 +2726,7 @@ export class OrchestratorController {
       riskIds: extra.riskIds || [],
       remainingActions: rt.contractQuotas,
       dedupedFailures: rt.contractDedupedFailures,
+      ...(extra.pendingActionId !== undefined ? { pendingActionId: extra.pendingActionId } : {}),
       outcome: extra.outcome || null,
     })
   }
@@ -2743,18 +2753,76 @@ export class OrchestratorController {
 
     const summary = tracker.summarize()
     const ledger = this.contracts ? (this.contracts.getCached(sessionId) || await this.contracts.loadSession(sessionId)) : null
+    const pendingMeta = rt.contractPendingAction
     const activePendingId = rt.contractPendingActionId
       || (ledger && ledger.taskId === contract.taskId && ledger.generation === contract.generation ? ledger.pendingActionId : null)
-    if (this.contracts && activePendingId && summary.inFlightCount === 0) {
-      const settled = await this.contracts.settleAction(sessionId, activePendingId)
-      if (settled?.ok) {
+    if (activePendingId) {
+      if (summary.inFlightCount > 0) {
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: ['pending_action_in_flight'],
+          pendingActionId: activePendingId,
+          outcome: 'pause',
+        })
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+        return false
+      }
+      const hasMatchingResult = Boolean(
+        pendingMeta
+        && pendingMeta.actionId === activePendingId
+        && pendingMeta.observedMatchingResult === true,
+      )
+      if (!hasMatchingResult) {
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: ['pending_action_unconfirmed'],
+          pendingActionId: activePendingId,
+          outcome: 'pause',
+        })
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+        return false
+      }
+      if (this.contracts) {
+        const settled = await this.contracts.settleAction(sessionId, activePendingId)
+        if (!settled?.ok) {
+          await this._persistContractState(sessionId, rt, {
+            workStatus: 'paused',
+            verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+            riskIds: ['pending_action_settle_failed', settled?.error || 'settle_failed'],
+            pendingActionId: activePendingId,
+            outcome: 'pause',
+          })
+          this._finalizeTurn(state, rt)
+          state.phase = 'planning'
+          state.executorStepsSinceReview = 0
+          state.updatedAt = Date.now()
+          this._trySelectModel(agent, effective.planner)
+          this.store.scheduleSave()
+          return false
+        }
         rt.contractPendingActionId = null
+        rt.contractPendingAction = null
         if (settled.record?.remainingActions) {
           rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...settled.record.remainingActions }
         }
         if (Array.isArray(settled.record?.dedupedFailures)) {
           rt.contractDedupedFailures = [...settled.record.dedupedFailures]
         }
+      } else {
+        rt.contractPendingActionId = null
+        rt.contractPendingAction = null
       }
     }
 
@@ -2828,6 +2896,37 @@ export class OrchestratorController {
       evidenceIds: decision.evidenceIds,
     })
 
+    const infraTargetIds = decision.action === 'infra_recover'
+      ? [
+          ...[...tracker.checks.values()]
+            .filter((c) => c.command && c.status !== EVIDENCE_STATUS.PASSED)
+            .map((c) => c.id),
+          ...(tracker.regression?.command && summary.regressionStatus !== EVIDENCE_STATUS.PASSED ? ['__repo_regression__'] : []),
+        ]
+      : []
+    const isSteerableAction = (
+      decision.action === 'executor_supplement_checks'
+      || decision.action === 'executor_local_fix'
+      || decision.action === 'planner_adjudicate'
+      || (decision.action === 'infra_recover' && infraTargetIds.length > 0)
+    )
+    if (decision.deductKey && (!isSteerableAction || typeof agent.steer !== 'function')) {
+      await this._persistContractState(sessionId, rt, {
+        workStatus: 'paused',
+        verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+        riskIds: [...decision.reasonCodes, 'action_not_dispatchable'],
+        outcome: 'pause',
+      })
+      this._finalizeTurn(state, rt)
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+      state.updatedAt = Date.now()
+      this._trySelectModel(agent, effective.planner)
+      this.store.scheduleSave()
+      return false
+    }
+
+    const targetEvidenceIds = decision.action === 'infra_recover' ? infraTargetIds : [...(decision.evidenceIds || [])]
     let pendingActionId = null
     if (this.contracts && decision.deductKey) {
       const actionId = `${contract.taskId}:g${contract.generation}:w${rt.contractWave}:${decision.action}`
@@ -2861,6 +2960,13 @@ export class OrchestratorController {
         rt.contractDedupedFailures = [...beg.record.dedupedFailures]
       }
       rt.contractPendingActionId = actionId
+      rt.contractPendingAction = {
+        actionId,
+        action: decision.action,
+        evidenceIds: targetEvidenceIds,
+        wave: rt.contractWave + 1,
+        observedMatchingResult: false,
+      }
       pendingActionId = actionId
     } else if (decision.deductKey) {
       if (Object.hasOwn(rt.contractQuotas, decision.deductKey)) {
@@ -2869,6 +2975,19 @@ export class OrchestratorController {
       if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
         rt.contractDedupedFailures.push(decision.retryGroupKey)
       }
+    }
+
+    if (decision.action === 'infra_recover') {
+      rt.contractTransientInfraError = false
+      rt.contractWave += 1
+      const targetChecks = [...tracker.checks.values()].filter((c) => targetEvidenceIds.includes(c.id))
+      if (targetEvidenceIds.includes('__repo_regression__') && tracker.regression) {
+        targetChecks.push(tracker.regression)
+      }
+      const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
+      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) })
+      agent.steer(this._freezeContractNotice(`[orchestrator: contract infra_recover] Retry check(s) after transient infrastructure error (keep same owner=${contract.owner}):\n${cmdLines}`))
+      return true
     }
 
     if (decision.action === 'executor_supplement_checks' || decision.action === 'executor_local_fix') {
@@ -3036,7 +3155,21 @@ export class OrchestratorController {
       return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
     }
     if (persistedLedger?.pendingActionId) {
-      return { ok: false, action: 'submit', error: `Unresolved pending contract action (${persistedLedger.pendingActionId}); settle or reconcile before new dispatch.` }
+      if (
+        rt.contractPendingAction
+        && rt.contractPendingAction.action === 'planner_adjudicate'
+        && rt.contractPendingAction.actionId === persistedLedger.pendingActionId
+        && this.contracts
+      ) {
+        const settledAdj = await this.contracts.settleAction(sessionId, persistedLedger.pendingActionId)
+        if (!settledAdj?.ok) {
+          return { ok: false, action: 'submit', error: `Failed to settle adjudication action (${settledAdj?.error || 'settle_failed'}).` }
+        }
+        rt.contractPendingActionId = null
+        rt.contractPendingAction = null
+      } else {
+        return { ok: false, action: 'submit', error: `Unresolved pending contract action (${persistedLedger.pendingActionId}); settle or reconcile before new dispatch.` }
+      }
     }
 
     const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract })

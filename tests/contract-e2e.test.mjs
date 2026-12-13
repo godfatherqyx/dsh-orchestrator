@@ -127,8 +127,8 @@ test('P0-4 E2E 1: SDK happy path (before baseline -> edit -> 3/3 + regression ->
     await h.init()
     const { controller, agent, emitHost, contracts } = h
 
-    // Tool admission: contract tool admitted via scoped include(), legacy handoff excluded
-    const admitted = h.toolProviders.flatMap((p) => p.getAll({ agent })).map((t) => t.name)
+    // Tool admission: contract tool admitted via bare-agent scoped include(), legacy handoff excluded
+    const admitted = h.toolProviders.flatMap((p) => p.getAll(agent)).map((t) => t.name)
     assert.ok(admitted.includes(CONTRACT_TOOL_NAME))
     assert.ok(!admitted.includes(HANDOFF_TOOL))
 
