@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { ContractStore } from '../src/contract-store.js'
-import { wireOrchestratorHost } from '../src/host-wiring.js'
+import { buildToolDefinitions, wireOrchestratorHost } from '../src/host-wiring.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { OrchestratorStore } from '../src/storage.js'
 import { TelemetryStore } from '../src/telemetry.js'
@@ -142,5 +142,43 @@ test('DSH 0.3.0-rc.1 compat: tools/result emit (2 args), dsh-tool-bash DTOs (tru
     await h2.contracts.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.3.0-rc.1 compat: all defineTool parameter and output schemas declare explicit boolean additionalProperties on every object node', () => {
+  const allowedTypes = new Set(['string', 'number', 'integer', 'boolean', 'null', 'array', 'object', 'json'])
+  const validateValueSchema = (node, path) => {
+    assert.ok(node && typeof node === 'object' && !Array.isArray(node), `${path} must be a schema object`)
+    if (Object.hasOwn(node, 'oneOf')) {
+      assert.ok(Array.isArray(node.oneOf) && node.oneOf.length >= 2, `${path}.oneOf must have >= 2 branches`)
+      node.oneOf.forEach((branch, idx) => validateValueSchema(branch, `${path}.oneOf[${idx}]`))
+      return
+    }
+    assert.ok(allowedTypes.has(node.type), `${path}.type (${String(node.type)}) must be supported`)
+    if (node.type === 'object') {
+      assert.ok(
+        Object.hasOwn(node, 'additionalProperties') && typeof node.additionalProperties === 'boolean',
+        `${path}.additionalProperties must be explicitly true or false`,
+      )
+      if (node.properties !== undefined) {
+        assert.ok(node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties), `${path}.properties must be an object`)
+        for (const [k, prop] of Object.entries(node.properties)) {
+          if (Object.hasOwn(prop, 'required')) assert.equal(prop.required, true, `${path}.properties.${k}.required must be true when present`)
+          validateValueSchema(prop, `${path}.properties.${k}`)
+        }
+      }
+    } else if (node.type === 'array' && node.items !== undefined) {
+      validateValueSchema(node.items, `${path}.items`)
+    }
+  }
+
+  const { handoffToolDef, handbackToolDef, contractToolDef } = buildToolDefinitions({ controller: {} })
+  for (const def of [handoffToolDef, handbackToolDef, contractToolDef]) {
+    assert.ok(def.parameters && typeof def.parameters === 'object' && !Array.isArray(def.parameters), `${def.name}.parameters must be an object`)
+    for (const [k, prop] of Object.entries(def.parameters)) {
+      if (Object.hasOwn(prop, 'required')) assert.equal(prop.required, true, `${def.name}.parameters.${k}.required must be true when present`)
+      validateValueSchema(prop, `${def.name}.parameters.${k}`)
+    }
+    validateValueSchema(def.output.schema, `${def.name}.output.schema`)
   }
 })
