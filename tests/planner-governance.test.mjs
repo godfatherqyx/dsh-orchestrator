@@ -943,3 +943,86 @@ test('v0.8.6: controller blocks wait_agent polling & self/inline preemption whil
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('executeHandoff: mode "self" validates planner route instead of unregistered executor (and still unlocks writes)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-orch-self-route-'))
+  let store
+  try {
+    store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    store.updateGlobal({
+      defaultEnabled: true,
+      enforceReadOnlyInPlan: true,
+      requireUserApproval: false,
+      planner: { provider: 'openai', model: 'gpt-6.2-sol' },
+      executor: { provider: 'workbuddy', model: 'hy4flash-free' },
+    })
+
+    let registeredProviders = [{ id: 'openai', name: 'OpenAI' }]
+    let askedQuestions = []
+    const llm = {
+      listProviders: () => registeredProviders,
+      listModels: async () => [],
+    }
+    const controller = new OrchestratorController({
+      store,
+      llm,
+      getUserQuestions: () => ({
+        async ask({ questions }) {
+          askedQuestions.push(questions[0])
+          return { answers: [{ id: questions[0].id, selected: [questions[0].options[0].label] }] }
+        },
+      }),
+    })
+    const agent = createMockAgent('sess-self-route-1', dir)
+    controller.onAgentCreated(agent)
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 1)
+
+    // Non-self handoff still rejects unregistered executor with actionable hint
+    await assert.rejects(
+      () => controller.executeHandoff({
+        mode: 'inline',
+        plan: '- Commit changes',
+        targetFiles: ['a.js'],
+      }, { agent, callId: 'hs1', signal: new AbortController().signal }),
+      /Cannot hand off to Executor.*\/orchestrator executor.*mode: "self"/,
+    )
+
+    // mode: "self" succeeds even when executor is unregistered, and unlocks mutating git commands
+    const selfRes = await controller.executeHandoff({
+      mode: 'self',
+      plan: '- Commit changes',
+      targetFiles: ['a.js'],
+    }, { agent, callId: 'hs2', signal: new AbortController().signal })
+    assert.equal(selfRes.handedOff, true)
+    assert.equal(selfRes.mode, 'self')
+    assert.equal(selfRes.executor, 'openai/gpt-6.2-sol')
+    assert.equal(controller.checkGuard({ agent, name: 'bash', arguments: { command: 'git commit -m "test"' } }), undefined)
+
+    // With requireUserApproval: true, mode: "self" prompts with Planner's route and succeeds
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 2)
+    store.updateGlobal({ requireUserApproval: true })
+    const approvedSelf = await controller.executeHandoff({
+      mode: 'self',
+      plan: '- Small fix',
+      targetFiles: ['a.js'],
+    }, { agent, callId: 'hs3', signal: new AbortController().signal })
+    assert.equal(approvedSelf.handedOff, true)
+    assert.equal(askedQuestions.length, 1)
+    assert.match(askedQuestions[0].question, /openai\/gpt-6\.2-sol/)
+
+    // When Planner itself is unregistered, mode: "self" rejects with Planner error
+    registeredProviders = []
+    controller.onInboxClaimed(agent, { source: { kind: 'user' } }, 3)
+    await assert.rejects(
+      () => controller.executeHandoff({
+        mode: 'self',
+        plan: '- Small fix',
+      }, { agent, callId: 'hs4', signal: new AbortController().signal }),
+      /Cannot execute on Planner \(mode: "self"\)/,
+    )
+  } finally {
+    if (store) await store.flush()
+    await rm(dir, { recursive: true, force: true })
+  }
+})

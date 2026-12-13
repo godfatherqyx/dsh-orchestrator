@@ -3414,9 +3414,30 @@ export class OrchestratorController {
         `Maximum handoffs per turn (${effective.maxHandoffsPerTurn}) reached. Conclude and report the current status directly to the user.`,
       )
     }
-    const avail = validateRouteAvailable(this.llm, effective.executor)
+    const normFiles = Array.isArray(args?.targetFiles)
+      ? args.targetFiles.map((f) => String(f || '').trim()).filter(Boolean)
+      : []
+    const policyMode = effective.executionMode || 'auto'
+    const reqMode = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : ''
+    const resumeWorkerId = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
+    const modeDecision = resolveExecutionMode({
+      policyMode,
+      requestedMode: reqMode,
+      resumeWorkerId,
+      lastBilledInput: rt.lastBilledInput || 0,
+      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
+      targetFilesCount: normFiles.length,
+      planLength: planText.length,
+    })
+    const isSelfMode = modeDecision.mode === 'self'
+    const targetRoute = isSelfMode ? effective.planner : effective.executor
+    const avail = validateRouteAvailable(this.llm, targetRoute)
     if (!avail.ok) {
-      throw new Error(`Cannot hand off to Executor: ${avail.error}`)
+      throw new Error(
+        isSelfMode
+          ? `Cannot execute on Planner (mode: "self"): ${avail.error}`
+          : `Cannot hand off to Executor: ${avail.error} (switch Executor via /orchestrator executor <provider/model>, or use mode: "self" for <=${this.plannerSelfMaxFiles}-file tasks on Planner).`,
+      )
     }
 
     // Captured before awaiting host UI: a new user turn, a re-entry, or a
@@ -3442,10 +3463,17 @@ export class OrchestratorController {
           questions: [{
             id: REVIEW_QUESTION_ID,
             header: 'Orchestrator Plan Review',
-            question: `Approve this plan and hand off to ${formatRoute(effective.executor)}?`,
+            question: isSelfMode
+              ? `Approve Planner self-execution on ${formatRoute(targetRoute)}?`
+              : `Approve this plan and hand off to ${formatRoute(targetRoute)}?`,
             detail: planText,
             options: [
-              { label: APPROVE_LABEL, description: `Switch to ${formatRoute(effective.executor)} and execute.` },
+              {
+                label: APPROVE_LABEL,
+                description: isSelfMode
+                  ? `Keep on Planner (${formatRoute(targetRoute)}) and execute.`
+                  : `Switch to ${formatRoute(targetRoute)} and execute.`,
+              },
               { label: KEEP_PLANNING_LABEL, description: 'Stay on Planner and revise the plan.' },
             ],
             intent: { kind: 'plan-review', approve: APPROVE_LABEL, callId: exec.callId },
@@ -3456,7 +3484,7 @@ export class OrchestratorController {
       } catch (err) {
         if (err && err.code === 'ASK_CANCELLED') {
           exec.concludeTurn?.()
-          return { handedOff: false, executor: formatRoute(effective.executor), summary: 'Cancelled by user' }
+          return { handedOff: false, executor: formatRoute(targetRoute), summary: 'Cancelled by user' }
         }
         if (err && err.code === 'NO_PROVIDER') {
           throw new Error('Plan approval is enabled but no answerer is attached to this session. No handoff occurred.')
@@ -3492,17 +3520,21 @@ export class OrchestratorController {
           || currentState.handoffsInTurn >= currentEffective.maxHandoffsPerTurn) {
         throw new Error('Routes or handoff budget changed while waiting for plan approval. No handoff occurred; call handoff again with the current plan.')
       }
-      const recheck = validateRouteAvailable(this.llm, currentEffective.executor)
-      if (!recheck.ok) throw new Error(`Cannot hand off to Executor: ${recheck.error}`)
+      const recheckRoute = isSelfMode ? currentEffective.planner : currentEffective.executor
+      const recheck = validateRouteAvailable(this.llm, recheckRoute)
+      if (!recheck.ok) {
+        throw new Error(
+          isSelfMode
+            ? `Cannot execute on Planner (mode: "self"): ${recheck.error}`
+            : `Cannot hand off to Executor: ${recheck.error}`,
+        )
+      }
     }
 
     const summary = (typeof args?.summary === 'string' && args.summary.trim())
       || firstHeading(planText)
       || 'Execution plan'
 
-    const normFiles = Array.isArray(args?.targetFiles)
-      ? args.targetFiles.map((f) => String(f || '').trim()).filter(Boolean)
-      : []
     const rawVerify = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
     const verifyClass = classifyVerifyCommand(rawVerify)
     const normVerify = verifyClass.kind === 'executable' ? verifyClass.command : ''
@@ -3521,18 +3553,6 @@ export class OrchestratorController {
     const normReview = rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto'
 
     this._captureWorkspaceRoot(sessionId, agent)
-    const policyMode = effective.executionMode || 'auto'
-    const reqMode = typeof args?.mode === 'string' ? args.mode.trim().toLowerCase() : ''
-    const resumeWorkerId = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
-    const modeDecision = resolveExecutionMode({
-      policyMode,
-      requestedMode: reqMode,
-      resumeWorkerId,
-      lastBilledInput: rt.lastBilledInput || 0,
-      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
-      targetFilesCount: normFiles.length,
-      planLength: planText.length,
-    })
     const modeSource = resumeWorkerId
       ? 'resume_worker'
       : ((policyMode === 'isolated' || policyMode === 'inline') && reqMode !== 'self'
