@@ -105,7 +105,9 @@ export function digestsEqual(a = {}, b = {}) {
  * Inspect tool result / output text for empty test runs, skipped-all, or truncation.
  */
 export function assessCheckOutputHealth(result) {
-  const out = result?.output && typeof result.output === 'object' ? result.output : {}
+  const out = (result?.value && typeof result.value === 'object')
+    ? result.value
+    : ((result?.output && typeof result.output === 'object') ? result.output : {})
   if (out.missingOutput) return { trusted: false, reason: 'missing_tool_output' }
   if (out.sandbox?.denied || out.sandboxDenied) return { trusted: false, reason: 'sandbox_denied' }
   if (out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number')) {
@@ -177,6 +179,7 @@ export class EvidenceTracker {
         command: c.command || null,
         requiredSubcommands: c.command ? extractVerifySubcommands(c.command) : [],
         matchedSubcommands: [],
+        subcommandDigests: {},
         cwd: c.cwd || null,
         artifact: c.artifact || null,
         compareTo: c.compareTo || null,
@@ -247,12 +250,18 @@ export class EvidenceTracker {
 
     if (target.cwd) {
       if (!cwd) {
+        if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
+          return { ignored: true, reason: 'missing_cwd_ignored_for_passed' }
+        }
         target.status = EVIDENCE_STATUS.UNKNOWN
         target.reason = 'missing_cwd'
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'missing_cwd' }
       }
       const expectedCwd = resolve(workspaceRoot || '.', target.cwd)
       if (resolve(cwd) !== expectedCwd) {
+        if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
+          return { ignored: true, reason: 'cwd_mismatch_ignored_for_passed' }
+        }
         target.status = EVIDENCE_STATUS.UNKNOWN
         target.reason = 'cwd_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'cwd_mismatch' }
@@ -285,6 +294,9 @@ export class EvidenceTracker {
       if (Array.isArray(target.matchedSubcommands) && Array.isArray(matchedSubs) && matchedSubs.length > 0) {
         const failedSet = new Set(matchedSubs)
         target.matchedSubcommands = target.matchedSubcommands.filter((s) => !failedSet.has(s))
+        if (target.subcommandDigests) {
+          for (const s of failedSet) delete target.subcommandDigests[s]
+        }
       }
       if (health.reason === 'result_is_error' && health.exitCode === 0) {
         target.status = EVIDENCE_STATUS.UNKNOWN
@@ -298,11 +310,18 @@ export class EvidenceTracker {
     }
 
     const reqSubs = Array.isArray(target.requiredSubcommands) ? target.requiredSubcommands : []
+    let effectiveDigest = outputDigest || null
     if (reqSubs.length > 0) {
       if (!Array.isArray(target.matchedSubcommands)) target.matchedSubcommands = []
+      if (!target.subcommandDigests || typeof target.subcommandDigests !== 'object') target.subcommandDigests = {}
       const incoming = Array.isArray(matchedSubs) && matchedSubs.length > 0 ? matchedSubs : reqSubs
       for (const s of incoming) {
         if (!target.matchedSubcommands.includes(s)) target.matchedSubcommands.push(s)
+        if (outputDigest) {
+          target.subcommandDigests[s] = incoming.length === 1
+            ? outputDigest
+            : `combined:${incoming.join('&&')}:${outputDigest}`
+        }
       }
       const allCovered = reqSubs.every((s) => target.matchedSubcommands.includes(s))
       if (!allCovered) {
@@ -310,6 +329,9 @@ export class EvidenceTracker {
         target.reason = 'partial_subcommands_only'
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'partial_subcommands_only' }
       }
+      effectiveDigest = reqSubs.every((s) => Boolean(target.subcommandDigests[s]))
+        ? createHash('sha256').update(JSON.stringify(reqSubs.map((s) => [s, target.subcommandDigests[s]]))).digest('hex')
+        : null
     }
 
     if (target.compareTo) {
@@ -319,12 +341,12 @@ export class EvidenceTracker {
         target.reason = 'missing_before_baseline'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
-      if (!base.outputDigest || !outputDigest) {
+      if (!base.outputDigest || !effectiveDigest) {
         target.status = EVIDENCE_STATUS.UNKNOWN
         target.reason = 'missing_comparison_digest'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
-      if (base.outputDigest !== outputDigest) {
+      if (base.outputDigest !== effectiveDigest) {
         target.status = EVIDENCE_STATUS.FAILED
         target.reason = 'compare_to_output_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status }
@@ -349,7 +371,7 @@ export class EvidenceTracker {
     target.status = EVIDENCE_STATUS.PASSED
     target.workRev = currentWorkRev
     target.reason = 'verified'
-    if (outputDigest) target.outputDigest = outputDigest
+    if (effectiveDigest) target.outputDigest = effectiveDigest
     return { ignored: false, checkId: pending.checkId, status: target.status }
   }
 
@@ -362,6 +384,8 @@ export class EvidenceTracker {
     for (const c of this.checks.values()) {
       if (c.when === 'before') continue
       c.matchedSubcommands = []
+      c.subcommandDigests = {}
+      c.outputDigest = null
       if (c.status === EVIDENCE_STATUS.PASSED || c.status === EVIDENCE_STATUS.PENDING) {
         c.status = EVIDENCE_STATUS.STALE
         c.reason = reason

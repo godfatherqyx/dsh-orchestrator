@@ -233,6 +233,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Usage: /orchestrator contract <off|record|on>' }
     }
     store.updateSession(sessionId, { contractMode: modeArg })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     return {

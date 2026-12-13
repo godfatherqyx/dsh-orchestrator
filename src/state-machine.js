@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, resolveContractOwner, validateContractSubmit } from './contract.js'
 import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
@@ -60,7 +60,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
+  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, getSessionUsd = null, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
     this.store = store
     this.llm = llm
     this.observations = observations || null
@@ -68,6 +68,7 @@ export class OrchestratorController {
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.getCompaction = getCompaction || (() => undefined)
     this.getSubagents = getSubagents || (() => undefined)
+    this.getSessionUsd = typeof getSessionUsd === 'function' ? getSessionUsd : null
     this.logger = logger || console
     this.planNudgeAfterSteps = planNudgeAfterSteps
     this.maxPlanNudgesPerPhase = maxPlanNudgesPerPhase
@@ -231,6 +232,7 @@ export class OrchestratorController {
         contractUserRequestedReview: false,
         contractQuotas: { ...DEFAULT_CONTRACT_QUOTAS },
         contractDedupedFailures: [],
+        contractPendingActionId: null,
         contractCheckCallMap: new Map(),
         // Monotonic per-session user-turn counter. An approval obtained before a
         // new user turn must not be applied afterwards.
@@ -344,6 +346,7 @@ export class OrchestratorController {
     rt.contractUserRequestedReview = false
     rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
     rt.contractDedupedFailures = []
+    rt.contractPendingActionId = null
     rt.contractCheckCallMap?.clear()
     this._resetDirectRuntime(rt)
   }
@@ -603,6 +606,16 @@ export class OrchestratorController {
     const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
     for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
       if (!state) continue
+      const ledger = this.contracts?.loadSessionSync?.(sessionId)
+      if (ledger?.pendingActionId) {
+        this.store.pushHistory(sessionId, {
+          type: 'cold_restart',
+          fromModel: '(contract)',
+          toModel: '(planner)',
+          summary: `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`,
+        })
+        reconciled += 1
+      }
 
       if (Array.isArray(state.activeWorkers) && state.activeWorkers.length > 0) {
         const remainingActive = []
@@ -1029,7 +1042,18 @@ export class OrchestratorController {
     if (Array.isArray(message.content)) {
       capturedUserText = message.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
       if (capturedUserText) {
-        capturedUserReview = /\b(?:review|审查|复核|核查)\b/i.test(capturedUserText)
+        capturedUserReview = /\b(?:review|audit)\b|(?:审查|复核|核查|复审|终审)/i.test(capturedUserText)
+      }
+    }
+    const existingState = this.store.getSession(agent.id)
+    const isExecutorResume = Boolean(existingState?.phase === 'executing' && turnRt.awaitingExecutorResume)
+    if (capturedUserText) {
+      if (isExecutorResume) {
+        if (capturedUserReview) {
+          turnRt.contractUserRequestedReview = true
+          if (turnRt.contract) turnRt.contract.userRequestedReview = true
+        }
+      } else {
         turnRt.lastUserText = capturedUserText
         turnRt.contractUserRequestedReview = capturedUserReview
       }
@@ -1062,6 +1086,10 @@ export class OrchestratorController {
       rt.awaitingExecutorResume = false
       rt.lastExecutorError = null
       rt.pendingIdleCompact = null
+      if (capturedUserReview) {
+        rt.contractUserRequestedReview = true
+        if (rt.contract) rt.contract.userRequestedReview = true
+      }
       const resumeRoute = rt.activeExecutorRoute || effective.executor
       this._trySelectModel(agent, resumeRoute)
       this.store.scheduleSave()
@@ -1308,14 +1336,13 @@ export class OrchestratorController {
     const agent = exec?.agent
     const callId = exec?.callId
     if (!agent?.id || !callId || !result) return
-    const out = result.output
+    const out = result.value !== undefined ? result.value : result.output
     const contentText = Array.isArray(result.content)
       ? result.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n')
       : ''
     if (!out || typeof out !== 'object') {
-      if (!frozen || this.workers.isManagedWorker(agent.id)) return
-      const rt = this._runtimeFor(agent.id)
-      rt.toolOutcomes.set(callId, {
+      if (!frozen) return
+      const errOutcome = {
         exitCode: null,
         signal: null,
         timedOut: false,
@@ -1333,12 +1360,18 @@ export class OrchestratorController {
         isError: Boolean(result.isError),
         frozen: true,
         missingOutput: true,
-      })
+      }
+      if (this.workers.isManagedWorker(agent.id)) {
+        this.workers.recordToolOutcome(agent.id, callId, errOutcome)
+        return
+      }
+      const rt = this._runtimeFor(agent.id)
+      rt.toolOutcomes.set(callId, errOutcome)
       return
     }
     const isBgOrPromoted = Boolean(out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number'))
     const sandboxDenied = Boolean(out.sandbox?.denied)
-    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !sandboxDenied) return
+    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !sandboxDenied && !result.isError) return
     const stdoutText = typeof out.stdout === 'string'
       ? out.stdout
       : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
@@ -1898,6 +1931,7 @@ export class OrchestratorController {
     rt.contract = null
     rt.contractTracker = null
     rt.contractLastVerifiedDigests = null
+    rt.contractPendingActionId = null
     rt.contractCheckCallMap?.clear()
   }
 
@@ -2414,10 +2448,22 @@ export class OrchestratorController {
 
   checkGuard(execution) {
     const agent = execution?.agent
-    if (!agent || this.isSubagentSession(agent)) return undefined
+    const isContractTool = execution?.name === CONTRACT_TOOL
+    if (!agent || !agent.id || this.isSubagentSession(agent)) {
+      return isContractTool
+        ? { reason: `Tool "${CONTRACT_TOOL}" is not permitted for subagents or missing agent sessions.` }
+        : undefined
+    }
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
-    if (!this.isReady(effective)) return undefined
+    if (!this.isReady(effective)) {
+      return isContractTool
+        ? { reason: `Tool "${CONTRACT_TOOL}" is only available when Orchestrator is enabled and configured.` }
+        : undefined
+    }
+    if (isContractTool && !this.isContractPathActive(sessionId)) {
+      return { reason: `Tool "${CONTRACT_TOOL}" is only available when contractMode is "on" on an eligible active session.` }
+    }
     const state = this.store.ensureSession(sessionId)
     const rt = this.runtime.get(sessionId)
     if (state.phase === 'executing' && ['spawn_agent', 'agent', 'invoke_subagent'].includes(execution.name) && rt) {
@@ -2444,7 +2490,7 @@ export class OrchestratorController {
     return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
-      contractActive: Boolean(rt?.contractTracker || this.isContractPathActive(sessionId)),
+      contractActive: this.isContractPathActive(sessionId),
       contractBeforeChecksPending,
       contractBeforeCheckAllowed,
       activeWorkerCount,
@@ -2462,7 +2508,10 @@ export class OrchestratorController {
   isContractPathActive(sessionId) {
     const effective = this.store.getEffective(sessionId)
     if ((effective?.contractMode || 'off') !== 'on') return false
+    if (!this.isReady(effective)) return false
+    if ((effective?.executionMode || 'auto') !== 'auto') return false
     const state = this.store.getSession(sessionId)
+    if (state?.phase === 'direct') return false
     const rt = this.runtime.get(sessionId)
     if (rt?.contractTracker) return true
     const elig = evaluateContractEligibility({
@@ -2477,7 +2526,7 @@ export class OrchestratorController {
   }
 
   isToolAdmitted(toolName, agent) {
-    if (!agent || this.isSubagentSession(agent)) return false
+    if (!agent || !agent.id || this.isSubagentSession(agent)) return false
     if (toolName !== HANDOFF_TOOL && toolName !== HANDBACK_TOOL && toolName !== CONTRACT_TOOL) return false
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
@@ -2519,6 +2568,12 @@ export class OrchestratorController {
     const tracker = rt.contractTracker
     const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
     if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string') {
+      const parsedArgs = typeof rawArgs === 'string'
+        ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
+        : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
+      const callWorkdir = typeof (parsedArgs?.workdir || parsedArgs?.cwd || parsedArgs?.workingDirectory) === 'string'
+        ? String(parsedArgs.workdir || parsedArgs.cwd || parsedArgs.workingDirectory).trim()
+        : ''
       const matched = []
       let pipedDisplay = false
       const beforePending = tracker.hasPendingBeforeChecks()
@@ -2526,6 +2581,11 @@ export class OrchestratorController {
         if (!chk.command) continue
         if (chk.when === 'before' && chk.status === EVIDENCE_STATUS.PASSED) continue
         if (chk.when === 'after' && beforePending) continue
+        if (chk.cwd && callWorkdir) {
+          const expectedDir = resolve(rt.workspaceRoot || '.', chk.cwd)
+          const actualDir = resolve(rt.workspaceRoot || '.', callWorkdir)
+          if (actualDir !== expectedDir) continue
+        }
         const vm = matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command))
         if (vm.matched) {
           matched.push({ checkId: chk.id, matchedSubs: vm.matchedSubs || [] })
@@ -2602,9 +2662,9 @@ export class OrchestratorController {
     if (!mapped) return
     rt.contractCheckCallMap.delete(callId)
     const evOut = event?.data?.output?.stdout
-    const stdoutText = typeof evOut === 'string'
-      ? evOut
-      : (typeof evOut?.text === 'string' ? evOut.text : (structured?.stdout || event?.data?.message?.content?.[0]?.text || ''))
+    const stdoutText = structured
+      ? (structured.missingOutput ? '' : (structured.stdout || ''))
+      : (typeof evOut === 'string' ? evOut : (typeof evOut?.text === 'string' ? evOut.text : ''))
     const combinedIsError = Boolean(isErr || structured?.isError || event?.data?.isError)
     const resultPayload = {
       isError: combinedIsError,
@@ -2613,7 +2673,9 @@ export class OrchestratorController {
         : { exitCode: isErr ? 1 : null, stdout: stdoutText, isError: combinedIsError },
     }
     const artifactDigest = event?.data?.artifactDigest || structured?.artifactDigest || null
-    const outputDigest = structured?.outputDigest || (stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null)
+    const outputDigest = structured
+      ? (structured.missingOutput ? null : (structured.outputDigest || null))
+      : (stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null)
     let anyPassed = false
     for (const entry of (mapped.matched || [])) {
       const res = tracker.recordCallResult({
@@ -2680,6 +2742,38 @@ export class OrchestratorController {
     }
 
     const summary = tracker.summarize()
+    const ledger = this.contracts ? (this.contracts.getCached(sessionId) || await this.contracts.loadSession(sessionId)) : null
+    const activePendingId = rt.contractPendingActionId
+      || (ledger && ledger.taskId === contract.taskId && ledger.generation === contract.generation ? ledger.pendingActionId : null)
+    if (this.contracts && activePendingId && summary.inFlightCount === 0) {
+      const settled = await this.contracts.settleAction(sessionId, activePendingId)
+      if (settled?.ok) {
+        rt.contractPendingActionId = null
+        if (settled.record?.remainingActions) {
+          rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...settled.record.remainingActions }
+        }
+        if (Array.isArray(settled.record?.dedupedFailures)) {
+          rt.contractDedupedFailures = [...settled.record.dedupedFailures]
+        }
+      }
+    }
+
+    if ((effective.contractMode || 'off') !== 'on') {
+      await this._persistContractState(sessionId, rt, {
+        workStatus: 'paused',
+        verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+        riskIds: ['contract_mode_disabled'],
+        outcome: 'pause',
+      })
+      this._finalizeTurn(state, rt)
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+      state.updatedAt = Date.now()
+      this._trySelectModel(agent, effective.planner)
+      this.store.scheduleSave()
+      return false
+    }
+
     const modFiles = [...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || [])]
     const cov = analyzePlanCoverage(contract.writeTargets, modFiles, rt.workspaceRoot)
     const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
@@ -2718,7 +2812,7 @@ export class OrchestratorController {
       contractRev: contract.contractRev,
       finalReviewPolicy: effective.finalReview,
       contractReviewHint: contract.reviewHint,
-      userRequestedReview: rt.contractUserRequestedReview,
+      userRequestedReview: Boolean(rt.contractUserRequestedReview || contract.userRequestedReview),
       dedicatedReviewerConfigured: Boolean(reviewerRoute),
       dedicatedReviewerAvailable: Boolean(reviewerRoute && reviewerAvail.ok),
       reviewRoundsUsed: rt.reviewRoundsInTurn || 0,
@@ -2734,17 +2828,18 @@ export class OrchestratorController {
       evidenceIds: decision.evidenceIds,
     })
 
-    if (decision.deductKey && Object.hasOwn(rt.contractQuotas, decision.deductKey)) {
-      rt.contractQuotas[decision.deductKey] = Math.max(0, rt.contractQuotas[decision.deductKey] - 1)
-    }
-    if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
-      rt.contractDedupedFailures.push(decision.retryGroupKey)
-    }
     let pendingActionId = null
     if (this.contracts && decision.deductKey) {
-      const actionId = `${contract.taskId}:${rt.contractWave}:${decision.action}`
+      const actionId = `${contract.taskId}:g${contract.generation}:w${rt.contractWave}:${decision.action}`
       const beg = await this.contracts.beginAction(sessionId, actionId, decision.deductKey, decision.retryGroupKey)
       if (!beg.ok) {
+        const cached = this.contracts.getCached(sessionId)
+        if (cached?.remainingActions) {
+          rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...cached.remainingActions }
+        }
+        if (Array.isArray(cached?.dedupedFailures)) {
+          rt.contractDedupedFailures = [...cached.dedupedFailures]
+        }
         await this._persistContractState(sessionId, rt, {
           workStatus: 'paused',
           verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
@@ -2759,7 +2854,21 @@ export class OrchestratorController {
         this.store.scheduleSave()
         return false
       }
+      if (beg.record?.remainingActions) {
+        rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...beg.record.remainingActions }
+      }
+      if (Array.isArray(beg.record?.dedupedFailures)) {
+        rt.contractDedupedFailures = [...beg.record.dedupedFailures]
+      }
+      rt.contractPendingActionId = actionId
       pendingActionId = actionId
+    } else if (decision.deductKey) {
+      if (Object.hasOwn(rt.contractQuotas, decision.deductKey)) {
+        rt.contractQuotas[decision.deductKey] = Math.max(0, rt.contractQuotas[decision.deductKey] - 1)
+      }
+      if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
+        rt.contractDedupedFailures.push(decision.retryGroupKey)
+      }
     }
 
     if (decision.action === 'executor_supplement_checks' || decision.action === 'executor_local_fix') {
@@ -2830,15 +2939,20 @@ export class OrchestratorController {
 
   async executeContract(args, exec) {
     const agent = exec?.agent
-    if (!agent) throw new Error(`${CONTRACT_TOOL} requires an active agent session`)
+    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
+    if (!agent?.id || this.isSubagentSession(agent)) {
+      return { ok: false, action: action || 'unknown', error: `${CONTRACT_TOOL} requires an active non-subagent session.` }
+    }
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) {
-      throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')
+      return { ok: false, action: action || 'unknown', error: 'DSH Orchestrator is not enabled or Planner/Executor models are not configured.' }
+    }
+    if ((effective.contractMode || 'off') !== 'on') {
+      return { ok: false, action: action || 'unknown', error: `${CONTRACT_TOOL} is disabled while contractMode is "${effective.contractMode || 'off'}".` }
     }
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
-    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
 
     if (action === 'bind') {
       const callerRole = state.phase === 'executing' ? 'executor' : (rt.plannerSelfExecuting ? 'planner_self' : state.phase)
@@ -2903,6 +3017,26 @@ export class OrchestratorController {
 
     if (state.phase !== 'planning' && state.phase !== 'reviewing') {
       return { ok: false, action: 'submit', error: `submit is only allowed in Planning or Reviewing phase (current: ${state.phase}).` }
+    }
+
+    const elig = evaluateContractEligibility({
+      effective,
+      state,
+      rt,
+      hostCapabilities: this.getHostCapabilities(),
+      activeWorkerCount: this.workers.countRunning(sessionId),
+      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
+    })
+    if (!elig.eligible) {
+      return { ok: false, action: 'submit', error: `Contract submit rejected (ineligible: ${elig.reasons.join(', ')}).` }
+    }
+
+    const persistedLedger = this.contracts ? (this.contracts.getCached(sessionId) || await this.contracts.loadSession(sessionId)) : null
+    if (persistedLedger?._newerVersion || this.contracts?.isReadOnlyProtected(sessionId)) {
+      return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
+    }
+    if (persistedLedger?.pendingActionId) {
+      return { ok: false, action: 'submit', error: `Unresolved pending contract action (${persistedLedger.pendingActionId}); settle or reconcile before new dispatch.` }
     }
 
     const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract })
@@ -2999,14 +3133,14 @@ export class OrchestratorController {
         || (rt.userTurnSeq || 0) !== approvalToken.turnSeq
         || (rt.configGen || 0) !== approvalToken.configGen
         || routeKey(curEffective.planner) !== approvalToken.plannerKey
-        || routeKey(curEffective.executor) !== approvalToken.executor
+        || routeKey(curEffective.executor) !== approvalToken.executorKey
       ) {
         rt.contractApprovalInvalid = true
         return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
       }
     }
 
-    const contract = { ...val.contract, owner, sessionId }
+    const contract = { ...val.contract, owner, sessionId, userRequestedReview: Boolean(rt.contractUserRequestedReview) }
     const tracker = new EvidenceTracker(contract)
     rt.contract = contract
     rt.contractTracker = tracker

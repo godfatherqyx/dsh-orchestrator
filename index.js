@@ -3,7 +3,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import z from '@deepseek-ai/schemastery'
 import { buildSchemasteryShape } from './src/config-fields.js'
-import { createSessionAccessCheck, wireOrchestratorHost } from './src/host-wiring.js'
+import { createSessionAccessCheck, createSessionUsdReader, wireOrchestratorHost } from './src/host-wiring.js'
 import { createOrchestratorRemote } from './src/remote.js'
 import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore } from './src/storage.js'
@@ -23,6 +23,7 @@ export default class OrchestratorService extends Service {
     this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
+    this._canAccessSession = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
       store: this.store,
       llm: ctx.llm,
@@ -31,9 +32,13 @@ export default class OrchestratorService extends Service {
       getUserQuestions: () => (typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined),
       getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
       getSubagents: () => (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined),
+      getSessionUsd: createSessionUsdReader({
+        telemetry: this.telemetry,
+        store: this.store,
+        canAccessSession: this._canAccessSession,
+      }),
       logger: ctx.logger,
     })
-    this._canAccessSession = createSessionAccessCheck(ctx)
     this.remote = createOrchestratorRemote({
       store: this.store,
       telemetry: this.telemetry,

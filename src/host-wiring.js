@@ -4,7 +4,23 @@
  */
 import { handleOrchestratorCommand } from './commands.js'
 import { CONTRACT_TOOL } from './contract.js'
+import { calculateStepsCost } from './pricing.js'
 import { HANDBACK_TOOL, HANDOFF_TOOL } from './protocol.js'
+import { aggregateSessionTelemetry } from './telemetry.js'
+
+export function createSessionUsdReader({ telemetry, store, canAccessSession = () => true }) {
+  return (sessionId) => {
+    try {
+      const agg = aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession })
+      if (!agg || !Array.isArray(agg.steps) || agg.steps.length === 0) return 0
+      const cost = calculateStepsCost(agg.steps, store.getPricingOverrides())
+      if (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0) return null
+      return Number.isFinite(cost.totalUsd) ? cost.totalUsd : null
+    } catch {
+      return null
+    }
+  }
+}
 
 export function createSessionAccessCheck(ctx) {
   return (sessionId) => {
@@ -393,18 +409,36 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
   }), 'dsh-orchestrator: tool frozen result')
 
   const { handoffToolDef, handbackToolDef, contractToolDef } = buildToolDefinitions({ controller })
+  const handoffTool = defineTool(handoffToolDef)
+  const contractTool = defineTool(contractToolDef)
+  const handbackTool = defineTool(handbackToolDef)
+  const scopedTools = [handoffTool, contractTool, handbackTool]
+  const scopedToolMap = new Map([
+    [HANDOFF_TOOL, handoffTool],
+    [CONTRACT_TOOL, contractTool],
+    [HANDBACK_TOOL, handbackTool],
+  ])
 
-  ctx.effect(() => ctx.tools.register(defineTool(handoffToolDef), {
-    when: ({ agent }) => controller.isToolAdmitted(HANDOFF_TOOL, agent),
-  }), 'dsh-orchestrator: handoff tool')
-
-  ctx.effect(() => ctx.tools.register(defineTool(contractToolDef), {
-    when: ({ agent }) => controller.isToolAdmitted(CONTRACT_TOOL, agent),
-  }), 'dsh-orchestrator: contract tool')
-
-  ctx.effect(() => ctx.tools.register(defineTool(handbackToolDef), {
-    when: ({ agent }) => controller.isToolAdmitted(HANDBACK_TOOL, agent),
-  }), 'dsh-orchestrator: handback tool')
+  if (typeof ctx.tools?.include === 'function') {
+    ctx.effect(() => ctx.tools.include({
+      get(name, scope) {
+        const agent = scope?.agent
+        if (!agent) return undefined
+        const def = scopedToolMap.get(name)
+        if (!def) return undefined
+        return controller.isToolAdmitted(name, agent) ? def : undefined
+      },
+      getAll(scope) {
+        const agent = scope?.agent
+        if (!agent) return []
+        return scopedTools.filter((t) => controller.isToolAdmitted(t.name, agent))
+      },
+    }), 'dsh-orchestrator: scoped tools')
+  } else if (typeof ctx.tools?.register === 'function') {
+    ctx.logger?.warn?.('[dsh-orchestrator] ctx.tools.include unavailable; falling back to legacy single-arg register without contract tool')
+    ctx.effect(() => ctx.tools.register(handoffTool), 'dsh-orchestrator: handoff tool')
+    ctx.effect(() => ctx.tools.register(handbackTool), 'dsh-orchestrator: handback tool')
+  }
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['commands'], (cmdCtx) => {

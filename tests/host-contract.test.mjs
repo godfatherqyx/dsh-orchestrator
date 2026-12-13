@@ -54,7 +54,8 @@ function createFakeHost({ subagents = null, compaction = null } = {}) {
     },
     tools: {
       guard: (fn) => { guards.push(fn); return () => {} },
-      register: (def, opts) => { tools.push({ def, opts }); return () => {} },
+      register: (def) => { tools.push(def); return () => {} },
+      include: (p) => { tools.push(p); return () => {} },
     },
     systemPrompt: {
       getSectionOrder: () => 10200,

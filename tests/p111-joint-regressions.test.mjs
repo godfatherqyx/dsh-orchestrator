@@ -54,7 +54,7 @@ function createP111Harness(dir, { userQuestions = null } = {}) {
     logger: { warn() {}, info() {}, error() {} },
     llm,
     agents: { list: () => [], get: () => undefined },
-    tools: { guard: () => () => {}, register: (def, opts) => { tools.push({ def, opts }); return () => {} } },
+    tools: { guard: () => () => {}, register: (def) => { tools.push(def); return () => {} }, include: (p) => { tools.push(p); return () => {} } },
     systemPrompt: { getSectionOrder: () => 10200, section: () => () => {} },
     get: (k) => (k === 'userQuestions' ? userQuestions : undefined),
     inject: () => {},

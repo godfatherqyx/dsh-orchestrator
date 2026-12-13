@@ -1,3 +1,4 @@
+import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
@@ -64,6 +65,30 @@ export class ContractStore {
     }
   }
 
+  loadSessionSync(sessionId) {
+    const file = this._fileFor(sessionId)
+    if (!file || !existsSync(file)) return null
+    try {
+      const raw = readFileSync(file, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') throw new Error('Invalid contract ledger root')
+      const ver = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1
+      if (ver > CONTRACT_LEDGER_SCHEMA_VERSION) {
+        this._newerVersionSessions.add(sessionId)
+        this.logger?.warn?.(`[dsh-orchestrator] Contract ledger for ${sessionId} has newer schemaVersion ${ver}; refusing overwrite.`)
+        return { ...parsed, _newerVersion: true }
+      }
+      this._cache.set(sessionId, parsed)
+      return parsed
+    } catch {
+      this._corruptSessions.add(sessionId)
+      const backup = `${file}.corrupt-${Date.now()}`
+      try { renameSync(file, backup) } catch { /* ignore */ }
+      this.logger?.warn?.(`[dsh-orchestrator] Corrupt contract ledger for ${sessionId} backed up to ${backup}`)
+      return null
+    }
+  }
+
   getCached(sessionId) {
     return this._cache.get(sessionId) || null
   }
@@ -78,6 +103,10 @@ export class ContractStore {
   saveSession(sessionId, record) {
     const file = this._fileFor(sessionId)
     if (!file || this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
+    if (!this._cache.has(sessionId)) {
+      this.loadSessionSync(sessionId)
+      if (this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
+    }
     const existing = this._cache.get(sessionId)
     const payload = {
       schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,

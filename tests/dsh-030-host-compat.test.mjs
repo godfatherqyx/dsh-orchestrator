@@ -38,7 +38,7 @@ function createRealDtoHarness(dir) {
     logger: { warn() {}, info() {}, error() {} },
     llm,
     agents: { list: () => [agent], get: () => agent },
-    tools: { guard: () => () => {}, register: () => () => {} },
+    tools: { guard: () => () => {}, register: () => () => {}, include: () => () => {} },
     systemPrompt: { getSectionOrder: () => 10200, section: () => () => {} },
     get: () => undefined,
     inject: () => {},

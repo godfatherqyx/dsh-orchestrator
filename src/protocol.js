@@ -148,7 +148,46 @@ function stripHeredocBodies(cmd) {
   return out.join('\n')
 }
 
-/** Split a compound shell command on top-level `&&` / `;` into normalized subcommands (dropping leading `cd` and benign `echo` markers). */
+/** Detect top-level `;`, newline, `||`, or background `&` (excluding `&&` and `>&`/`&>` redirections) outside quotes. */
+function hasNonExitPreservingChaining(command) {
+  if (typeof command !== 'string' || !command.trim()) return false
+  let quote = null
+  let escaped = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (escaped) { escaped = false; continue }
+    if (ch === '\\' && quote !== '\'') { escaped = true; continue }
+    if (quote) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '\'' || ch === '"') { quote = ch; continue }
+    if (ch === ';' || ch === '\n') return true
+    if (ch === '|' && command[i + 1] === '|') return true
+    if (ch === '&') {
+      if (command[i + 1] === '&') { i += 1; continue }
+      const prev = i > 0 ? command[i - 1] : ''
+      const next = command[i + 1] || ''
+      if (prev === '>' || next === '>') continue
+      return true
+    }
+  }
+  return false
+}
+
+/** Detect any top-level `cd`, `pushd`, or `popd` segment in a command. */
+function hasDirectoryChangeSegment(command) {
+  for (const seg of splitShellSegments(String(command || ''))) {
+    const tokens = tokenizeShellSegment(seg)
+    let idx = 0
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1
+    const head = idx < tokens.length ? stripCommandWord(tokens[idx]).toLowerCase() : ''
+    if (head === 'cd' || head === 'pushd' || head === 'popd') return true
+  }
+  return false
+}
+
+/** Split a compound shell command on top-level `&&` into normalized subcommands (dropping leading `cd` and benign `echo` markers). */
 export function extractVerifySubcommands(command) {
   if (typeof command !== 'string' || !command.trim()) return []
   const parts = []
@@ -175,11 +214,6 @@ export function extractVerifySubcommands(command) {
     if (ch === '\'' || ch === '"') {
       quote = ch
       cur += ch
-      continue
-    }
-    if (ch === ';') {
-      parts.push(cur)
-      cur = ''
       continue
     }
     if (ch === '&' && command[i + 1] === '&') {
@@ -221,7 +255,7 @@ function normalizeVerifyText(cmd) {
  * Match an executed shell command against `verifyCommand` / `requiredSubcommands`.
  * Allows exit-code-preserving wrappers (`2>&1`, `2>/dev/null`, trailing `&& echo OK`),
  * flags trailing display pipes (`| tail`, `| head`, `| cat`) as `pipedDisplay: true`,
- * and rejects extra unapproved/mutating subcommands (`npm test && rm -rf x`).
+ * and rejects non-exit-preserving chains (`;`, `||`, `&`), unapproved `cd`, and extra subcommands.
  */
 export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcommands = []) {
   const execStr = typeof executedCmd === 'string' ? executedCmd.trim() : ''
@@ -234,11 +268,13 @@ export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcomman
   const reqSet = new Set(reqSubs)
 
   const checkDirect = (candidate) => {
+    if (hasNonExitPreservingChaining(candidate)) return null
     const normExec = normalizeVerifyText(candidate)
     const normPlan = normalizeVerifyText(planStr)
     if (normExec && normExec === normPlan) {
       return reqSubs.length > 0 ? reqSubs.slice() : [planStr]
     }
+    if (hasDirectoryChangeSegment(candidate)) return null
     if (reqSubs.length > 0) {
       const execSubs = extractVerifySubcommands(candidate)
       if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
@@ -1506,6 +1542,11 @@ function isShellTool(toolName) {
 
 /** Check tool guard policy for the current Orchestrator phase. */
 export function checkToolGuard(toolName, sessionState, effective, activeReviewKind = null, toolArgs = null, toolMeta = null, options = null) {
+  if (toolName === CONTRACT_TOOL_NAME && (!effective?.enabled || !options?.contractActive)) {
+    return {
+      reason: `Tool "${CONTRACT_TOOL_NAME}" is only available when contractMode is "on" on an eligible active session.`,
+    }
+  }
   if (!effective?.enabled) return undefined
   if (sessionState.phase === 'direct') return undefined
 

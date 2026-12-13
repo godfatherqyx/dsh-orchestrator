@@ -28,13 +28,15 @@ function createHarness(dir, { userQuestions = null, reviewer = null, finalReview
   const aListeners = new Map()
   const guards = []
   const tools = []
+  const toolProviders = []
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },
     llm,
     agents: { list: () => [agent], get: () => agent },
     tools: {
       guard: (fn) => { guards.push(fn); return () => {} },
-      register: (def, opts) => { tools.push({ def, opts }); return () => {} },
+      register: (def) => { tools.push(def); return () => {} },
+      include: (provider) => { toolProviders.push(provider); return () => {} },
     },
     systemPrompt: { getSectionOrder: () => 10200, section: () => () => {} },
     get: (k) => (k === 'userQuestions' ? userQuestions : undefined),
@@ -72,6 +74,7 @@ function createHarness(dir, { userQuestions = null, reviewer = null, finalReview
     agent,
     guards,
     tools,
+    toolProviders,
     emitHost,
     async init() {
       await store.load()
@@ -124,8 +127,8 @@ test('P0-4 E2E 1: SDK happy path (before baseline -> edit -> 3/3 + regression ->
     await h.init()
     const { controller, agent, emitHost, contracts } = h
 
-    // Tool admission: contract tool admitted, legacy handoff excluded
-    const admitted = h.tools.filter((t) => t.opts.when({ agent })).map((t) => t.def.name)
+    // Tool admission: contract tool admitted via scoped include(), legacy handoff excluded
+    const admitted = h.toolProviders.flatMap((p) => p.getAll({ agent })).map((t) => t.name)
     assert.ok(admitted.includes(CONTRACT_TOOL_NAME))
     assert.ok(!admitted.includes(HANDOFF_TOOL))
 
