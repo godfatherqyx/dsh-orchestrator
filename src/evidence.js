@@ -179,7 +179,7 @@ export class EvidenceTracker {
 
   recordCallStart({ sessionId, generation = 0, wave = 0, callId, checkId, workRev = 0 }) {
     if (!callId || !checkId) return false
-    const callKey = `${sessionId}:${generation}:${wave}:${callId}`
+    const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId}`
     if (this.seenCalls.has(callKey)) return false
     this.pendingCalls.set(callKey, { checkId, workRev })
     if (checkId === '__repo_regression__' && this.regression) {
@@ -196,8 +196,8 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null }) {
-    const callKey = `${sessionId}:${generation}:${wave}:${callId}`
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null }) {
+    const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
     const pending = this.pendingCalls.get(callKey)
     if (!pending) return { ignored: true, reason: 'untracked_call' }

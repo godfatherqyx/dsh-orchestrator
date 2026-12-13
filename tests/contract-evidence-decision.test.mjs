@@ -98,14 +98,14 @@ test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wro
 
     tracker.recordCallStart({ sessionId: 's1', generation: 1, wave: 0, callId: 'call-1', checkId: 'c_empty', workRev: 0 })
     const rEmpty = tracker.recordCallResult({
-      sessionId: 's1', generation: 1, wave: 0, callId: 'call-1', currentWorkRev: 0,
+      sessionId: 's1', generation: 1, wave: 0, callId: 'call-1', checkId: 'c_empty', currentWorkRev: 0,
       result: { output: { exitCode: 0, stdout: 'collected 0 items' } },
     })
     assert.equal(rEmpty.status, EVIDENCE_STATUS.UNKNOWN)
 
     // Duplicate callId ignored
     const rDup = tracker.recordCallResult({
-      sessionId: 's1', generation: 1, wave: 0, callId: 'call-1', currentWorkRev: 0,
+      sessionId: 's1', generation: 1, wave: 0, callId: 'call-1', checkId: 'c_empty', currentWorkRev: 0,
       result: { output: { exitCode: 0, stdout: '1 passed' } },
     })
     assert.equal(rDup.ignored, true)
@@ -113,7 +113,7 @@ test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wro
     // Wrong package artifact digest fails
     tracker.recordCallStart({ sessionId: 's1', generation: 1, wave: 0, callId: 'call-2', checkId: 'c_art', workRev: 0 })
     const rWrongArt = tracker.recordCallResult({
-      sessionId: 's1', generation: 1, wave: 0, callId: 'call-2', currentWorkRev: 0,
+      sessionId: 's1', generation: 1, wave: 0, callId: 'call-2', checkId: 'c_art', currentWorkRev: 0,
       artifactDigest: 'sha-p0-wrong',
       result: { output: { exitCode: 0, stdout: 'ok' } },
     })

@@ -14,6 +14,7 @@ function freezeDeep(obj) {
 
 export const HANDOFF_TOOL = 'orchestrator_handoff_to_executor'
 export const HANDBACK_TOOL = 'orchestrator_handback_to_planner'
+export const CONTRACT_TOOL_NAME = 'orchestrator_contract'
 
 export const MUTATING_TOOLS = new Set([
   'edit',
@@ -1174,6 +1175,39 @@ export function isSafeFinalVerifyCommand(command) {
 }
 
 /**
+ * Compact protocol section for `contractMode: "on"` (< 1,600 chars to protect first-step KV/token budget).
+ * Planner submits facts & grounded requirements via `orchestrator_contract`; controller assigns owner.
+ */
+export function buildContractProtocolSection({ effective }) {
+  if (!effective?.enabled || !effective.planner || !effective.executor) return ''
+  const routeModelLabel = (r) => (r ? `${r.provider}/${r.model}` : 'unconfigured')
+  const plannerLabel = routeModelLabel(effective.planner)
+  const executorLabel = routeModelLabel(effective.executor)
+  const reviewerLabel = effective.reviewer ? routeModelLabel(effective.reviewer) : null
+  const lines = [
+    `## DSH Orchestrator Contract (${plannerLabel} ↔ ${executorLabel}${reviewerLabel ? ` → ${reviewerLabel}` : ''})`,
+    `Start in **Planning** (${plannerLabel}); use \`${CONTRACT_TOOL_NAME}\` / \`${HANDBACK_TOOL}\`.`,
+    '',
+    '### Planning (Define What & Invariants — Do NOT pick mode)',
+    `- Call \`${CONTRACT_TOOL_NAME}({ action: "submit", plan, writeTargets, findings, items, checks, verifyCommand?, replanIf?, review? })\`.`,
+    '- Ground every `item.quote` in user text (<=8 items, <=12 delta findings). Specify `before` checks if baseline must precede edits.',
+    effective.enforceReadOnlyInPlan
+      ? '- **Guard**: Edits & mutating shell blocked in Planning; controller decides `self` vs `inline`.'
+      : '- Controller decides `self` vs `inline` on submit.',
+    '',
+    `### Execution (${executorLabel})`,
+    `- Call \`${CONTRACT_TOOL_NAME}({ action: "bind", taskId, contractRev, bindings })\` BEFORE running unbound checks.`,
+    `- Batch reads/edits & run checks verbatim (no \`| tail\`/\`| head\`). Conclude directly when checks pass; call \`${HANDBACK_TOOL}\` only if blocked/conflict.`,
+    '',
+    '### Review',
+    reviewerLabel
+      ? `- **Reviewer** (${reviewerLabel}): read-only; call \`${CONTRACT_TOOL_NAME}({ action: "review", taskId, contractRev, workRev, verdict, issueIds? })\`.`
+      : `- **Review**: read-only verification on \`approved\` / \`changes_requested\` via \`${CONTRACT_TOOL_NAME}\`.`,
+  ]
+  return lines.join('\n')
+}
+
+/**
  * Build the static system-prompt section governing the two-phase Orchestrator protocol.
  *
  * CRITICAL FOR KV CACHE PRESERVATION:
@@ -1506,7 +1540,17 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
         reason: `Shell tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} by orchestrator policy.`,
       }
     }
+    if (options?.contractActive && toolName === HANDOFF_TOOL) {
+      return {
+        reason: `Legacy "${HANDOFF_TOOL}" is disabled while contractMode is active. Use "${CONTRACT_TOOL_NAME}" instead.`,
+      }
+    }
     if (plannerSelfExecuting) {
+      if (options?.contractBeforeChecksPending && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
+        return {
+          reason: 'Mutating tools are blocked until required `before` baseline check(s) pass.',
+        }
+      }
       return undefined
     }
     if (effective.enforceReadOnlyInPlan && isMutatingTool(toolName, toolMeta)) {
@@ -1544,6 +1588,11 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     if (toolName === HANDOFF_TOOL) {
       return {
         reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
+      }
+    }
+    if (options?.contractBeforeChecksPending && !options?.contractBeforeCheckAllowed && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
+      return {
+        reason: 'Mutating tools are blocked until required `before` baseline check(s) pass.',
       }
     }
     if (toolName === 'wait_agent' && !options?.hasActiveSubagent) {

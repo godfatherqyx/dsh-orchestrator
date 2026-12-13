@@ -9,6 +9,7 @@ import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
 import { ObservationStore } from './src/observation-store.js'
+import { ContractStore } from './src/contract-store.js'
 
 export default class OrchestratorService extends Service {
   static inject = ['agents', 'llm', 'tools', 'systemPrompt']
@@ -21,10 +22,12 @@ export default class OrchestratorService extends Service {
     this.store = new OrchestratorStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
+    this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.controller = new OrchestratorController({
       store: this.store,
       llm: ctx.llm,
       observations: this.observations,
+      contracts: this.contracts,
       getUserQuestions: () => (typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined),
       getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
       getSubagents: () => (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined),
@@ -61,6 +64,7 @@ export default class OrchestratorService extends Service {
       store: this.store,
       telemetry: this.telemetry,
       observations: this.observations,
+      contracts: this.contracts,
       defineTool,
       canAccessSession: this._canAccessSession,
     })

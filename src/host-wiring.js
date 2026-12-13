@@ -222,6 +222,29 @@ export function buildToolDefinitions({ controller }) {
       verdict: { type: 'string', enum: ['approved', 'changes_requested'], description: 'Review verdict (review).' },
       issueIds: { type: 'array', items: { type: 'string' }, description: 'Issue IDs if changes_requested (review).' },
     },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          action: { type: 'string', required: true },
+          taskId: { type: 'string' },
+          contractRev: { type: 'number' },
+          workRev: { type: 'number' },
+          owner: { type: 'string' },
+          executor: { type: 'string' },
+          summary: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, res) => [{
+        type: 'text',
+        text: !res.ok
+          ? `Contract ${res.action} paused/rejected: ${res.error || res.summary}`
+          : `[orchestrator: contract ${res.action}] owner=${res.owner || 'n/a'} (${res.executor || ''}) taskId=${res.taskId || ''} rev=${res.contractRev ?? 0}.${res.summary ? ` ${res.summary}` : ''}`,
+      }],
+    },
     execute: (args, exec) => controller.executeContract(args, exec),
     presentCall: (args) => ({
       card: 'generic',
@@ -239,7 +262,7 @@ export function buildToolDefinitions({ controller }) {
   return { handoffToolDef, handbackToolDef, contractToolDef }
 }
 
-export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, defineTool, canAccessSession }) {
+export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, defineTool, canAccessSession }) {
   const agentHooks = new Map()
 
   const attachAgent = (agent) => {
@@ -337,6 +360,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     void store.flush().catch(() => {})
     void telemetry.flush().catch(() => {})
     void observations?.flush?.().catch(() => {})
+    void contracts?.flush?.().catch(() => {})
   }, 'dsh-orchestrator: cleanup')
 
   ctx.effect(() => ctx.systemPrompt.section({

@@ -1,7 +1,10 @@
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { dirname, join } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
-import { CONTRACT_TOOL, evaluateContractEligibility } from './contract.js'
+import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, resolveContractOwner, validateContractSubmit } from './contract.js'
+import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
+import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
 import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
@@ -20,6 +23,7 @@ import {
   HANDBACK_TOOL,
   HANDOFF_TOOL,
   MUTATING_TOOLS,
+  buildContractProtocolSection,
   buildExecutionAnchor,
   buildExecutionNudge,
   buildExecutorFallbackNotice,
@@ -207,6 +211,27 @@ export class OrchestratorController {
         configGen: 0,
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
+        readFilesInTurn: new Set(),
+        inspectedDirsInTurn: new Set(),
+        lastUserText: '',
+        contract: null,
+        contractTracker: null,
+        contractBaselineDigests: {},
+        contractLastVerifiedDigests: null,
+        contractSubmitRetries: 0,
+        contractWave: 0,
+        contractStepsWithoutProgress: 0,
+        contractAdjudicationDone: false,
+        contractLatestReview: null,
+        contractMissingCreds: false,
+        contractPermissionDenied: false,
+        contractTransientInfraError: false,
+        contractCancelled: false,
+        contractApprovalInvalid: false,
+        contractUserRequestedReview: false,
+        contractQuotas: { ...DEFAULT_CONTRACT_QUOTAS },
+        contractDedupedFailures: [],
+        contractCheckCallMap: new Map(),
         // Monotonic per-session user-turn counter. An approval obtained before a
         // new user turn must not be applied afterwards.
         userTurnSeq: 0,
@@ -300,6 +325,26 @@ export class OrchestratorController {
     rt.isolatedBatchReviewed = false
     rt.verifyNotStartedInTurn = false
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
+    rt.readFilesInTurn?.clear()
+    rt.inspectedDirsInTurn?.clear()
+    rt.contract = null
+    rt.contractTracker = null
+    rt.contractBaselineDigests = {}
+    rt.contractLastVerifiedDigests = null
+    rt.contractSubmitRetries = 0
+    rt.contractWave = 0
+    rt.contractStepsWithoutProgress = 0
+    rt.contractAdjudicationDone = false
+    rt.contractLatestReview = null
+    rt.contractMissingCreds = false
+    rt.contractPermissionDenied = false
+    rt.contractTransientInfraError = false
+    rt.contractCancelled = false
+    rt.contractApprovalInvalid = false
+    rt.contractUserRequestedReview = false
+    rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
+    rt.contractDedupedFailures = []
+    rt.contractCheckCallMap?.clear()
     this._resetDirectRuntime(rt)
   }
 
@@ -979,6 +1024,13 @@ export class OrchestratorController {
     const turnRt = this._runtimeFor(agent.id)
     turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
     turnRt.compactedForCliffInTurn = false
+    if (Array.isArray(message.content)) {
+      const txt = message.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
+      if (txt) {
+        turnRt.lastUserText = txt
+        turnRt.contractUserRequestedReview = /\b(?:review|审查|复核|核查)\b/i.test(txt)
+      }
+    }
     this._captureWorkspaceRoot(agent.id, agent)
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
@@ -1255,6 +1307,7 @@ export class OrchestratorController {
       aborted: Boolean(out.aborted),
       background: Boolean(out.background || out.async),
       truncated: Boolean(out.truncated),
+      stdout: typeof out.stdout === 'string' ? out.stdout.slice(0, 1024) : '',
       isError: Boolean(result.isError),
       frozen: Boolean(frozen),
     }
@@ -1286,6 +1339,23 @@ export class OrchestratorController {
       const callId = event.data?.callId ?? event.data?.toolCallId
       const name = String(event.data?.name || '')
       const rawArgs = event.data?.arguments ?? event.data?.args
+      if ((!state || state.phase === 'planning') && !rt.plannerSelfExecuting) {
+        const parsedArgs = typeof rawArgs === 'string'
+          ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
+          : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
+        const fp = parsedArgs?.filePath || parsedArgs?.path || parsedArgs?.TargetFile || parsedArgs?.AbsolutePath || ''
+        if (typeof fp === 'string' && fp.trim()) {
+          const norm = normalizeFilePath(fp.trim(), rt.workspaceRoot)
+          if (norm) {
+            if (/^(?:read|view|get)/i.test(name)) {
+              rt.readFilesInTurn.add(norm)
+              rt.inspectedDirsInTurn.add(dirname(norm).replace(/\\/g, '/'))
+            } else if (/^(?:ls|list|glob|find|grep|batch_search)/i.test(name)) {
+              rt.inspectedDirsInTurn.add(norm)
+            }
+          }
+        }
+      }
       if (name === 'ask_user_question' && (!state || state.phase === 'planning')) {
         rt.askQuestionCallId = callId || null
       } else if ((!state || state.phase === 'planning') && rt.plannerSelfExecuting) {
@@ -1293,6 +1363,7 @@ export class OrchestratorController {
           const norm = normalizeFilePath(fp, rt.workspaceRoot)
           if (norm) rt.plannerSelfModifiedFiles.add(norm)
         }
+        this._trackContractToolCall(sessionId, rt, callId, name, rawArgs)
       } else if (name === 'compress' && state?.phase === 'executing') {
         rt.compressCallId = callId || null
       } else if (state?.phase === 'executing') {
@@ -1308,6 +1379,7 @@ export class OrchestratorController {
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
         }
+        this._trackContractToolCall(sessionId, rt, callId, name, rawArgs)
         if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
           const reqSubs = Array.isArray(rt.verifyEvidence.requiredSubcommands) ? rt.verifyEvidence.requiredSubcommands : []
           const vm = matchVerifyCommand(cmd, rt.verifyEvidence.command, reqSubs)
@@ -1409,6 +1481,7 @@ export class OrchestratorController {
       const structured = callId ? rt.toolOutcomes.get(callId) : null
       if (callId) rt.toolOutcomes.delete(callId)
       const isErr = !unknown && parseShellFailureFromToolResult(event, structured)
+      this._trackContractToolResult(rt, callId, event, structured, repairCode, isErr)
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
         const pending = rt.verifyPendingCalls.get(callId)
@@ -1542,6 +1615,9 @@ export class OrchestratorController {
             || event.data?.result?.error
             || ''
           rt.lastToolErrorSnippet = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 180)
+          if (rt.contractTracker && (rt.contractMissingCreds || rt.contractPermissionDenied)) {
+            return
+          }
           const effective = this.store.getEffective(sessionId)
           const maxErr = effective.failoverConsecutiveErrors || 0
           if (maxErr > 0 && rt.consecutiveToolErrors >= maxErr) {
@@ -1762,6 +1838,10 @@ export class OrchestratorController {
     rt.isolatedWorkerHardCapped = false
     rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
+    rt.contract = null
+    rt.contractTracker = null
+    rt.contractLastVerifiedDigests = null
+    rt.contractCheckCallMap?.clear()
   }
 
   /**
@@ -1778,6 +1858,10 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
     rt.scheduledReviewAfterStep = null
+
+    if (rt.contractTracker && rt.contract) {
+      return this._runContractTurnStopping(agent, effective, state, rt)
+    }
 
     const plannerSel = toModelSelection(effective.planner)
     const plannerAvailable = Boolean(plannerSel && validateRouteAvailable(this.llm, effective.planner).ok)
@@ -2265,6 +2349,9 @@ export class OrchestratorController {
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) return ''
+    if (this.isContractPathActive(sessionId)) {
+      return buildContractProtocolSection({ effective })
+    }
     return buildProtocolSection({ effective })
   }
 
@@ -2284,16 +2371,32 @@ export class OrchestratorController {
     const activeReviewKind = rt?.activeReviewKind || null
     const toolArgs = execution?.arguments ?? execution?.args ?? null
     const toolMeta = execution?.tool?.metadata ?? execution?.metadata ?? null
+    const contractBeforeChecksPending = Boolean(rt?.contractTracker?.hasPendingBeforeChecks?.())
+    let contractBeforeCheckAllowed = false
+    if (contractBeforeChecksPending && SHELL_TOOLS.has(execution.name)) {
+      const cmd = extractShellCommand(toolArgs)
+      if (typeof cmd === 'string') {
+        for (const chk of rt.contractTracker.checks.values()) {
+          if (chk.when === 'before' && chk.command && matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command)).matched) {
+            contractBeforeCheckAllowed = true
+            break
+          }
+        }
+      }
+    }
     return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
+      contractActive: Boolean(rt?.contractTracker || this.isContractPathActive(sessionId)),
+      contractBeforeChecksPending,
+      contractBeforeCheckAllowed,
       activeWorkerCount,
       hasUnmanagedSubagent,
       hasActiveSubagent: activeWorkerCount > 0 || hasUnmanagedSubagent,
       onVerifyPassThrough: (cmd, pattern) => {
-        this.store.appendHistory(sessionId, {
+        this.store.pushHistory(sessionId, {
           type: 'final_verify_passthrough',
-          detail: `${cmd.slice(0, 160)}${pattern ? ` (${pattern})` : ''}`,
+          summary: `${cmd.slice(0, 160)}${pattern ? ` (${pattern})` : ''}`,
         })
       },
     })
@@ -2329,8 +2432,540 @@ export class OrchestratorController {
     return !contractPath
   }
 
-  async executeContract() {
-    throw new Error(`${CONTRACT_TOOL} execution is enabled in P0-4.`)
+  _freezeContractNotice(text) {
+    return Object.freeze({
+      role: 'user',
+      content: Object.freeze([Object.freeze({ type: 'text', text })]),
+      source: Object.freeze({ kind: 'dsh-orchestrator', form: 'notice' }),
+    })
+  }
+
+  _syncReadDigests(workspaceRoot, relPaths = []) {
+    if (!workspaceRoot || !existsSync(workspaceRoot)) return {}
+    const out = {}
+    for (const fp of relPaths) {
+      const s = String(fp || '').trim().replace(/\\/g, '/')
+      if (!s || isSensitivePath(s) || s.includes('..')) continue
+      try {
+        const abs = join(workspaceRoot, s)
+        out[s] = existsSync(abs) ? createHash('sha256').update(readFileSync(abs)).digest('hex') : 'ENOENT'
+      } catch {
+        // leave uncaptured; async computeSafeInputDigests handles unconfirmed
+      }
+    }
+    return out
+  }
+
+  _trackContractToolCall(sessionId, rt, callId, name, rawArgs) {
+    if (!rt?.contractTracker || !rt?.contract) return
+    const tracker = rt.contractTracker
+    const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
+    if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string') {
+      const matched = []
+      let pipedDisplay = false
+      for (const chk of tracker.checks.values()) {
+        if (!chk.command) continue
+        const vm = matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command))
+        if (vm.matched) {
+          matched.push(chk.id)
+          if (vm.pipedDisplay) pipedDisplay = true
+          tracker.recordCallStart({
+            sessionId,
+            generation: rt.contract.generation,
+            wave: rt.contractWave || 0,
+            callId,
+            checkId: chk.id,
+            workRev: rt.contract.workRev,
+          })
+        }
+      }
+      if (tracker.regression?.command) {
+        const vm = matchVerifyCommand(cmd, tracker.regression.command, extractVerifySubcommands(tracker.regression.command))
+        if (vm.matched) {
+          matched.push('__repo_regression__')
+          if (vm.pipedDisplay) pipedDisplay = true
+          tracker.recordCallStart({
+            sessionId,
+            generation: rt.contract.generation,
+            wave: rt.contractWave || 0,
+            callId,
+            checkId: '__repo_regression__',
+            workRev: rt.contract.workRev,
+          })
+        }
+      }
+      if (matched.length > 0) {
+        rt.contractCheckCallMap.set(callId, { checkIds: matched, pipedDisplay, workRev: rt.contract.workRev })
+        return
+      }
+    }
+    const isMut = MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)
+    if (isMut) {
+      rt.contract.workRev += 1
+      tracker.invalidateAfterChecks('owner_write')
+      rt.contractLastVerifiedDigests = null
+      rt.contractStepsWithoutProgress = 0
+      const modPaths = extractModifiedFilePaths(name, rawArgs).map((fp) => normalizeFilePath(fp, rt.workspaceRoot)).filter(Boolean)
+      for (const it of tracker.items.values()) {
+        if (it.deliverAt && modPaths.includes(it.deliverAt)) {
+          it.deliverAtSatisfied = true
+        }
+      }
+    }
+  }
+
+  _trackContractToolResult(rt, callId, event, structured, repairCode, isErr) {
+    if (!rt?.contractTracker || !rt?.contract) return
+    const tracker = rt.contractTracker
+    const rawMsg = String(event?.data?.error?.message || event?.data?.error || event?.data?.message?.content?.[0]?.text || event?.data?.result?.error || structured?.stdout || '')
+    if (isErr || repairCode) {
+      if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
+        rt.contractMissingCreds = true
+      } else if (/\b(?:permission denied|eperm|eacces|approval denied)\b/i.test(rawMsg)) {
+        rt.contractPermissionDenied = true
+      } else if (/\b(?:429|rate limit|etimedout|econnreset|503)\b/i.test(rawMsg)) {
+        rt.contractTransientInfraError = true
+      }
+    }
+
+    const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
+    if (!mapped) return
+    rt.contractCheckCallMap.delete(callId)
+    const stdoutText = String(event?.data?.output?.stdout || event?.data?.message?.content?.[0]?.text || '')
+    const resultPayload = {
+      output: structured
+        ? { ...structured, stdout: stdoutText }
+        : { exitCode: isErr ? 1 : null, stdout: stdoutText },
+    }
+    const artifactDigest = event?.data?.artifactDigest || structured?.artifactDigest || null
+    const outputDigest = stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null
+    let anyPassed = false
+    for (const checkId of mapped.checkIds) {
+      const res = tracker.recordCallResult({
+        sessionId: rt.contract.sessionId || event?.sessionId || '',
+        generation: rt.contract.generation,
+        wave: rt.contractWave || 0,
+        callId,
+        checkId,
+        result: resultPayload,
+        pipedDisplay: mapped.pipedDisplay,
+        currentWorkRev: rt.contract.workRev,
+        repairCode,
+        artifactDigest,
+        outputDigest,
+      })
+      if (res?.status === EVIDENCE_STATUS.PASSED) anyPassed = true
+    }
+    if (anyPassed && rt.workspaceRoot) {
+      rt.contractLastVerifiedDigests = this._syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [])
+    }
+  }
+
+  async _persistContractState(sessionId, rt, extra = {}) {
+    if (!this.contracts || !rt?.contract || !rt?.contractTracker) return
+    const summary = rt.contractTracker.summarize()
+    await this.contracts.saveSession(sessionId, {
+      taskId: rt.contract.taskId,
+      generation: rt.contract.generation,
+      contractRev: rt.contract.contractRev,
+      workRev: rt.contract.workRev,
+      owner: rt.contract.owner,
+      workStatus: extra.workStatus || 'running',
+      verificationStatus: extra.verificationStatus || (summary.verifiedCount === summary.totalItems ? 'verified' : 'partial'),
+      items: summary.itemStates,
+      checks: [...rt.contractTracker.checks.values()].map((c) => ({ id: c.id, status: c.status, when: c.when, command: c.command })),
+      riskIds: extra.riskIds || [],
+      remainingActions: rt.contractQuotas,
+      dedupedFailures: rt.contractDedupedFailures,
+      outcome: extra.outcome || null,
+    })
+  }
+
+  async _runContractTurnStopping(agent, effective, state, rt) {
+    const sessionId = agent.id
+    const tracker = rt.contractTracker
+    const contract = rt.contract
+    if (!tracker || !contract) return false
+
+    // Check external/equal-length tampering if checks passed cleanly and owner did not write since
+    if (rt.workspaceRoot && rt.contractLastVerifiedDigests && (contract.writeTargets || []).length > 0) {
+      const current = await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)
+      if (!current.ok) {
+        tracker.invalidateAfterChecks('input_unconfirmed')
+      } else if (!digestsEqual(rt.contractLastVerifiedDigests, current.digests)) {
+        tracker.invalidateAfterChecks('external_file_modified')
+        tracker.userEditConflict = true
+      }
+    }
+
+    const summary = tracker.summarize()
+    const modFiles = [...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || [])]
+    const cov = analyzePlanCoverage(contract.writeTargets, modFiles, rt.workspaceRoot)
+    const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
+    const testAudit = detectTouchedTestFiles(modFiles, contract.writeTargets, rt.workspaceRoot)
+    const risksEval = evaluateContractRisks({
+      outOfBounds: oobFiles.length > 0,
+      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
+      userEditConflict: tracker.userEditConflict,
+    })
+    const spin = evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress || 0 })
+
+    const reviewerRoute = effective.reviewer || null
+    const reviewerAvail = reviewerRoute ? validateRouteAvailable(this.llm, reviewerRoute) : { ok: false }
+    const snapshot = {
+      owner: contract.owner,
+      checks: [...tracker.checks.values()],
+      itemStates: summary.itemStates,
+      regressionStatus: summary.regressionStatus,
+      hasRegressionCommand: Boolean(tracker.regression?.command),
+      inFlightCalls: summary.inFlightCount,
+      userEditConflict: tracker.userEditConflict,
+      cancelled: rt.contractCancelled,
+      approvalInvalid: rt.contractApprovalInvalid,
+      permissionDenied: rt.contractPermissionDenied,
+      missingCredentials: rt.contractMissingCreds,
+      transientInfraError: rt.contractTransientInfraError,
+      outOfBounds: oobFiles.length > 0,
+      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
+      unresolvedRisks: risksEval.unresolved,
+      remainingActions: rt.contractQuotas,
+      dedupedFailures: rt.contractDedupedFailures,
+      adjudicationDone: rt.contractAdjudicationDone,
+      spinEscalated: spin.state === 'escalate',
+      latestReview: rt.contractLatestReview,
+      workRev: contract.workRev,
+      contractRev: contract.contractRev,
+      finalReviewPolicy: effective.finalReview,
+      contractReviewHint: contract.reviewHint,
+      userRequestedReview: rt.contractUserRequestedReview,
+      dedicatedReviewerConfigured: Boolean(reviewerRoute),
+      dedicatedReviewerAvailable: Boolean(reviewerRoute && reviewerAvail.ok),
+      reviewRoundsUsed: rt.reviewRoundsInTurn || 0,
+      existingReviewCap: this.maxFinalReviewRounds,
+    }
+
+    const decision = decide(snapshot)
+    this._recordObservation(sessionId, effective, {
+      kind: 'contract_decision',
+      action: decision.action,
+      actor: decision.actor,
+      reasonCodes: decision.reasonCodes,
+      evidenceIds: decision.evidenceIds,
+    })
+
+    if (decision.deductKey && Object.hasOwn(rt.contractQuotas, decision.deductKey)) {
+      rt.contractQuotas[decision.deductKey] = Math.max(0, rt.contractQuotas[decision.deductKey] - 1)
+    }
+    if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
+      rt.contractDedupedFailures.push(decision.retryGroupKey)
+    }
+    if (this.contracts && decision.deductKey) {
+      await this.contracts.beginAction(sessionId, `${contract.taskId}:${rt.contractWave}:${decision.action}`, decision.deductKey, decision.retryGroupKey)
+    }
+
+    if (decision.action === 'executor_supplement_checks' || decision.action === 'executor_local_fix') {
+      rt.contractWave += 1
+      const targetChecks = [...tracker.checks.values()].filter((c) => decision.evidenceIds.includes(c.id))
+      if (decision.evidenceIds.includes('__repo_regression__') && tracker.regression) {
+        targetChecks.push(tracker.regression)
+      }
+      const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
+      const verb = decision.action === 'executor_supplement_checks' ? 'Supplement missing/stale verification check(s)' : 'Fix failing check(s) and re-run'
+      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
+      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract ${decision.action}] ${verb} (keep same owner=${contract.owner}, do NOT handback unless blocked):\n${cmdLines}`))
+      return true
+    }
+
+    if (decision.action === 'planner_adjudicate') {
+      this._trySelectModel(agent, effective.planner)
+      state.phase = 'planning'
+      rt.plannerSelfExecuting = false
+      rt.contractAdjudicationDone = true
+      await this._persistContractState(sessionId, rt, { workStatus: 'waiting', verificationStatus: 'failed' })
+      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract adjudicate] Persistent failure on (${decision.evidenceIds.join(', ')}). Provide a targeted technical ruling and re-submit or instruct the Executor.`))
+      return true
+    }
+
+    if (decision.action === 'final_review') {
+      const useDedicated = Boolean(reviewerRoute && reviewerAvail.ok)
+      const targetRoute = useDedicated ? reviewerRoute : effective.planner
+      this._trySelectModel(agent, targetRoute)
+      state.phase = useDedicated ? 'reviewing' : 'planning'
+      rt.plannerSelfExecuting = false
+      rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
+      await this._persistContractState(sessionId, rt, { workStatus: 'reviewing', verificationStatus: 'pending_review' })
+      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract final_review] Verified ${summary.verifiedCount}/${summary.totalItems}. Read-only review required for taskId=${contract.taskId}, contractRev=${contract.contractRev}, workRev=${contract.workRev}. Call ${CONTRACT_TOOL}({ action: "review", ... }).`))
+      return true
+    }
+
+    if (decision.action === 'deliver_done') {
+      await this._persistContractState(sessionId, rt, {
+        workStatus: 'done',
+        verificationStatus: 'verified',
+        outcome: 'verified',
+      })
+      this._finalizeTurn(state, rt)
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+      state.updatedAt = Date.now()
+      this._trySelectModel(agent, effective.planner)
+      this.store.scheduleSave()
+      return false
+    }
+
+    // pause / pause_env / pause_awaiting_reviewer / settle_partial / freeze_and_escalate / wait_or_block
+    await this._persistContractState(sessionId, rt, {
+      workStatus: 'paused',
+      verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+      riskIds: decision.reasonCodes,
+      outcome: decision.action,
+    })
+    this._finalizeTurn(state, rt)
+    state.phase = 'planning'
+    state.executorStepsSinceReview = 0
+    state.updatedAt = Date.now()
+    this._trySelectModel(agent, effective.planner)
+    this.store.scheduleSave()
+    return false
+  }
+
+  async executeContract(args, exec) {
+    const agent = exec?.agent
+    if (!agent) throw new Error(`${CONTRACT_TOOL} requires an active agent session`)
+    const sessionId = agent.id
+    const effective = this.store.getEffective(sessionId)
+    if (!this.isReady(effective)) {
+      throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')
+    }
+    const state = this.store.ensureSession(sessionId)
+    const rt = this._runtimeFor(sessionId)
+    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
+
+    if (action === 'bind') {
+      const callerRole = state.phase === 'executing' ? 'executor' : (rt.plannerSelfExecuting ? 'planner_self' : state.phase)
+      const res = applyContractBind(rt.contract, args, {
+        callerRole,
+        taskId: args?.taskId,
+        contractRev: args?.contractRev,
+      })
+      if (!res.ok) return { ok: false, action: 'bind', error: res.error }
+      rt.contract = { ...rt.contract, checks: res.contract.checks }
+      for (const cid of res.boundIds) {
+        const updated = res.contract.checks.find((c) => c.id === cid)
+        const existing = rt.contractTracker?.checks.get(cid)
+        if (existing && updated) {
+          existing.command = updated.command
+          existing.cwd = updated.cwd
+          existing.artifact = updated.artifact
+          existing.assertions = updated.assertions
+        }
+      }
+      await this._persistContractState(sessionId, rt)
+      return {
+        ok: true,
+        action: 'bind',
+        taskId: rt.contract.taskId,
+        contractRev: rt.contract.contractRev,
+        workRev: rt.contract.workRev,
+        owner: rt.contract.owner,
+        summary: `Bound check(s): ${res.boundIds.join(', ')}`,
+      }
+    }
+
+    if (action === 'review') {
+      const callerRole = state.phase === 'reviewing' ? 'reviewer' : ((state.phase === 'planning' && !rt.plannerSelfExecuting) ? 'planner' : state.phase)
+      const res = applyContractReview(rt.contract, args, {
+        callerRole,
+        taskId: args?.taskId,
+        contractRev: args?.contractRev,
+        workRev: args?.workRev,
+      })
+      if (!res.ok) return { ok: false, action: 'review', error: res.error }
+      rt.contractLatestReview = res.reviewRecord
+      if (res.reviewRecord.verdict === 'changes_requested') {
+        rt.hadReviewReworkInTurn = true
+      }
+      await this._persistContractState(sessionId, rt)
+      return {
+        ok: true,
+        action: 'review',
+        taskId: rt.contract.taskId,
+        contractRev: rt.contract.contractRev,
+        workRev: rt.contract.workRev,
+        summary: `Review ${res.reviewRecord.verdict}`,
+      }
+    }
+
+    if (action !== 'submit') {
+      return { ok: false, action: action || 'unknown', error: `Unsupported contract action "${action}".` }
+    }
+
+    if (state.phase !== 'planning' && state.phase !== 'reviewing') {
+      return { ok: false, action: 'submit', error: `submit is only allowed in Planning or Reviewing phase (current: ${state.phase}).` }
+    }
+
+    const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract })
+    if (!val.ok) {
+      rt.contractSubmitRetries = (rt.contractSubmitRetries || 0) + 1
+      const hasOverLimit = val.errors.some((e) => e.code === 'OVER_LIMIT')
+      return {
+        ok: false,
+        action: 'submit',
+        error: hasOverLimit || rt.contractSubmitRetries > 1
+          ? `Contract submit rejected: ${val.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`
+          : `Contract missing/invalid fields (1 correction allowed): ${val.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`,
+      }
+    }
+
+    if ((effective.sessionBudgetUsd || 0) > 0) {
+      const spend = typeof this.getSessionUsd === 'function' ? this.getSessionUsd(sessionId) : null
+      if (spend === null || spend >= effective.sessionBudgetUsd) {
+        return { ok: false, action: 'submit', error: 'USD budget cap reached or model pricing unknown; paid dispatch paused.' }
+      }
+    }
+
+    const ownerDecision = resolveContractOwner({
+      writeTargets: val.contract.writeTargets,
+      readFiles: rt.readFilesInTurn,
+      inspectedDirs: rt.inspectedDirsInTurn,
+      items: val.contract.items,
+      checks: val.contract.checks,
+      replanIf: val.contract.replanIf,
+    })
+    const owner = ownerDecision.owner
+    const targetRoute = owner === 'self' ? effective.planner : effective.executor
+    const avail = validateRouteAvailable(this.llm, targetRoute)
+    if (!avail.ok) {
+      return { ok: false, action: 'submit', error: `Cannot assign ${owner} (${avail.error}).` }
+    }
+
+    this._captureWorkspaceRoot(sessionId, agent)
+    const approvalToken = {
+      state,
+      phase: state.phase,
+      turnSeq: rt.userTurnSeq || 0,
+      contractRev: val.contract.contractRev,
+    }
+
+    if (effective.requireUserApproval) {
+      const userQuestions = this.getUserQuestions()
+      if (!userQuestions || typeof userQuestions.ask !== 'function') {
+        return { ok: false, action: 'submit', error: 'Plan approval is enabled but no user-question provider is available.' }
+      }
+      let answer
+      try {
+        answer = await userQuestions.ask({
+          questions: [{
+            id: REVIEW_QUESTION_ID,
+            header: 'Orchestrator Contract Approval',
+            question: `Approve ${owner} (${formatRoute(targetRoute)}) for ${val.contract.summary}?`,
+            detail: `Targets: ${val.contract.writeTargets.join(', ') || '(none)'}\nChecks: ${val.contract.checks.map((c) => `${c.id}(${c.when})`).join(', ')}`,
+            options: [
+              { label: APPROVE_LABEL, description: `Approve ${owner} execution.` },
+              { label: KEEP_PLANNING_LABEL, description: 'Stay in Planning and revise.' },
+            ],
+          }],
+          agent,
+          signal: exec?.signal,
+        })
+      } catch (err) {
+        if (err && err.code === 'ASK_CANCELLED') {
+          rt.contractCancelled = true
+          exec?.concludeTurn?.()
+          return { ok: false, action: 'submit', error: 'Cancelled by user' }
+        }
+        return { ok: false, action: 'submit', error: err instanceof Error ? err.message : String(err) }
+      }
+      const items = (answer?.answers || []).filter((a) => a.id === REVIEW_QUESTION_ID)
+      const item = items.length === 1 ? items[0] : undefined
+      if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
+        return { ok: false, action: 'submit', error: 'User chose to keep planning.' }
+      }
+      const curState = this.store.getSession(sessionId)
+      if (exec?.signal?.aborted || curState !== approvalToken.state || curState.phase !== approvalToken.phase || (rt.userTurnSeq || 0) !== approvalToken.turnSeq) {
+        rt.contractApprovalInvalid = true
+        return { ok: false, action: 'submit', error: 'Approval invalidated by state/turn change; re-submit contract.' }
+      }
+    }
+
+    const contract = { ...val.contract, owner, sessionId }
+    const tracker = new EvidenceTracker(contract)
+    rt.contract = contract
+    rt.contractTracker = tracker
+    rt.contractWave = 0
+    rt.contractStepsWithoutProgress = 0
+    rt.contractAdjudicationDone = false
+    rt.contractLatestReview = null
+    rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
+    rt.contractDedupedFailures = []
+    rt.contractBaselineDigests = rt.workspaceRoot
+      ? (await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)).digests
+      : {}
+    rt.contractLastVerifiedDigests = null
+    rt.targetFiles = contract.writeTargets.slice()
+    rt.modifiedFiles.clear()
+    rt.hadExecutedInTurn = true
+    rt.turnOutcomeRecorded = false
+    rt.handoffReviewHint = contract.reviewHint
+
+    if (owner === 'self') {
+      rt.plannerSelfExecuting = true
+      rt.plannerSelfSteps = 0
+      rt.plannerSelfModifiedFiles.clear()
+      state.activePlan = contract.plan
+      state.activePlanSummary = contract.summary
+      state.entered = true
+      state.updatedAt = Date.now()
+      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
+      this.store.pushHistory(sessionId, {
+        type: 'planner_self_execute',
+        fromModel: formatRoute(effective.planner),
+        toModel: formatRoute(effective.planner),
+        summary: contract.summary,
+      })
+      this.store.scheduleSave()
+      return {
+        ok: true,
+        action: 'submit',
+        taskId: contract.taskId,
+        contractRev: contract.contractRev,
+        workRev: contract.workRev,
+        owner: 'self',
+        executor: formatRoute(effective.planner),
+        summary: contract.summary,
+      }
+    }
+
+    const selRes = this._trySelectModel(agent, effective.executor)
+    if (!selRes.ok) {
+      return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
+    }
+    state.phase = 'executing'
+    state.activePlan = contract.plan
+    state.activePlanSummary = contract.summary
+    state.executorStepsSinceReview = 0
+    state.handoffsInTurn += 1
+    state.totalHandoffs += 1
+    state.entered = true
+    state.updatedAt = Date.now()
+    await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
+    this.store.pushHistory(sessionId, {
+      type: 'handoff',
+      fromModel: formatRoute(effective.planner),
+      toModel: formatRoute(effective.executor),
+      summary: contract.summary,
+    })
+    this.store.scheduleSave()
+    return {
+      ok: true,
+      action: 'submit',
+      taskId: contract.taskId,
+      contractRev: contract.contractRev,
+      workRev: contract.workRev,
+      owner: 'inline',
+      executor: formatRoute(effective.executor),
+      summary: contract.summary,
+    }
   }
 
   async executeHandoff(args, exec) {
