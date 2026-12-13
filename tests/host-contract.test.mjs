@@ -91,7 +91,16 @@ function createFakeHost({ subagents = null, compaction = null } = {}) {
           return () => {}
         },
         emit: (ev, payload) => {
-          for (const fn of aListeners.get(ev) || []) fn(payload)
+          let last
+          for (const fn of aListeners.get(ev) || []) last = fn(payload)
+          return last
+        },
+        emitTurnStopping: async (payload) => {
+          let last
+          for (const fn of aListeners.get('agent/turn-stopping') || []) {
+            last = await fn(payload)
+          }
+          return last
         },
         emitAsync: async (ev, payload, finalNext) => {
           const fns = aListeners.get(ev) || []
