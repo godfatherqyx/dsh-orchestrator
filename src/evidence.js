@@ -104,13 +104,18 @@ export function digestsEqual(a = {}, b = {}) {
  */
 export function assessCheckOutputHealth(result) {
   const out = result?.output && typeof result.output === 'object' ? result.output : {}
-  if (out.background || out.async) return { trusted: false, reason: 'background_execution' }
+  if (out.sandbox?.denied || out.sandboxDenied) return { trusted: false, reason: 'sandbox_denied' }
+  if (out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number')) {
+    return { trusted: false, reason: 'background_execution' }
+  }
   if (out.timedOut) return { trusted: false, reason: 'timed_out' }
   if (out.aborted || out.signal != null) return { trusted: false, reason: 'aborted_or_signaled' }
-  if (out.truncated) return { trusted: false, reason: 'output_truncated' }
+  if (out.truncated || out.stdout?.truncated || out.stderr?.truncated) return { trusted: false, reason: 'output_truncated' }
   if (typeof out.exitCode !== 'number') return { trusted: false, reason: 'missing_exit_code' }
 
-  const text = String(out.stdout || result?.stdout || result?.message?.content?.[0]?.text || '')
+  const outStdout = typeof out.stdout === 'string' ? out.stdout : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
+  const outStderr = typeof out.stderr === 'string' ? out.stderr : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
+  const text = `${outStdout}\n${outStderr}\n${String(result?.stdout || result?.message?.content?.[0]?.text || '')}`
   if (/\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(text)) {
     return { trusted: false, reason: 'empty_test_suite' }
   }
@@ -196,7 +201,7 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null }) {
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, cwd = null, workspaceRoot = '' }) {
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
     const pending = this.pendingCalls.get(callKey)
@@ -206,6 +211,15 @@ export class EvidenceTracker {
 
     const target = pending.checkId === '__repo_regression__' ? this.regression : this.checks.get(pending.checkId)
     if (!target) return { ignored: true, reason: 'unknown_check' }
+
+    if (target.cwd && cwd) {
+      const expectedCwd = resolve(workspaceRoot || '.', target.cwd)
+      if (resolve(cwd) !== expectedCwd) {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+        target.reason = 'cwd_mismatch'
+        return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'cwd_mismatch' }
+      }
+    }
 
     if (pending.workRev !== currentWorkRev && target.when !== 'before') {
       target.status = EVIDENCE_STATUS.STALE

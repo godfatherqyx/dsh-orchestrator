@@ -11,7 +11,12 @@ function normRelPath(fp) {
 }
 
 function normTextForQuote(s) {
-  return String(s || '').replace(/\s+/g, ' ').trim().toLowerCase()
+  return String(s || '')
+    .replace(/^[`"'“”‘’「」『』]+|[`"'“”‘’「」『』]+$/g, '')
+    .replace(/[`"'“”‘’「」『』]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
 }
 
 /**

@@ -1299,15 +1299,26 @@ export class OrchestratorController {
     if (!agent?.id || !callId || !result) return
     const out = result.output
     if (!out || typeof out !== 'object') return
-    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !out.background) return
+    const isBgOrPromoted = Boolean(out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number'))
+    const sandboxDenied = Boolean(out.sandbox?.denied)
+    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !sandboxDenied) return
+    const stdoutText = typeof out.stdout === 'string'
+      ? out.stdout
+      : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
+    const stderrText = typeof out.stderr === 'string'
+      ? out.stderr
+      : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
     const outcome = {
       exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
       signal: out.signal ?? null,
       timedOut: Boolean(out.timedOut),
       aborted: Boolean(out.aborted),
-      background: Boolean(out.background || out.async),
-      truncated: Boolean(out.truncated),
-      stdout: typeof out.stdout === 'string' ? out.stdout.slice(0, 1024) : '',
+      background: isBgOrPromoted,
+      truncated: Boolean(out.truncated || out.stdout?.truncated || out.stderr?.truncated),
+      cwd: typeof out.cwd === 'string' ? out.cwd : null,
+      sandboxDenied,
+      stdout: stdoutText.slice(0, 2048),
+      stderr: stderrText.slice(0, 1024),
       isError: Boolean(result.isError),
       frozen: Boolean(frozen),
     }
@@ -1849,7 +1860,7 @@ export class OrchestratorController {
    * If in Execution phase and finalReview policy triggers, steer the turn into a Planner or Reviewer step.
    * Turn outcomes (`completedTurns` / `firstPassTurns`) are settled once when the turn truly ends.
    */
-  onTurnStopping({ agent }) {
+  onTurnStopping({ agent, signal = null }) {
     if (!agent || this.isSubagentSession(agent)) return
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
@@ -1860,7 +1871,7 @@ export class OrchestratorController {
     rt.scheduledReviewAfterStep = null
 
     if (rt.contractTracker && rt.contract) {
-      return this._runContractTurnStopping(agent, effective, state, rt)
+      return this._runContractTurnStopping(agent, effective, state, rt, signal)
     }
 
     const plannerSel = toModelSelection(effective.planner)
@@ -2517,11 +2528,20 @@ export class OrchestratorController {
   _trackContractToolResult(rt, callId, event, structured, repairCode, isErr) {
     if (!rt?.contractTracker || !rt?.contract) return
     const tracker = rt.contractTracker
-    const rawMsg = String(event?.data?.error?.message || event?.data?.error || event?.data?.message?.content?.[0]?.text || event?.data?.result?.error || structured?.stdout || '')
+    if (structured?.sandboxDenied) {
+      rt.contractPermissionDenied = true
+    }
+    const rawMsg = String(
+      event?.data?.error?.message
+      || event?.data?.error
+      || event?.data?.message?.content?.[0]?.text
+      || event?.data?.result?.error
+      || `${structured?.stdout || ''}\n${structured?.stderr || ''}`,
+    )
     if (isErr || repairCode) {
       if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
         rt.contractMissingCreds = true
-      } else if (/\b(?:permission denied|eperm|eacces|approval denied)\b/i.test(rawMsg)) {
+      } else if (/\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
         rt.contractPermissionDenied = true
       } else if (/\b(?:429|rate limit|etimedout|econnreset|503)\b/i.test(rawMsg)) {
         rt.contractTransientInfraError = true
@@ -2531,7 +2551,10 @@ export class OrchestratorController {
     const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
     if (!mapped) return
     rt.contractCheckCallMap.delete(callId)
-    const stdoutText = String(event?.data?.output?.stdout || event?.data?.message?.content?.[0]?.text || '')
+    const evOut = event?.data?.output?.stdout
+    const stdoutText = typeof evOut === 'string'
+      ? evOut
+      : (typeof evOut?.text === 'string' ? evOut.text : (structured?.stdout || event?.data?.message?.content?.[0]?.text || ''))
     const resultPayload = {
       output: structured
         ? { ...structured, stdout: stdoutText }
@@ -2553,6 +2576,8 @@ export class OrchestratorController {
         repairCode,
         artifactDigest,
         outputDigest,
+        cwd: structured?.cwd || null,
+        workspaceRoot: rt.workspaceRoot || '',
       })
       if (res?.status === EVIDENCE_STATUS.PASSED) anyPassed = true
     }
@@ -2581,16 +2606,19 @@ export class OrchestratorController {
     })
   }
 
-  async _runContractTurnStopping(agent, effective, state, rt) {
+  async _runContractTurnStopping(agent, effective, state, rt, signal = null) {
     const sessionId = agent.id
     const tracker = rt.contractTracker
     const contract = rt.contract
     if (!tracker || !contract) return false
+    if (signal?.aborted) rt.contractCancelled = true
 
     // Check external/equal-length tampering if checks passed cleanly and owner did not write since
-    if (rt.workspaceRoot && rt.contractLastVerifiedDigests && (contract.writeTargets || []).length > 0) {
+    if (!rt.contractCancelled && rt.workspaceRoot && rt.contractLastVerifiedDigests && (contract.writeTargets || []).length > 0) {
       const current = await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)
-      if (!current.ok) {
+      if (signal?.aborted) {
+        rt.contractCancelled = true
+      } else if (!current.ok) {
         tracker.invalidateAfterChecks('input_unconfirmed')
       } else if (!digestsEqual(rt.contractLastVerifiedDigests, current.digests)) {
         tracker.invalidateAfterChecks('external_file_modified')

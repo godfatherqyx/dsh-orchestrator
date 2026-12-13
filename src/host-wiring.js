@@ -386,11 +386,10 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     return next()
   }), 'dsh-orchestrator: tool post-execute')
 
-  ctx.effect(() => ctx.on('tools/result', (exec, result, next) => {
+  ctx.effect(() => ctx.on('tools/result', (exec, result) => {
     try {
       controller.onToolResult?.(exec, result)
     } catch { /* ignore */ }
-    return next()
   }), 'dsh-orchestrator: tool frozen result')
 
   const { handoffToolDef, handbackToolDef, contractToolDef } = buildToolDefinitions({ controller })
