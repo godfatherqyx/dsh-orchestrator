@@ -2619,7 +2619,7 @@ export class OrchestratorController {
         }
       }
       if (matched.length > 0) {
-        rt.contractCheckCallMap.set(callId, { matched, pipedDisplay, workRev: rt.contract.workRev })
+        rt.contractCheckCallMap.set(callId, { matched, pipedDisplay, workRev: rt.contract.workRev, wave: rt.contractWave || 0 })
         return
       }
     }
@@ -2697,10 +2697,25 @@ export class OrchestratorController {
         cwd: structured?.cwd || null,
         workspaceRoot: rt.workspaceRoot || '',
       })
-      if (!res?.ignored && rt.contractPendingAction) {
+      if (
+        res && !res.ignored && !res.stale && !repairCode
+        && (res.status === EVIDENCE_STATUS.PASSED || res.status === EVIDENCE_STATUS.FAILED)
+        && rt.contractPendingAction
+        && mapped.wave === rt.contractPendingAction.wave
+      ) {
         const targetIds = rt.contractPendingAction.evidenceIds || []
         if (targetIds.length === 0 || targetIds.includes(entry.checkId)) {
-          rt.contractPendingAction.observedMatchingResult = true
+          if (!rt.contractPendingAction.observedCheckIds) {
+            rt.contractPendingAction.observedCheckIds = new Set()
+          }
+          rt.contractPendingAction.observedCheckIds.add(entry.checkId)
+          if (
+            targetIds.length === 0
+            || res.status === EVIDENCE_STATUS.FAILED
+            || targetIds.every((cid) => rt.contractPendingAction.observedCheckIds.has(cid))
+          ) {
+            rt.contractPendingAction.observedMatchingResult = true
+          }
         }
       }
       if (res?.status === EVIDENCE_STATUS.PASSED) anyPassed = true
@@ -2965,6 +2980,7 @@ export class OrchestratorController {
         action: decision.action,
         evidenceIds: targetEvidenceIds,
         wave: rt.contractWave + 1,
+        observedCheckIds: new Set(),
         observedMatchingResult: false,
       }
       pendingActionId = actionId
@@ -3154,6 +3170,7 @@ export class OrchestratorController {
     if (persistedLedger?._newerVersion || this.contracts?.isReadOnlyProtected(sessionId)) {
       return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
     }
+    let pendingAdjudicateId = null
     if (persistedLedger?.pendingActionId) {
       if (
         rt.contractPendingAction
@@ -3161,12 +3178,7 @@ export class OrchestratorController {
         && rt.contractPendingAction.actionId === persistedLedger.pendingActionId
         && this.contracts
       ) {
-        const settledAdj = await this.contracts.settleAction(sessionId, persistedLedger.pendingActionId)
-        if (!settledAdj?.ok) {
-          return { ok: false, action: 'submit', error: `Failed to settle adjudication action (${settledAdj?.error || 'settle_failed'}).` }
-        }
-        rt.contractPendingActionId = null
-        rt.contractPendingAction = null
+        pendingAdjudicateId = persistedLedger.pendingActionId
       } else {
         return { ok: false, action: 'submit', error: `Unresolved pending contract action (${persistedLedger.pendingActionId}); settle or reconcile before new dispatch.` }
       }
@@ -3273,16 +3285,46 @@ export class OrchestratorController {
       }
     }
 
+    if (owner !== 'self') {
+      const selRes = this._trySelectModel(agent, effective.executor)
+      if (!selRes.ok) {
+        return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
+      }
+    }
+
+    let settledAdjRecord = null
+    if (pendingAdjudicateId && this.contracts) {
+      const settledAdj = await this.contracts.settleAction(sessionId, pendingAdjudicateId)
+      if (!settledAdj?.ok) {
+        if (owner !== 'self') this._trySelectModel(agent, effective.planner)
+        return { ok: false, action: 'submit', error: `Failed to settle adjudication action (${settledAdj?.error || 'settle_failed'}).` }
+      }
+      settledAdjRecord = settledAdj.record || null
+      rt.contractPendingActionId = null
+      rt.contractPendingAction = null
+    }
+
+    const prevContract = rt.contract
+    const isSameTask = Boolean(prevContract && prevContract.taskId === val.contract.taskId)
     const contract = { ...val.contract, owner, sessionId, userRequestedReview: Boolean(rt.contractUserRequestedReview) }
     const tracker = new EvidenceTracker(contract)
     rt.contract = contract
     rt.contractTracker = tracker
     rt.contractWave = 0
+    rt.contractSubmitRetries = 0
     rt.contractStepsWithoutProgress = 0
-    rt.contractAdjudicationDone = false
+    if (isSameTask) {
+      rt.contractAdjudicationDone = Boolean(rt.contractAdjudicationDone || pendingAdjudicateId)
+      const baseQuotas = settledAdjRecord?.remainingActions || persistedLedger?.remainingActions || rt.contractQuotas
+      rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(baseQuotas || {}) }
+      const baseDedup = settledAdjRecord?.dedupedFailures || persistedLedger?.dedupedFailures || rt.contractDedupedFailures
+      rt.contractDedupedFailures = Array.isArray(baseDedup) ? [...baseDedup] : []
+    } else {
+      rt.contractAdjudicationDone = false
+      rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
+      rt.contractDedupedFailures = []
+    }
     rt.contractLatestReview = null
-    rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
-    rt.contractDedupedFailures = []
     rt.contractBaselineDigests = rt.workspaceRoot
       ? (await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)).digests
       : {}
@@ -3321,10 +3363,6 @@ export class OrchestratorController {
       }
     }
 
-    const selRes = this._trySelectModel(agent, effective.executor)
-    if (!selRes.ok) {
-      return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
-    }
     state.phase = 'executing'
     state.activePlan = contract.plan
     state.activePlanSummary = contract.summary

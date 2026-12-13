@@ -759,3 +759,173 @@ test('v0.9.0-fix #8: distinctsame vs distinct, aborted frozen replacement, nores
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('v0.9.0-fix #9: adjudication resubmit defers settle until approved & preserves quotas/dedup; unconfirmed/stale/unrelated-check results never settle', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v090-8e0fd26-'))
+  try {
+    // 1. planner_adjudicate resubmit: 2x exit=1 -> adjudicate pending P -> invalid/rejected resubmit leaves P unsettled -> approved resubmit settles P once and keeps quotas/dedup
+    {
+      const d = join(dir, 'adjudicate-flow')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      let nextDecision = 'Approve'
+      const h = await openHarness(d, {
+        mode: 'on',
+        approval: true,
+        userQuestions: {
+          async ask({ questions }) {
+            return { answers: [{ id: questions[0].id, selected: [nextDecision] }] }
+          },
+        },
+      })
+      h.claim('Check order')
+      const validInput = {
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }
+      const sub1 = await h.getTool(CONTRACT_TOOL_NAME).execute(validInput, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      assert.equal(sub1.ok, true)
+      const wd = join(d, 'tree')
+      const failBash = () => h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 1, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 failed', truncated: false }, stderr: { text: '', truncated: false } })
+
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await failBash()
+      const s1 = await h.stop()
+      assert.equal(s1.action, 'repair')
+      assert.equal(s1.row.remainingActions.localFix, 0)
+
+      await failBash()
+      const s2 = await h.stop()
+      assert.equal(s2.again, true)
+      assert.match(h.notices.at(-1), /contract adjudicate/)
+      const adjPending = s2.row.pendingActionId
+      assert.ok(adjPending)
+      assert.equal(s2.row.remainingActions.adjudicate, 0)
+
+      // Empty items resubmit must fail and NOT settle P
+      const badResub = await h.getTool(CONTRACT_TOOL_NAME).execute({ ...validInput, items: [] }, { agent: h.agent, callId: 'c-bad', signal: new AbortController().signal })
+      assert.equal(badResub.ok, false)
+      await h.flush()
+      let disk = await h.readDisk()
+      assert.equal(disk.pendingActionId, adjPending)
+      assert.equal(disk.settledActionIds.includes(adjPending), false)
+
+      // User Keep planning must fail and NOT settle P
+      nextDecision = 'Keep planning'
+      const rejResub = await h.getTool(CONTRACT_TOOL_NAME).execute(validInput, { agent: h.agent, callId: 'c-rej', signal: new AbortController().signal })
+      assert.equal(rejResub.ok, false)
+      await h.flush()
+      disk = await h.readDisk()
+      assert.equal(disk.pendingActionId, adjPending)
+      assert.equal(disk.settledActionIds.includes(adjPending), false)
+
+      // Approved valid resubmit settles P once and preserves localFix=0, adjudicate=0, dedupedFailures, adjudicationDone
+      nextDecision = 'Approve'
+      const okResub = await h.getTool(CONTRACT_TOOL_NAME).execute({ ...validInput, plan: 'Adjusted plan' }, { agent: h.agent, callId: 'c-ok', signal: new AbortController().signal })
+      assert.equal(okResub.ok, true)
+      await h.flush()
+      disk = await h.readDisk()
+      assert.equal(disk.pendingActionId, null)
+      assert.equal(disk.settledActionIds.filter((x) => x === adjPending).length, 1)
+      assert.equal(disk.remainingActions.localFix, 0)
+      assert.equal(disk.remainingActions.adjudicate, 0)
+      assert.ok(disk.dedupedFailures.length > 0)
+      assert.equal(h.controller._runtimeFor(h.id).contractAdjudicationDone, true)
+
+      // Further failure hits settle_partial cap (no infinite localFix/adjudicate loop)
+      await failBash()
+      const s3 = await h.stop()
+      assert.equal(s3.action, 'paused')
+      assert.equal(s3.row.outcome, 'settle_partial')
+      assert.equal(s3.row.pendingActionId, null)
+      assert.equal(s3.row.remainingActions.localFix, 0)
+      assert.equal(s3.row.remainingActions.adjudicate, 0)
+    }
+
+    // 2. TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, and stale results must NOT settle pending action P
+    for (const kind of ['TOOL_NOT_STARTED', 'TOOL_OUTCOME_UNKNOWN', 'stale']) {
+      const d = join(dir, `unconf-${kind}`)
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['check'] }],
+        checks: [{ id: 'check', when: 'after', command: 'npm test' }],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test 2>&1 | tail -5', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+      const first = await h.stop()
+      const pending = first.row.pendingActionId
+      assert.equal(first.action, 'supplement')
+      assert.ok(pending)
+
+      const callId = 'call-unconf'
+      h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { turn: 1, step: 9, callId, name: 'bash', arguments: JSON.stringify({ command: 'npm test', workdir: wd }) } })
+      if (kind === 'stale') {
+        // Edit advances workRev before the earlier bash call returns
+        await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+        const val = { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } }
+        h.controller.onToolResult({ agent: h.agent, callId }, { isError: false, value: val, content: [{ type: 'text', text: '1 passed' }] })
+        h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { turn: 1, step: 9, message: { role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content: [{ type: 'text', text: '1 passed' }], isError: false } } })
+      } else {
+        h.emitHost('session/event', h.agent.session, {
+          type: 'tool/result',
+          data: {
+            turn: 1,
+            step: 9,
+            error: { code: kind, message: kind },
+            message: { role: 'tool', source: { kind: 'tool', callId }, toolCallId: callId, content: [], isError: true },
+          },
+        })
+      }
+      const second = await h.stop()
+      assert.equal(second.action, 'paused')
+      assert.equal(second.row.pendingActionId, pending)
+      assert.equal(second.row.settledActionIds.includes(pending), false)
+      assert.equal(second.row.remainingActions.localFix, 1)
+    }
+
+    // 3. Same contract: check A passed, check B missing -> rerunning only A must NOT settle B's pending action
+    {
+      const d = join(dir, 'a-passed-b-missing')
+      await mkdir(join(d, 'tree'), { recursive: true })
+      await writeFile(join(d, 'tree/entry.txt'), 'draft', 'utf8')
+      const h = await openHarness(d, { mode: 'on' })
+      h.claim('Check order')
+      await h.getTool(CONTRACT_TOOL_NAME).execute({
+        action: 'submit',
+        plan: 'Check order',
+        writeTargets: ['entry.txt'],
+        items: [{ id: 'entry', quote: 'Check order', expect: 'ok', checks: ['checkA', 'checkB'] }],
+        checks: [
+          { id: 'checkA', when: 'after', command: 'npm test' },
+          { id: 'checkB', when: 'after', command: 'npm run build' },
+        ],
+      }, { agent: h.agent, callId: 'c1', signal: new AbortController().signal })
+      const wd = join(d, 'tree')
+      await h.emitTool('edit', { filePath: join(d, 'tree/entry.txt') }, { cwd: wd })
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+      const first = await h.stop()
+      const pendingB = first.row.pendingActionId
+      assert.equal(first.action, 'supplement')
+      assert.ok(pendingB)
+
+      // Rerun only checkA (npm test) without running checkB (npm run build)
+      await h.emitTool('bash', { command: 'npm test', workdir: wd }, { kind: 'foreground', cwd: wd, exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: 5000, stdout: { text: '1 passed', truncated: false }, stderr: { text: '', truncated: false } })
+      const second = await h.stop()
+      assert.equal(second.action, 'paused')
+      assert.equal(second.row.pendingActionId, pendingB)
+      assert.equal(second.row.settledActionIds.includes(pendingB), false)
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
