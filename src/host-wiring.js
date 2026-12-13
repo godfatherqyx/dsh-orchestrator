@@ -3,6 +3,7 @@
  * and FakeCordisHost contract tests execute the exact same hook/event/tool logic.
  */
 import { handleOrchestratorCommand } from './commands.js'
+import { CONTRACT_TOOL } from './contract.js'
 import { HANDBACK_TOOL, HANDOFF_TOOL } from './protocol.js'
 
 export function createSessionAccessCheck(ctx) {
@@ -182,7 +183,60 @@ export function buildToolDefinitions({ controller }) {
     }),
   }
 
-  return { handoffToolDef, handbackToolDef }
+  const contractToolDef = {
+    name: CONTRACT_TOOL,
+    description:
+      'Contract-mode lifecycle tool (submit by Planner, bind by Executor before running unknown checks, review by Reviewer).',
+    parameters: {
+      action: {
+        type: 'string',
+        enum: ['submit', 'bind', 'review'],
+        required: true,
+        description: 'Action: submit (Planner), bind (Executor), or review (Reviewer).',
+      },
+      plan: { type: 'string', description: 'Concise milestone plan (submit).' },
+      summary: { type: 'string', description: 'Short 3-8 word summary (submit/review).' },
+      writeTargets: { type: 'array', items: { type: 'string' }, description: 'Target file paths (submit).' },
+      findings: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'Delta findings [{path, note}] (max 12, submit).',
+      },
+      items: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'Grounded requirement items [{id, quote, expect, checks?, judgment?, deliverAt?}] (max 8, submit).',
+      },
+      checks: {
+        type: 'array',
+        items: { type: 'object' },
+        description: 'Verification checks [{id, when, command?, cwd?, artifact?, compareTo?, assertions?}] (submit).',
+      },
+      verifyCommand: { type: 'string', description: 'Repo regression command (submit).' },
+      replanIf: { type: 'array', items: { type: 'string' }, description: 'Escalation triggers (submit).' },
+      review: { type: 'string', enum: ['auto', 'required', 'skip'], description: 'Final review hint (submit).' },
+      taskId: { type: 'string', description: 'Contract taskId (bind/review).' },
+      contractRev: { type: 'number', description: 'Contract revision (bind/review).' },
+      workRev: { type: 'number', description: 'Work revision (review).' },
+      bindings: { type: 'array', items: { type: 'object' }, description: 'Check bindings [{id, command, cwd?, artifact?, assertions?}] (bind).' },
+      verdict: { type: 'string', enum: ['approved', 'changes_requested'], description: 'Review verdict (review).' },
+      issueIds: { type: 'array', items: { type: 'string' }, description: 'Issue IDs if changes_requested (review).' },
+    },
+    execute: (args, exec) => controller.executeContract(args, exec),
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `Contract ${args.action || 'action'}: ${args.summary || args.taskId || ''}`.trim(),
+      kind: 'other',
+      content: [{ type: 'text', text: args.plan || args.summary || JSON.stringify(args) }],
+    }),
+    presentResult: (_args, result) => ({
+      card: 'generic',
+      title: 'Orchestrator Contract',
+      content: result.content,
+    }),
+  }
+
+  return { handoffToolDef, handbackToolDef, contractToolDef }
 }
 
 export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, defineTool, canAccessSession }) {
@@ -200,7 +254,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       return controller.onPreStep(payload, next)
     }))
     disposers.push(agent.ctx.on('agent/turn-stopping', (payload) => {
-      controller.onTurnStopping(payload)
+      return controller.onTurnStopping(payload)
     }))
     disposers.push(agent.ctx.on('agent/status', ({ status }) => {
       void controller.onAgentStatus(agent, status)
@@ -308,11 +362,22 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     return next()
   }), 'dsh-orchestrator: tool post-execute')
 
-  const { handoffToolDef, handbackToolDef } = buildToolDefinitions({ controller })
+  ctx.effect(() => ctx.on('tools/result', (exec, result, next) => {
+    try {
+      controller.onToolResult?.(exec, result)
+    } catch { /* ignore */ }
+    return next()
+  }), 'dsh-orchestrator: tool frozen result')
+
+  const { handoffToolDef, handbackToolDef, contractToolDef } = buildToolDefinitions({ controller })
 
   ctx.effect(() => ctx.tools.register(defineTool(handoffToolDef), {
     when: ({ agent }) => controller.isToolAdmitted(HANDOFF_TOOL, agent),
   }), 'dsh-orchestrator: handoff tool')
+
+  ctx.effect(() => ctx.tools.register(defineTool(contractToolDef), {
+    when: ({ agent }) => controller.isToolAdmitted(CONTRACT_TOOL, agent),
+  }), 'dsh-orchestrator: contract tool')
 
   ctx.effect(() => ctx.tools.register(defineTool(handbackToolDef), {
     when: ({ agent }) => controller.isToolAdmitted(HANDBACK_TOOL, agent),

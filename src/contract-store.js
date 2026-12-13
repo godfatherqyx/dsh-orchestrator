@@ -1,0 +1,174 @@
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { join } from 'node:path'
+
+import { DEFAULT_CONTRACT_QUOTAS } from './decision.js'
+import { defaultStorageDir, isValidSessionId } from './storage.js'
+
+export const CONTRACT_LEDGER_SCHEMA_VERSION = 1
+
+/**
+ * Per-session isolated contract ledger (`<storageDir>/contracts/<sessionId>.json`).
+ * Persists minimal metadata & verification state; never stores diffs, full prompts, secrets, or command stdout.
+ */
+export class ContractStore {
+  constructor(options = {}) {
+    const dir = options.storageDir || defaultStorageDir()
+    this.dir = options.contractsDir || join(dir, 'contracts')
+    this.logger = options.logger || null
+    this._queues = new Map()
+    this._cache = new Map()
+    this._newerVersionSessions = new Set()
+    this._corruptSessions = new Set()
+  }
+
+  _fileFor(sessionId) {
+    if (!isValidSessionId(sessionId)) return null
+    return join(this.dir, `${sessionId}.json`)
+  }
+
+  _enqueue(sessionId, fn) {
+    const prev = this._queues.get(sessionId) || Promise.resolve()
+    const next = prev.catch(() => {}).then(fn)
+    this._queues.set(sessionId, next)
+    next.catch(() => {})
+    return next
+  }
+
+  isReadOnlyProtected(sessionId) {
+    return this._newerVersionSessions.has(sessionId) || this._corruptSessions.has(sessionId)
+  }
+
+  async loadSession(sessionId) {
+    const file = this._fileFor(sessionId)
+    if (!file) return null
+    try {
+      const raw = await readFile(file, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') throw new Error('Invalid contract ledger root')
+      const ver = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 1
+      if (ver > CONTRACT_LEDGER_SCHEMA_VERSION) {
+        this._newerVersionSessions.add(sessionId)
+        this.logger?.warn?.(`[dsh-orchestrator] Contract ledger for ${sessionId} has newer schemaVersion ${ver}; refusing overwrite.`)
+        return { ...parsed, _newerVersion: true }
+      }
+      this._cache.set(sessionId, parsed)
+      return parsed
+    } catch (err) {
+      if (err && err.code === 'ENOENT') return null
+      this._corruptSessions.add(sessionId)
+      const backup = `${file}.corrupt-${Date.now()}`
+      try { await rename(file, backup) } catch { /* ignore */ }
+      this.logger?.warn?.(`[dsh-orchestrator] Corrupt contract ledger for ${sessionId} backed up to ${backup}`)
+      return null
+    }
+  }
+
+  getCached(sessionId) {
+    return this._cache.get(sessionId) || null
+  }
+
+  async _atomicWrite(file, content) {
+    await mkdir(this.dir, { recursive: true })
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    await writeFile(tmp, content, 'utf8')
+    await rename(tmp, file)
+  }
+
+  saveSession(sessionId, record) {
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
+    const payload = {
+      schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,
+      taskId: record.taskId,
+      generation: record.generation || 1,
+      contractRev: record.contractRev || 1,
+      workRev: record.workRev || 0,
+      owner: record.owner || 'inline',
+      workStatus: record.workStatus || 'running',
+      verificationStatus: record.verificationStatus || 'pending',
+      items: Array.isArray(record.items) ? record.items : [],
+      checks: Array.isArray(record.checks) ? record.checks : [],
+      riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
+      remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
+      dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
+      pendingActionId: record.pendingActionId || null,
+      settledActionIds: Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [],
+      outcome: record.outcome || null,
+      updatedAt: Date.now(),
+    }
+    this._cache.set(sessionId, payload)
+    return this._enqueue(sessionId, async () => {
+      if (this.isReadOnlyProtected(sessionId)) return false
+      await this._atomicWrite(file, JSON.stringify(payload, null, 2))
+      return true
+    })
+  }
+
+  /**
+   * Persist `pendingActionId` and deduct quota BEFORE dispatching the action.
+   */
+  async beginAction(sessionId, actionId, deductKey = null, retryGroupKey = null) {
+    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
+    if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable_or_protected' }
+    if (current.pendingActionId && current.pendingActionId !== actionId) {
+      return { ok: false, error: `pending_action_active:${current.pendingActionId}` }
+    }
+    const nextQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) }
+    if (deductKey && Object.hasOwn(nextQuotas, deductKey)) {
+      if (nextQuotas[deductKey] <= 0) return { ok: false, error: `quota_exhausted:${deductKey}` }
+      nextQuotas[deductKey] -= 1
+    }
+    const dedup = new Set(current.dedupedFailures || [])
+    if (retryGroupKey) dedup.add(retryGroupKey)
+    const next = {
+      ...current,
+      remainingActions: nextQuotas,
+      dedupedFailures: [...dedup],
+      pendingActionId: actionId,
+    }
+    await this.saveSession(sessionId, next)
+    return { ok: true, record: next }
+  }
+
+  /**
+   * Idempotently settle an action by `actionId`.
+   */
+  async settleAction(sessionId, actionId, patch = {}) {
+    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
+    if (!current || current._newerVersion) return { ok: false, error: 'ledger_unavailable' }
+    const settled = new Set(current.settledActionIds || [])
+    if (settled.has(actionId)) {
+      return { ok: true, idempotent: true, record: current }
+    }
+    settled.add(actionId)
+    const next = {
+      ...current,
+      ...patch,
+      pendingActionId: current.pendingActionId === actionId ? null : current.pendingActionId,
+      settledActionIds: [...settled],
+    }
+    await this.saveSession(sessionId, next)
+    return { ok: true, idempotent: false, record: next }
+  }
+
+  async deleteSession(sessionId) {
+    this._cache.delete(sessionId)
+    this._newerVersionSessions.delete(sessionId)
+    this._corruptSessions.delete(sessionId)
+    const file = this._fileFor(sessionId)
+    if (!file) return false
+    return this._enqueue(sessionId, async () => {
+      try {
+        await unlink(file)
+        return true
+      } catch (err) {
+        return Boolean(err && err.code === 'ENOENT')
+      }
+    })
+  }
+
+  async flush() {
+    await Promise.all([...this._queues.values()].map((p) => p.catch(() => {})))
+  }
+}

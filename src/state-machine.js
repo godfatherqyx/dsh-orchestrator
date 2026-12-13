@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
+import { CONTRACT_TOOL, evaluateContractEligibility } from './contract.js'
 import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
@@ -55,10 +56,11 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, observations = null, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
+  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
     this.store = store
     this.llm = llm
     this.observations = observations || null
+    this.contracts = contracts || null
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.getCompaction = getCompaction || (() => undefined)
     this.getSubagents = getSubagents || (() => undefined)
@@ -340,6 +342,7 @@ export class OrchestratorController {
       compaction: Boolean(comp && typeof comp.compactNow === 'function'),
       subagents: Boolean(sub && typeof sub.startActivation === 'function'),
       spawnProvider,
+      contractReady: true,
     }
   }
 
@@ -662,6 +665,20 @@ export class OrchestratorController {
           autoIsolatedActive: Boolean(caps.subagents && caps.spawnProvider && (effective.executionMode || 'auto') === 'auto' && this.autoIsolatedContextTokens > 0 && billedInput >= this.autoIsolatedContextTokens),
         }
       : null
+    const ledger = sessionId && this.contracts ? this.contracts.getCached(sessionId) : null
+    const contractSummary = ledger
+      ? {
+          taskId: ledger.taskId,
+          contractRev: ledger.contractRev,
+          workRev: ledger.workRev,
+          owner: ledger.owner,
+          workStatus: ledger.workStatus,
+          verificationStatus: ledger.verificationStatus,
+          verifiedItems: (ledger.items || []).filter((i) => i.status === 'passed').length,
+          totalItems: (ledger.items || []).length,
+          pendingUnblockReasons: (ledger.riskIds || []),
+        }
+      : null
     return {
       global: this.store.getGlobal(),
       effective,
@@ -674,6 +691,7 @@ export class OrchestratorController {
             pendingReviewKind: rt?.pendingReview?.kind || null,
             // Exposed for the UI: verification is only ever observed, never assumed.
             verification: rt?.verifyEvidence || null,
+            contract: contractSummary,
             lastExecutorError: rt?.lastExecutorError || null,
             modifiedFiles,
             outOfBoundsFiles,
@@ -1216,24 +1234,37 @@ export class OrchestratorController {
    */
   /** Capture structured foreground shell exit codes from `tools/post-execute`. */
   onToolPostExecute(exec, result) {
+    this._recordToolExecutionOutcome(exec, result, false)
+  }
+
+  onToolResult(exec, result) {
+    this._recordToolExecutionOutcome(exec, result, true)
+  }
+
+  _recordToolExecutionOutcome(exec, result, frozen) {
     const agent = exec?.agent
     const callId = exec?.callId
     if (!agent?.id || !callId || !result) return
     const out = result.output
     if (!out || typeof out !== 'object') return
-    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null) return
+    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !out.background) return
     const outcome = {
       exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
       signal: out.signal ?? null,
       timedOut: Boolean(out.timedOut),
       aborted: Boolean(out.aborted),
+      background: Boolean(out.background || out.async),
+      truncated: Boolean(out.truncated),
       isError: Boolean(result.isError),
+      frozen: Boolean(frozen),
     }
     if (this.workers.isManagedWorker(agent.id)) {
       this.workers.recordToolOutcome(agent.id, callId, outcome)
       return
     }
     const rt = this._runtimeFor(agent.id)
+    const prev = rt.toolOutcomes.get(callId)
+    if (prev?.frozen && !frozen) return
     rt.toolOutcomes.set(callId, outcome)
     if (rt.toolOutcomes.size > 100) {
       const first = rt.toolOutcomes.keys().next().value
@@ -2268,15 +2299,38 @@ export class OrchestratorController {
     })
   }
 
+  isContractPathActive(sessionId) {
+    const effective = this.store.getEffective(sessionId)
+    const state = this.store.getSession(sessionId)
+    const rt = this.runtime.get(sessionId)
+    if (rt?.contractTracker) return true
+    const elig = evaluateContractEligibility({
+      effective,
+      state,
+      rt,
+      hostCapabilities: this.getHostCapabilities(),
+      activeWorkerCount: this.workers.countRunning(sessionId),
+      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
+    })
+    return elig.eligible
+  }
+
   isToolAdmitted(toolName, agent) {
     if (!agent || this.isSubagentSession(agent)) return false
-    if (toolName !== HANDOFF_TOOL && toolName !== HANDBACK_TOOL) return false
+    if (toolName !== HANDOFF_TOOL && toolName !== HANDBACK_TOOL && toolName !== CONTRACT_TOOL) return false
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
     const state = this.store.getSession(sessionId)
-    // Admit BOTH orchestrator tools stably from Step 1 whenever Orchestrator is enabled/entered
-    // so assembly.tools never mutates mid-session and preserves prompt-prefix KV cache.
-    return this.isReady(effective) || Boolean(state?.entered)
+    const readyOrEntered = this.isReady(effective) || Boolean(state?.entered)
+    if (!readyOrEntered) return false
+    if (toolName === HANDBACK_TOOL) return true
+    const contractPath = this.isContractPathActive(sessionId)
+    if (toolName === CONTRACT_TOOL) return contractPath
+    return !contractPath
+  }
+
+  async executeContract() {
+    throw new Error(`${CONTRACT_TOOL} execution is enabled in P0-4.`)
   }
 
   async executeHandoff(args, exec) {

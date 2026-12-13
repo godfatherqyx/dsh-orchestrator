@@ -37,6 +37,9 @@ function renderStatus(controller, sessionId) {
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
     `- Contract mode: ${eff.contractMode || 'off'}`,
   ]
+  if (s?.contract) {
+    lines.push(`- Contract status: work=${s.contract.workStatus}, verify=${s.contract.verificationStatus} (${s.contract.verifiedItems}/${s.contract.totalItems} verified)`)
+  }
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
   if (s?.lastBilledInput > 0) {
     const ch = s.contextHealth
