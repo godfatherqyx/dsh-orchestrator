@@ -137,6 +137,10 @@ export function validateContractSubmit(args, { userText = '', existingContract =
       errors.push({ field: `checks[${i}].id`, code: 'MISSING', message: 'check id is required.' })
       continue
     }
+    if (checkMap.has(id)) {
+      errors.push({ field: `checks[${i}].id`, code: 'DUPLICATE', message: `duplicate check id "${id}".` })
+      continue
+    }
     const when = c.when === 'before' ? 'before' : 'after'
     const command = typeof c.command === 'string' ? c.command.trim() : ''
     const cwd = typeof c.cwd === 'string' ? c.cwd.trim() : ''
@@ -316,14 +320,14 @@ export function applyContractReview(contract, args, { callerRole, taskId, contra
   if (callerRole !== 'reviewer' && callerRole !== 'planner') {
     return { ok: false, error: `Only authorized Reviewer or Planner may submit review verdict (callerRole=${callerRole || 'unknown'}).` }
   }
-  if (taskId && taskId !== contract.taskId) {
-    return { ok: false, error: `Task ID mismatch (expected ${contract.taskId}, got ${taskId}).` }
+  if (typeof taskId !== 'string' || !taskId.trim() || taskId !== contract.taskId) {
+    return { ok: false, error: `Task ID mismatch or missing (expected ${contract.taskId}, got ${taskId || 'none'}).` }
   }
-  if (typeof contractRev === 'number' && contractRev !== contract.contractRev) {
-    return { ok: false, error: `Stale contractRev ${contractRev} (current ${contract.contractRev}).` }
+  if (typeof contractRev !== 'number' || contractRev !== contract.contractRev) {
+    return { ok: false, error: `Stale or missing contractRev ${contractRev} (current ${contract.contractRev}).` }
   }
-  if (typeof workRev === 'number' && workRev !== contract.workRev) {
-    return { ok: false, error: `Stale workRev ${workRev} (current ${contract.workRev}); cannot approve older version.` }
+  if (typeof workRev !== 'number' || workRev !== contract.workRev) {
+    return { ok: false, error: `Stale or missing workRev ${workRev} (current ${contract.workRev}); cannot approve without exact workRev.` }
   }
   const verdict = typeof args?.verdict === 'string' ? args.verdict.trim().toLowerCase() : ''
   if (verdict !== 'approved' && verdict !== 'changes_requested') {

@@ -295,6 +295,17 @@ export function decide(snapshot = {}) {
     }
   }
 
+  // Empty snapshot can never be certified as deliver_done
+  if (itemStates.length === 0 && checks.length === 0) {
+    return {
+      action: 'settle_partial',
+      actor: 'user',
+      reasonCodes: ['empty_contract_snapshot'],
+      evidenceIds: [],
+      summary: 'Empty contract snapshot cannot be certified as done.',
+    }
+  }
+
   // Priority 10: All required items + regression passed, risks cleared, review satisfied, no in-flight writes
   return {
     action: 'deliver_done',

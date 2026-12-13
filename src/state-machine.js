@@ -1024,11 +1024,14 @@ export class OrchestratorController {
     const turnRt = this._runtimeFor(agent.id)
     turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
     turnRt.compactedForCliffInTurn = false
+    let capturedUserText = ''
+    let capturedUserReview = false
     if (Array.isArray(message.content)) {
-      const txt = message.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
-      if (txt) {
-        turnRt.lastUserText = txt
-        turnRt.contractUserRequestedReview = /\b(?:review|审查|复核|核查)\b/i.test(txt)
+      capturedUserText = message.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n').trim()
+      if (capturedUserText) {
+        capturedUserReview = /\b(?:review|审查|复核|核查)\b/i.test(capturedUserText)
+        turnRt.lastUserText = capturedUserText
+        turnRt.contractUserRequestedReview = capturedUserReview
       }
     }
     this._captureWorkspaceRoot(agent.id, agent)
@@ -1042,6 +1045,10 @@ export class OrchestratorController {
 
     if (prevPhase === 'direct') {
       this._resetPhaseRuntime(rt)
+      if (capturedUserText) {
+        rt.lastUserText = capturedUserText
+        rt.contractUserRequestedReview = capturedUserReview
+      }
       state.executorStepsSinceReview = 0
       state.handoffsInTurn = 0
       state.entered = true
@@ -1065,6 +1072,10 @@ export class OrchestratorController {
     const wasReviewing = prevPhase === 'reviewing'
     const prevExecutorRoute = rt.activeExecutorRoute || effective.executor
     this._resetPhaseRuntime(rt)
+    if (capturedUserText) {
+      rt.lastUserText = capturedUserText
+      rt.contractUserRequestedReview = capturedUserReview
+    }
 
     if (wasExecuting || wasReviewing) {
       rt.pendingReview = { kind: 'user_interrupt' }
@@ -1298,7 +1309,33 @@ export class OrchestratorController {
     const callId = exec?.callId
     if (!agent?.id || !callId || !result) return
     const out = result.output
-    if (!out || typeof out !== 'object') return
+    const contentText = Array.isArray(result.content)
+      ? result.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n')
+      : ''
+    if (!out || typeof out !== 'object') {
+      if (!frozen || this.workers.isManagedWorker(agent.id)) return
+      const rt = this._runtimeFor(agent.id)
+      rt.toolOutcomes.set(callId, {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        aborted: false,
+        background: false,
+        truncated: false,
+        cwd: null,
+        sandboxDenied: false,
+        emptyTestSuite: false,
+        allTestsSkipped: false,
+        outputDigest: null,
+        stdout: '',
+        stderr: '',
+        contentText: contentText.slice(0, 1024),
+        isError: Boolean(result.isError),
+        frozen: true,
+        missingOutput: true,
+      })
+      return
+    }
     const isBgOrPromoted = Boolean(out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number'))
     const sandboxDenied = Boolean(out.sandbox?.denied)
     if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !sandboxDenied) return
@@ -1308,6 +1345,10 @@ export class OrchestratorController {
     const stderrText = typeof out.stderr === 'string'
       ? out.stderr
       : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
+    const fullText = `${stdoutText}\n${stderrText}`
+    const emptyTestSuite = /\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(fullText)
+    const allTestsSkipped = /^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(fullText)
+    const outputDigest = stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null
     const outcome = {
       exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
       signal: out.signal ?? null,
@@ -1317,10 +1358,15 @@ export class OrchestratorController {
       truncated: Boolean(out.truncated || out.stdout?.truncated || out.stderr?.truncated),
       cwd: typeof out.cwd === 'string' ? out.cwd : null,
       sandboxDenied,
+      emptyTestSuite,
+      allTestsSkipped,
+      outputDigest,
       stdout: stdoutText.slice(0, 2048),
       stderr: stderrText.slice(0, 1024),
+      contentText: contentText.slice(0, 1024),
       isError: Boolean(result.isError),
       frozen: Boolean(frozen),
+      missingOutput: false,
     }
     if (this.workers.isManagedWorker(agent.id)) {
       this.workers.recordToolOutcome(agent.id, callId, outcome)
@@ -2415,6 +2461,7 @@ export class OrchestratorController {
 
   isContractPathActive(sessionId) {
     const effective = this.store.getEffective(sessionId)
+    if ((effective?.contractMode || 'off') !== 'on') return false
     const state = this.store.getSession(sessionId)
     const rt = this.runtime.get(sessionId)
     if (rt?.contractTracker) return true
@@ -2474,11 +2521,14 @@ export class OrchestratorController {
     if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string') {
       const matched = []
       let pipedDisplay = false
+      const beforePending = tracker.hasPendingBeforeChecks()
       for (const chk of tracker.checks.values()) {
         if (!chk.command) continue
+        if (chk.when === 'before' && chk.status === EVIDENCE_STATUS.PASSED) continue
+        if (chk.when === 'after' && beforePending) continue
         const vm = matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command))
         if (vm.matched) {
-          matched.push(chk.id)
+          matched.push({ checkId: chk.id, matchedSubs: vm.matchedSubs || [] })
           if (vm.pipedDisplay) pipedDisplay = true
           tracker.recordCallStart({
             sessionId,
@@ -2490,10 +2540,10 @@ export class OrchestratorController {
           })
         }
       }
-      if (tracker.regression?.command) {
+      if (tracker.regression?.command && !beforePending) {
         const vm = matchVerifyCommand(cmd, tracker.regression.command, extractVerifySubcommands(tracker.regression.command))
         if (vm.matched) {
-          matched.push('__repo_regression__')
+          matched.push({ checkId: '__repo_regression__', matchedSubs: vm.matchedSubs || [] })
           if (vm.pipedDisplay) pipedDisplay = true
           tracker.recordCallStart({
             sessionId,
@@ -2506,7 +2556,7 @@ export class OrchestratorController {
         }
       }
       if (matched.length > 0) {
-        rt.contractCheckCallMap.set(callId, { checkIds: matched, pipedDisplay, workRev: rt.contract.workRev })
+        rt.contractCheckCallMap.set(callId, { matched, pipedDisplay, workRev: rt.contract.workRev })
         return
       }
     }
@@ -2536,7 +2586,7 @@ export class OrchestratorController {
       || event?.data?.error
       || event?.data?.message?.content?.[0]?.text
       || event?.data?.result?.error
-      || `${structured?.stdout || ''}\n${structured?.stderr || ''}`,
+      || `${structured?.stdout || ''}\n${structured?.stderr || ''}\n${structured?.contentText || ''}`,
     )
     if (isErr || repairCode) {
       if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
@@ -2555,21 +2605,24 @@ export class OrchestratorController {
     const stdoutText = typeof evOut === 'string'
       ? evOut
       : (typeof evOut?.text === 'string' ? evOut.text : (structured?.stdout || event?.data?.message?.content?.[0]?.text || ''))
+    const combinedIsError = Boolean(isErr || structured?.isError || event?.data?.isError)
     const resultPayload = {
+      isError: combinedIsError,
       output: structured
-        ? { ...structured, stdout: stdoutText }
-        : { exitCode: isErr ? 1 : null, stdout: stdoutText },
+        ? { ...structured, stdout: stdoutText, isError: combinedIsError }
+        : { exitCode: isErr ? 1 : null, stdout: stdoutText, isError: combinedIsError },
     }
     const artifactDigest = event?.data?.artifactDigest || structured?.artifactDigest || null
-    const outputDigest = stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null
+    const outputDigest = structured?.outputDigest || (stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null)
     let anyPassed = false
-    for (const checkId of mapped.checkIds) {
+    for (const entry of (mapped.matched || [])) {
       const res = tracker.recordCallResult({
         sessionId: rt.contract.sessionId || event?.sessionId || '',
         generation: rt.contract.generation,
         wave: rt.contractWave || 0,
         callId,
-        checkId,
+        checkId: entry.checkId,
+        matchedSubs: entry.matchedSubs,
         result: resultPayload,
         pipedDisplay: mapped.pipedDisplay,
         currentWorkRev: rt.contract.workRev,
@@ -2687,8 +2740,26 @@ export class OrchestratorController {
     if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
       rt.contractDedupedFailures.push(decision.retryGroupKey)
     }
+    let pendingActionId = null
     if (this.contracts && decision.deductKey) {
-      await this.contracts.beginAction(sessionId, `${contract.taskId}:${rt.contractWave}:${decision.action}`, decision.deductKey, decision.retryGroupKey)
+      const actionId = `${contract.taskId}:${rt.contractWave}:${decision.action}`
+      const beg = await this.contracts.beginAction(sessionId, actionId, decision.deductKey, decision.retryGroupKey)
+      if (!beg.ok) {
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: [...decision.reasonCodes, beg.error || 'ledger_begin_failed'],
+          outcome: 'pause',
+        })
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+        return false
+      }
+      pendingActionId = actionId
     }
 
     if (decision.action === 'executor_supplement_checks' || decision.action === 'executor_local_fix') {
@@ -2699,7 +2770,7 @@ export class OrchestratorController {
       }
       const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
       const verb = decision.action === 'executor_supplement_checks' ? 'Supplement missing/stale verification check(s)' : 'Fix failing check(s) and re-run'
-      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
+      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) })
       agent.steer?.(this._freezeContractNotice(`[orchestrator: contract ${decision.action}] ${verb} (keep same owner=${contract.owner}, do NOT handback unless blocked):\n${cmdLines}`))
       return true
     }
@@ -2709,7 +2780,7 @@ export class OrchestratorController {
       state.phase = 'planning'
       rt.plannerSelfExecuting = false
       rt.contractAdjudicationDone = true
-      await this._persistContractState(sessionId, rt, { workStatus: 'waiting', verificationStatus: 'failed' })
+      await this._persistContractState(sessionId, rt, { workStatus: 'waiting', verificationStatus: 'failed', ...(pendingActionId ? { pendingActionId } : {}) })
       agent.steer?.(this._freezeContractNotice(`[orchestrator: contract adjudicate] Persistent failure on (${decision.evidenceIds.join(', ')}). Provide a targeted technical ruling and re-submit or instruct the Executor.`))
       return true
     }
@@ -2783,6 +2854,8 @@ export class OrchestratorController {
         const existing = rt.contractTracker?.checks.get(cid)
         if (existing && updated) {
           existing.command = updated.command
+          existing.requiredSubcommands = updated.command ? extractVerifySubcommands(updated.command) : []
+          existing.matchedSubcommands = []
           existing.cwd = updated.cwd
           existing.artifact = updated.artifact
           existing.assertions = updated.assertions
@@ -2868,11 +2941,15 @@ export class OrchestratorController {
     }
 
     this._captureWorkspaceRoot(sessionId, agent)
+    const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
     const approvalToken = {
       state,
       phase: state.phase,
       turnSeq: rt.userTurnSeq || 0,
+      configGen: rt.configGen || 0,
       contractRev: val.contract.contractRev,
+      plannerKey: routeKey(effective.planner),
+      executorKey: routeKey(effective.executor),
     }
 
     if (effective.requireUserApproval) {
@@ -2909,10 +2986,23 @@ export class OrchestratorController {
       if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
         return { ok: false, action: 'submit', error: 'User chose to keep planning.' }
       }
+      const curEffective = this.store.getEffective(sessionId)
       const curState = this.store.getSession(sessionId)
-      if (exec?.signal?.aborted || curState !== approvalToken.state || curState.phase !== approvalToken.phase || (rt.userTurnSeq || 0) !== approvalToken.turnSeq) {
+      if (
+        exec?.signal?.aborted
+        || !this.isReady(curEffective)
+        || (curEffective.contractMode || 'off') !== 'on'
+        || (curEffective.executionMode || 'auto') !== 'auto'
+        || !curState
+        || curState !== approvalToken.state
+        || curState.phase !== approvalToken.phase
+        || (rt.userTurnSeq || 0) !== approvalToken.turnSeq
+        || (rt.configGen || 0) !== approvalToken.configGen
+        || routeKey(curEffective.planner) !== approvalToken.plannerKey
+        || routeKey(curEffective.executor) !== approvalToken.executor
+      ) {
         rt.contractApprovalInvalid = true
-        return { ok: false, action: 'submit', error: 'Approval invalidated by state/turn change; re-submit contract.' }
+        return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
       }
     }
 
@@ -3145,6 +3235,7 @@ export class OrchestratorController {
         : ((reqMode === 'self' || modeDecision.reason === 'planner_inline' || modeDecision.reason === 'planner_isolated')
           ? 'planner_explicit'
           : 'auto_rule'))
+    const switchEst = estimateSwitchColdCost(effective.planner, effective.executor, rt.lastBilledInput || 0, this.store.getPricingOverrides())
     this._recordObservation(sessionId, effective, {
       kind: 'dispatch_attribution',
       modeSource,
@@ -3156,7 +3247,7 @@ export class OrchestratorController {
       planLength: planText.length,
       lastBilledInput: rt.lastBilledInput || 0,
       sidePrediction: {
-        coldSwitchEstimatedUsd: Number(estimateSwitchColdCost(effective.planner, rt.lastBilledInput || 0, this.store.getPricingOverrides()) || 0),
+        coldSwitchEstimatedUsd: switchEst && typeof switchEst.coldPrefillUsd === 'number' ? switchEst.coldPrefillUsd : null,
       },
     })
 

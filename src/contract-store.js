@@ -78,6 +78,7 @@ export class ContractStore {
   saveSession(sessionId, record) {
     const file = this._fileFor(sessionId)
     if (!file || this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
+    const existing = this._cache.get(sessionId)
     const payload = {
       schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,
       taskId: record.taskId,
@@ -92,8 +93,10 @@ export class ContractStore {
       riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
       remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
       dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
-      pendingActionId: record.pendingActionId || null,
-      settledActionIds: Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [],
+      pendingActionId: record.pendingActionId !== undefined ? (record.pendingActionId || null) : (existing?.pendingActionId ?? null),
+      settledActionIds: record.settledActionIds !== undefined
+        ? (Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [])
+        : (Array.isArray(existing?.settledActionIds) ? existing.settledActionIds.slice(-32) : []),
       outcome: record.outcome || null,
       updatedAt: Date.now(),
     }
@@ -111,7 +114,10 @@ export class ContractStore {
   async beginAction(sessionId, actionId, deductKey = null, retryGroupKey = null) {
     const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
     if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable_or_protected' }
-    if (current.pendingActionId && current.pendingActionId !== actionId) {
+    if (Array.isArray(current.settledActionIds) && current.settledActionIds.includes(actionId)) {
+      return { ok: false, error: `action_already_settled:${actionId}` }
+    }
+    if (current.pendingActionId) {
       return { ok: false, error: `pending_action_active:${current.pendingActionId}` }
     }
     const nextQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) }
@@ -138,14 +144,17 @@ export class ContractStore {
     const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
     if (!current || current._newerVersion) return { ok: false, error: 'ledger_unavailable' }
     const settled = new Set(current.settledActionIds || [])
-    if (settled.has(actionId)) {
+    if (settled.has(actionId) && current.pendingActionId !== actionId) {
       return { ok: true, idempotent: true, record: current }
+    }
+    if (!current.pendingActionId || current.pendingActionId !== actionId) {
+      return { ok: false, error: `pending_action_mismatch:${current.pendingActionId || 'none'}` }
     }
     settled.add(actionId)
     const next = {
       ...current,
       ...patch,
-      pendingActionId: current.pendingActionId === actionId ? null : current.pendingActionId,
+      pendingActionId: null,
       settledActionIds: [...settled],
     }
     await this.saveSession(sessionId, next)

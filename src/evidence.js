@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto'
 import { lstat, readFile, realpath } from 'node:fs/promises'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, relative, resolve } from 'node:path'
+
+import { extractVerifySubcommands } from './protocol.js'
 
 export const EVIDENCE_STATUS = Object.freeze({
   MISSING: 'missing',
@@ -104,6 +106,7 @@ export function digestsEqual(a = {}, b = {}) {
  */
 export function assessCheckOutputHealth(result) {
   const out = result?.output && typeof result.output === 'object' ? result.output : {}
+  if (out.missingOutput) return { trusted: false, reason: 'missing_tool_output' }
   if (out.sandbox?.denied || out.sandboxDenied) return { trusted: false, reason: 'sandbox_denied' }
   if (out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number')) {
     return { trusted: false, reason: 'background_execution' }
@@ -111,6 +114,15 @@ export function assessCheckOutputHealth(result) {
   if (out.timedOut) return { trusted: false, reason: 'timed_out' }
   if (out.aborted || out.signal != null) return { trusted: false, reason: 'aborted_or_signaled' }
   if (out.truncated || out.stdout?.truncated || out.stderr?.truncated) return { trusted: false, reason: 'output_truncated' }
+  if (result?.isError || out.isError) {
+    return {
+      trusted: false,
+      exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
+      reason: 'result_is_error',
+    }
+  }
+  if (out.emptyTestSuite) return { trusted: false, reason: 'empty_test_suite' }
+  if (out.allTestsSkipped) return { trusted: false, reason: 'all_tests_skipped' }
   if (typeof out.exitCode !== 'number') return { trusted: false, reason: 'missing_exit_code' }
 
   const outStdout = typeof out.stdout === 'string' ? out.stdout : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
@@ -119,7 +131,7 @@ export function assessCheckOutputHealth(result) {
   if (/\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(text)) {
     return { trusted: false, reason: 'empty_test_suite' }
   }
-  if (/^\s*0\s+passed\s*,\s*\d+\s+skipped/i.test(text)) {
+  if (/^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(text)) {
     return { trusted: false, reason: 'all_tests_skipped' }
   }
   return {
@@ -143,7 +155,14 @@ export class EvidenceTracker {
     this.artifactDigests = new Map()
     this.userEditConflict = false
     this.regression = contract?.verifyCommand
-      ? { id: '__repo_regression__', command: contract.verifyCommand, status: EVIDENCE_STATUS.MISSING, workRev: 0 }
+      ? {
+          id: '__repo_regression__',
+          command: contract.verifyCommand,
+          requiredSubcommands: extractVerifySubcommands(contract.verifyCommand),
+          matchedSubcommands: [],
+          status: EVIDENCE_STATUS.MISSING,
+          workRev: 0,
+        }
       : null
     if (contract) this.initFromContract(contract)
   }
@@ -156,6 +175,8 @@ export class EvidenceTracker {
         id: c.id,
         when: c.when || 'after',
         command: c.command || null,
+        requiredSubcommands: c.command ? extractVerifySubcommands(c.command) : [],
+        matchedSubcommands: [],
         cwd: c.cwd || null,
         artifact: c.artifact || null,
         compareTo: c.compareTo || null,
@@ -178,7 +199,14 @@ export class EvidenceTracker {
       })
     }
     this.regression = contract.verifyCommand
-      ? { id: '__repo_regression__', command: contract.verifyCommand, status: EVIDENCE_STATUS.MISSING, workRev: 0 }
+      ? {
+          id: '__repo_regression__',
+          command: contract.verifyCommand,
+          requiredSubcommands: extractVerifySubcommands(contract.verifyCommand),
+          matchedSubcommands: [],
+          status: EVIDENCE_STATUS.MISSING,
+          workRev: 0,
+        }
       : null
   }
 
@@ -201,7 +229,7 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, cwd = null, workspaceRoot = '' }) {
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
     const pending = this.pendingCalls.get(callKey)
@@ -212,7 +240,17 @@ export class EvidenceTracker {
     const target = pending.checkId === '__repo_regression__' ? this.regression : this.checks.get(pending.checkId)
     if (!target) return { ignored: true, reason: 'unknown_check' }
 
-    if (target.cwd && cwd) {
+    // Immutable `before` baseline: once passed, never overwrite with later runs.
+    if (target.when === 'before' && target.status === EVIDENCE_STATUS.PASSED) {
+      return { ignored: true, reason: 'immutable_before_baseline' }
+    }
+
+    if (target.cwd) {
+      if (!cwd) {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+        target.reason = 'missing_cwd'
+        return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'missing_cwd' }
+      }
       const expectedCwd = resolve(workspaceRoot || '.', target.cwd)
       if (resolve(cwd) !== expectedCwd) {
         target.status = EVIDENCE_STATUS.UNKNOWN
@@ -244,11 +282,34 @@ export class EvidenceTracker {
 
     const health = assessCheckOutputHealth(result)
     if (!health.trusted) {
-      target.status = typeof health.exitCode === 'number' && health.exitCode !== 0
-        ? EVIDENCE_STATUS.FAILED
-        : EVIDENCE_STATUS.UNKNOWN
+      if (Array.isArray(target.matchedSubcommands) && Array.isArray(matchedSubs) && matchedSubs.length > 0) {
+        const failedSet = new Set(matchedSubs)
+        target.matchedSubcommands = target.matchedSubcommands.filter((s) => !failedSet.has(s))
+      }
+      if (health.reason === 'result_is_error' && health.exitCode === 0) {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+      } else if (typeof health.exitCode === 'number' && health.exitCode !== 0) {
+        target.status = EVIDENCE_STATUS.FAILED
+      } else {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+      }
       target.reason = health.reason
       return { ignored: false, checkId: pending.checkId, status: target.status, reason: health.reason }
+    }
+
+    const reqSubs = Array.isArray(target.requiredSubcommands) ? target.requiredSubcommands : []
+    if (reqSubs.length > 0) {
+      if (!Array.isArray(target.matchedSubcommands)) target.matchedSubcommands = []
+      const incoming = Array.isArray(matchedSubs) && matchedSubs.length > 0 ? matchedSubs : reqSubs
+      for (const s of incoming) {
+        if (!target.matchedSubcommands.includes(s)) target.matchedSubcommands.push(s)
+      }
+      const allCovered = reqSubs.every((s) => target.matchedSubcommands.includes(s))
+      if (!allCovered) {
+        target.status = EVIDENCE_STATUS.MISSING
+        target.reason = 'partial_subcommands_only'
+        return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'partial_subcommands_only' }
+      }
     }
 
     if (target.compareTo) {
@@ -258,7 +319,12 @@ export class EvidenceTracker {
         target.reason = 'missing_before_baseline'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
-      if (base.outputDigest && outputDigest && base.outputDigest !== outputDigest) {
+      if (!base.outputDigest || !outputDigest) {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+        target.reason = 'missing_comparison_digest'
+        return { ignored: false, checkId: pending.checkId, status: target.status }
+      }
+      if (base.outputDigest !== outputDigest) {
         target.status = EVIDENCE_STATUS.FAILED
         target.reason = 'compare_to_output_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status }
@@ -266,13 +332,18 @@ export class EvidenceTracker {
     }
 
     if (target.artifact) {
+      if (!artifactDigest) {
+        target.status = EVIDENCE_STATUS.UNKNOWN
+        target.reason = 'missing_artifact_digest'
+        return { ignored: false, checkId: pending.checkId, status: target.status }
+      }
       const expectedArt = this.artifactDigests.get(target.artifact)
-      if (expectedArt && artifactDigest && expectedArt !== artifactDigest) {
+      if (expectedArt && expectedArt !== artifactDigest) {
         target.status = EVIDENCE_STATUS.FAILED
         target.reason = 'artifact_digest_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
-      if (artifactDigest) target.artifactDigest = artifactDigest
+      target.artifactDigest = artifactDigest
     }
 
     target.status = EVIDENCE_STATUS.PASSED
@@ -290,16 +361,20 @@ export class EvidenceTracker {
     let invalidated = 0
     for (const c of this.checks.values()) {
       if (c.when === 'before') continue
+      c.matchedSubcommands = []
       if (c.status === EVIDENCE_STATUS.PASSED || c.status === EVIDENCE_STATUS.PENDING) {
         c.status = EVIDENCE_STATUS.STALE
         c.reason = reason
         invalidated += 1
       }
     }
-    if (this.regression && (this.regression.status === EVIDENCE_STATUS.PASSED || this.regression.status === EVIDENCE_STATUS.PENDING)) {
-      this.regression.status = EVIDENCE_STATUS.STALE
-      this.regression.reason = reason
-      invalidated += 1
+    if (this.regression) {
+      this.regression.matchedSubcommands = []
+      if (this.regression.status === EVIDENCE_STATUS.PASSED || this.regression.status === EVIDENCE_STATUS.PENDING) {
+        this.regression.status = EVIDENCE_STATUS.STALE
+        this.regression.reason = reason
+        invalidated += 1
+      }
     }
     return invalidated
   }
