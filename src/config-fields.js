@@ -42,6 +42,15 @@ export function normalizeBillingMode(value, fallback = 'auto') {
   return fallback
 }
 
+/** Normalize contractMode ('off' | 'record' | 'on'). */
+export function normalizeContractMode(value, fallback = 'off') {
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase()
+    if (v === 'off' || v === 'record' || v === 'on') return v
+  }
+  return fallback
+}
+
 /**
  * Policy fields persisted in global config and overridable per session.
  * `kind` drives normalization in storage.js; `min`/`max`/`minNonZero`/`enum` drive schema, storage, and docs checks.
@@ -61,6 +70,7 @@ export const POLICY_FIELDS = Object.freeze([
   { key: 'billingMode', kind: 'billingMode', enum: ['auto', 'api', 'token-plan', 'free'], defaultValue: 'auto', sessionOverridable: true, doc: 'Billing perspective for cost panels: auto (detect free/token-plan), api, token-plan, or free.' },
   { key: 'sessionBudgetUsd', kind: 'number', defaultValue: 0, min: 0, max: 10000, sessionOverridable: true, doc: 'Soft per-session USD budget cap (0 = off; warns at 80%, alerts at 100%).' },
   { key: 'sessionBudgetPlannerSteps', kind: 'int', defaultValue: 0, min: 0, max: 5000, sessionOverridable: true, doc: 'Soft per-session Planner step budget cap for subscription/quota users (0 = off).' },
+  { key: 'contractMode', kind: 'contractMode', enum: ['off', 'record', 'on'], defaultValue: 'off', sessionOverridable: true, doc: 'Contract & evidence verification mode: off (default), record (zero-behavior-change attribution logging), or on (opt-in contract-driven single-handoff verification).' },
 ])
 
 /** Host-only fields: they live in schemastery config but are not persisted policies. */
@@ -123,6 +133,9 @@ export function normalizePolicyValue(field, value, fallback = field?.defaultValu
   }
   if (field.kind === 'finalReview') {
     return normalizeFinalReview(value, fallback)
+  }
+  if (field.kind === 'contractMode') {
+    return normalizeContractMode(value, fallback)
   }
   return value
 }

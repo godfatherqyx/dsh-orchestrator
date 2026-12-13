@@ -24,6 +24,7 @@ import { isValidSessionId, normalizeRoute } from './storage.js'
 export function createOrchestratorRemote({
   store,
   telemetry,
+  observations = null,
   controller,
   llm,
   getAgents = () => [],
@@ -772,6 +773,9 @@ export function createOrchestratorRemote({
         : { steps: [], summary: null }
       const eff = store.getEffective(sessionId)
       const billingMode = detectBillingMode(eff?.planner?.provider, eff?.planner?.model, null, eff?.billingMode || 'auto')
+      const obs = observations && typeof observations.readSession === 'function'
+        ? await observations.readSession(sessionId)
+        : null
       return exportTelemetryReport({
         format: fmt,
         scope: 'session',
@@ -781,7 +785,9 @@ export function createOrchestratorRemote({
           billingMode,
           steps: agg.steps || [],
           summary: agg.summary || null,
+          ...(obs ? { observations: obs.observations, observationMissing: obs.missing } : {}),
         },
+        observationHealth: observations?.getHealth?.() || null,
       })
     }
     const { sessions, impact } = buildImpactAndSessions()
@@ -790,6 +796,7 @@ export function createOrchestratorRemote({
       scope: 'all',
       impact,
       sessions,
+      observationHealth: observations?.getHealth?.() || null,
     })
   }
 

@@ -8,6 +8,7 @@ import { createOrchestratorRemote } from './src/remote.js'
 import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
+import { ObservationStore } from './src/observation-store.js'
 
 export default class OrchestratorService extends Service {
   static inject = ['agents', 'llm', 'tools', 'systemPrompt']
@@ -19,9 +20,11 @@ export default class OrchestratorService extends Service {
     this.config = config
     this.store = new OrchestratorStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
+    this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.controller = new OrchestratorController({
       store: this.store,
       llm: ctx.llm,
+      observations: this.observations,
       getUserQuestions: () => (typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined),
       getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
       getSubagents: () => (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined),
@@ -31,6 +34,7 @@ export default class OrchestratorService extends Service {
     this.remote = createOrchestratorRemote({
       store: this.store,
       telemetry: this.telemetry,
+      observations: this.observations,
       controller: this.controller,
       llm: ctx.llm,
       getAgents: () => (typeof ctx.agents.list === 'function' ? ctx.agents.list() : []),
@@ -56,6 +60,7 @@ export default class OrchestratorService extends Service {
       controller: this.controller,
       store: this.store,
       telemetry: this.telemetry,
+      observations: this.observations,
       defineTool,
       canAccessSession: this._canAccessSession,
     })

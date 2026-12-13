@@ -35,6 +35,7 @@ function renderStatus(controller, sessionId) {
     `- Error failover: ${eff.failoverConsecutiveErrors > 0 ? `after ${eff.failoverConsecutiveErrors} consecutive errors` : 'off'}`,
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
+    `- Contract mode: ${eff.contractMode || 'off'}`,
   ]
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
   if (s?.lastBilledInput > 0) {
@@ -81,6 +82,7 @@ function renderHelp() {
     '  budget <usd|off> [plannerSteps]    Set soft per-session USD / Planner-step budget caps',
     '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
+    '  contract <off|record|on>           Set contractMode (off=default, record=observe only, on=trial)',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
   ].join('\n')
@@ -219,6 +221,22 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return {
       kind: 'success',
       text: `Returned to Orchestrated mode (Planning on ${formatRoute(eff.planner)})${slimNote}.`,
+    }
+  }
+
+  if (sub === 'contract') {
+    const modeArg = (tokens[1] || '').trim().toLowerCase()
+    if (!['off', 'record', 'on'].includes(modeArg)) {
+      return { kind: 'error', text: 'Usage: /orchestrator contract <off|record|on>' }
+    }
+    store.updateSession(sessionId, { contractMode: modeArg })
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    return {
+      kind: 'success',
+      text: modeArg === 'off'
+        ? 'Contract mode set to OFF (new contract dispatches disabled immediately).'
+        : `Contract mode set to ${modeArg.toUpperCase()} (applies from the next new task).`,
     }
   }
 

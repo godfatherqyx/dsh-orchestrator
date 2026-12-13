@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { normalizePricingOverride } from './pricing.js'
 import {
   defaultGlobalConfig,
+  normalizeContractMode as normalizeContractModeValue,
   normalizeExecutionMode as normalizeExecutionModeValue,
   normalizeFinalReview as normalizeFinalReviewValue,
   normalizePolicyValue,
@@ -36,6 +37,11 @@ export function normalizeFinalReview(value, fallback = DEFAULT_GLOBAL_CONFIG.fin
 /** Normalize executionMode ('auto' | 'inline' | 'isolated'). */
 export function normalizeExecutionMode(value, fallback = DEFAULT_GLOBAL_CONFIG.executionMode) {
   return normalizeExecutionModeValue(value, fallback)
+}
+
+/** Normalize contractMode ('off' | 'record' | 'on'). */
+export function normalizeContractMode(value, fallback = DEFAULT_GLOBAL_CONFIG.contractMode) {
+  return normalizeContractModeValue(value, fallback)
 }
 
 /** Keys that must never be used as plain-object map keys (prototype pollution surface). */

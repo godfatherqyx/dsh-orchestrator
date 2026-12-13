@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
-import { getLongContextTierThreshold } from './pricing.js'
+import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
   buildCleanSlateBrief,
@@ -55,9 +55,10 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
+  constructor({ store, llm, observations = null, getUserQuestions, getCompaction, getSubagents, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
     this.store = store
     this.llm = llm
+    this.observations = observations || null
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.getCompaction = getCompaction || (() => undefined)
     this.getSubagents = getSubagents || (() => undefined)
@@ -81,6 +82,15 @@ export class OrchestratorController {
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
     this._verifyHintCache = new Map()
+  }
+
+  _recordObservation(sessionId, effective, event) {
+    const mode = effective?.contractMode || 'off'
+    if (mode !== 'record' && mode !== 'on') return
+    if (!this.observations || typeof this.observations.record !== 'function') return
+    try {
+      this.observations.record(sessionId, { contractMode: mode, ...event })
+    } catch { /* fail-safe: never alter execution */ }
   }
 
   _filterExistingOutOfBounds(oobFiles, workspaceRoot) {
@@ -1401,6 +1411,13 @@ export class OrchestratorController {
             const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
             ev.status = cleanExitZero ? 'passed' : 'unconfirmed'
             ev.callId = null
+            if (ev.status === 'passed') {
+              this._recordObservation(sessionId, effective, {
+                kind: 'phase_timing',
+                milestone: 'valid_check_passed',
+                billedInput: rt.lastBilledInput || 0,
+              })
+            }
           } else if (rt.verifyPendingCalls.size === 0) {
             ev.status = 'not-observed'
             ev.callId = null
@@ -1415,6 +1432,13 @@ export class OrchestratorController {
         else {
           const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
           ev.status = cleanExitZero ? 'passed' : 'unconfirmed'
+          if (ev.status === 'passed') {
+            this._recordObservation(sessionId, effective, {
+              kind: 'phase_timing',
+              milestone: 'valid_check_passed',
+              billedInput: rt.lastBilledInput || 0,
+            })
+          }
         }
         ev.callId = null
       }
@@ -1574,11 +1598,12 @@ export class OrchestratorController {
     this.store.scheduleSave()
   }
 
-  _shouldRunFinalReview(effective, state, rt) {
+  _evaluateSmartFinalReview(effective, state, rt) {
     const mode = effective?.finalReview
-    if (mode === 'off' || mode === false) return false
-    if (mode === 'always' || mode === true) return true
+    if (mode === 'off' || mode === false) return { shouldReview: false, reasons: ['final_review_off'] }
+    if (mode === 'always' || mode === true) return { shouldReview: true, reasons: ['final_review_always'] }
     if (mode === 'smart') {
+      const reasons = []
       const verifyMissedOrFailed = Boolean(
         rt.verifyEvidence?.command
         && (rt.verifyEvidence.status === 'not-observed'
@@ -1586,6 +1611,7 @@ export class OrchestratorController {
           || rt.verifyEvidence.status === 'unknown'
           || rt.verifyEvidence.status === 'observed-pending'),
       )
+      if (verifyMissedOrFailed) reasons.push(`verify_${rt.verifyEvidence.status || 'missed'}`)
       const modFiles = [...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])]
       const targetFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
       const cov = analyzePlanCoverage(targetFiles, modFiles, rt.workspaceRoot)
@@ -1605,33 +1631,41 @@ export class OrchestratorController {
         && rt.isolatedWorkerModifiedFiles.size > 0
         && !sessionWorkers.some((w) => w.verifyStatus === 'passed'),
       )
-      const hardRisk = Boolean(
-        rt.hadHandbackInTurn
-        || rt.toolErrorsInTurn > 0
-        || rt.isolatedWorkerHadFailureInTurn
-        || rt.isolatedWorkerVerifyFailed
-        || rt.isolatedWorkerVerifyMissed
-        || rt.isolatedWorkerHadThrashing
-        || rt.isolatedWorkerHardCapped
-        || inlineEff.thrashing
-        || (rt.verifyEvidence?.status === 'criteria-only' && modFiles.length > 0)
-        || (rt.isolatedWorkerCriteriaOnly && modFiles.length > 0)
-        || isolatedUnverifiedEdits
-        || (cov.missedTargetFiles.length > 0 && modFiles.length > 0)
-        || testAudit.undeclaredTestFiles.length > 0
-        || (state.handoffsInTurn > 1 && (rt.reviewRoundsInTurn || 0) === 0)
-        || verifyMissedOrFailed
-        || oobFiles.length > 0,
-      )
-      if (hardRisk) return true
-      if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) return true
-      if (rt.handoffReviewHint === 'skip') return false
-      if (!rt.verifyEvidence?.command && (rt.executorWriteCallsInTurn || 0) >= this.smartUnverifiedWriteThreshold) {
-        return true
+      if (rt.hadHandbackInTurn) reasons.push('had_handback')
+      if (rt.toolErrorsInTurn > 0) reasons.push('tool_errors')
+      if (rt.isolatedWorkerHadFailureInTurn) reasons.push('isolated_worker_failure')
+      if (rt.isolatedWorkerVerifyFailed) reasons.push('isolated_verify_failed')
+      if (rt.isolatedWorkerVerifyMissed) reasons.push('isolated_verify_missed')
+      if (rt.isolatedWorkerHadThrashing) reasons.push('isolated_thrashing')
+      if (rt.isolatedWorkerHardCapped) reasons.push('isolated_hard_capped')
+      if (inlineEff.thrashing) reasons.push('inline_thrashing')
+      if (rt.verifyEvidence?.status === 'criteria-only' && modFiles.length > 0) reasons.push('criteria_only_edits')
+      if (rt.isolatedWorkerCriteriaOnly && modFiles.length > 0) reasons.push('isolated_criteria_only_edits')
+      if (isolatedUnverifiedEdits) reasons.push('isolated_unverified_edits')
+      if (cov.missedTargetFiles.length > 0 && modFiles.length > 0) reasons.push('missed_target_files')
+      if (testAudit.undeclaredTestFiles.length > 0) reasons.push('undeclared_test_files')
+      if (state.handoffsInTurn > 1 && (rt.reviewRoundsInTurn || 0) === 0) reasons.push('multi_handoff_no_review')
+      if (oobFiles.length > 0) reasons.push('out_of_bounds_files')
+      if (reasons.length > 0) {
+        if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) reasons.push('review_hint_required')
+        return { shouldReview: true, reasons }
       }
-      return false
+      if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) {
+        return { shouldReview: true, reasons: ['review_hint_required'] }
+      }
+      if (rt.handoffReviewHint === 'skip') {
+        return { shouldReview: false, reasons: ['review_hint_skip'] }
+      }
+      if (!rt.verifyEvidence?.command && (rt.executorWriteCallsInTurn || 0) >= this.smartUnverifiedWriteThreshold) {
+        return { shouldReview: true, reasons: ['unverified_writes_threshold'] }
+      }
+      return { shouldReview: false, reasons: [] }
     }
-    return false
+    return { shouldReview: false, reasons: ['final_review_unknown'] }
+  }
+
+  _shouldRunFinalReview(effective, state, rt) {
+    return this._evaluateSmartFinalReview(effective, state, rt).shouldReview
   }
 
   _recordTurnOutcome(state, rt) {
@@ -1723,7 +1757,8 @@ export class OrchestratorController {
     if (reviewerRoute && !useDedicatedReviewer) {
       this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer unavailable (%s), falling back to Planner', reviewerAvail.error || 'unknown')
     }
-    const shouldReview = this._shouldRunFinalReview(effective, state, rt)
+    const reviewEval = this._evaluateSmartFinalReview(effective, state, rt)
+    const shouldReview = reviewEval.shouldReview
 
     const enterFinalReview = (wasCompacted) => {
       let dedicated = useDedicatedReviewer
@@ -1896,6 +1931,14 @@ export class OrchestratorController {
     const withinReviewCap = (rt.reviewRoundsInTurn || 0) < this.maxFinalReviewRounds
     const targetOk = useDedicatedReviewer || plannerAvailable
     const willReview = Boolean(shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk)
+    this._recordObservation(sessionId, effective, {
+      kind: 'review_attribution',
+      finalReviewPolicy: effective.finalReview,
+      triggerReasons: reviewEval.reasons,
+      willReview,
+      finalAction: willReview ? (useDedicatedReviewer ? 'dedicated_review' : 'planner_review') : 'finish',
+      reviewRoundsInTurn: rt.reviewRoundsInTurn || 0,
+    })
     const compactTarget = willReview ? (useDedicatedReviewer ? reviewerRoute : effective.planner) : effective.planner
     const compactThreshold = this._effectiveCompactThreshold(effective, compactTarget)
     const shouldCompact = Boolean(canHostCompact && compactThreshold > 0 && !rt.compactedBeforeReturn && rt.lastBilledInput >= compactThreshold)
@@ -2377,6 +2420,27 @@ export class OrchestratorController {
       autoIsolatedContextTokens: this.autoIsolatedContextTokens,
       targetFilesCount: normFiles.length,
       planLength: planText.length,
+    })
+    const modeSource = resumeWorkerId
+      ? 'resume_worker'
+      : ((policyMode === 'isolated' || policyMode === 'inline') && reqMode !== 'self'
+        ? 'user_policy'
+        : ((reqMode === 'self' || modeDecision.reason === 'planner_inline' || modeDecision.reason === 'planner_isolated')
+          ? 'planner_explicit'
+          : 'auto_rule'))
+    this._recordObservation(sessionId, effective, {
+      kind: 'dispatch_attribution',
+      modeSource,
+      resolvedMode: modeDecision.mode,
+      requestedMode: reqMode || null,
+      policyMode,
+      reasonCodes: [modeDecision.reason],
+      targetFilesCount: normFiles.length,
+      planLength: planText.length,
+      lastBilledInput: rt.lastBilledInput || 0,
+      sidePrediction: {
+        coldSwitchEstimatedUsd: Number(estimateSwitchColdCost(effective.planner, rt.lastBilledInput || 0, this.store.getPricingOverrides()) || 0),
+      },
     })
 
     if (modeDecision.mode === 'self') {

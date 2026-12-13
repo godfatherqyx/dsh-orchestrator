@@ -37,6 +37,7 @@ export function exportTelemetryReport({
   impact = null,
   sessions = [],
   sessionDetail = null,
+  observationHealth = null,
 } = {}) {
   const fmt = String(format || 'json').trim().toLowerCase() === 'csv' ? 'csv' : 'json'
   const exportedAt = new Date().toISOString()
@@ -148,6 +149,7 @@ export function exportTelemetryReport({
         scope: 'session',
         sessionId,
         session: sessionDetail,
+        ...(observationHealth ? { observationHealth } : {}),
       }
     : {
         version: PKG_VERSION,
@@ -155,6 +157,7 @@ export function exportTelemetryReport({
         scope: 'all',
         impact,
         sessions,
+        ...(observationHealth ? { observationHealth } : {}),
       }
 
   return {

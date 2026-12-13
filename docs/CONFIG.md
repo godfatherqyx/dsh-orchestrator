@@ -22,6 +22,7 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `billingMode` | `'auto'` | `auto` / `api` / `token-plan` / `free` | yes | Billing perspective for cost panels: `auto` (detect free/token-plan), `api`, `token-plan`, or `free`. |
 | `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (warns at 80%, alerts at 100%). |
 | `sessionBudgetPlannerSteps` | `0` | 0–5000 (`0` = off) | yes | Soft per-session Planner step budget cap for subscription/quota users. |
+| `contractMode` | `'off'` | `off` / `record` / `on` | yes | Contract & evidence verification mode: `off` (default), `record` (zero-behavior-change attribution logging), or `on` (opt-in contract-driven verification). |
 
 ## Host-only config fields
 

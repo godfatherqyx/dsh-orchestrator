@@ -185,7 +185,7 @@ export function buildToolDefinitions({ controller }) {
   return { handoffToolDef, handbackToolDef }
 }
 
-export function wireOrchestratorHost({ ctx, controller, store, telemetry, defineTool, canAccessSession }) {
+export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, defineTool, canAccessSession }) {
   const agentHooks = new Map()
 
   const attachAgent = (agent) => {
@@ -282,6 +282,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, define
     agentHooks.clear()
     void store.flush().catch(() => {})
     void telemetry.flush().catch(() => {})
+    void observations?.flush?.().catch(() => {})
   }, 'dsh-orchestrator: cleanup')
 
   ctx.effect(() => ctx.systemPrompt.section({
