@@ -116,11 +116,11 @@ test('P0-4: buildContractProtocolSection stays compact (< 1,600 chars)', () => {
 
 test('P0-4 E2E 1: SDK happy path (before baseline -> edit -> 3/3 + regression -> deliver_done, 0 extra frontier calls)', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-happy-'))
+  const h = createHarness(dir)
   try {
     await mkdir(join(dir, 'src'), { recursive: true })
     await writeFile(join(dir, 'src/sdk.ts'), 'export const a = 1\n', 'utf8')
     await writeFile(join(dir, 'README.md'), 'demo\n', 'utf8')
-    const h = createHarness(dir)
     await h.init()
     const { controller, agent, emitHost, contracts } = h
 
@@ -171,16 +171,18 @@ test('P0-4 E2E 1: SDK happy path (before baseline -> edit -> 3/3 + regression ->
     assert.equal(contracts.getCached(agent.id).verificationStatus, 'verified')
     assert.equal(contracts.getCached(agent.id).workStatus, 'done')
   } finally {
+    await h.store.flush()
+    await h.contracts.flush()
     await rm(dir, { recursive: true, force: true })
   }
 })
 
 test('P0-4 E2E 2 & 3: piped check triggers 1 supplement steer to SAME executor; equal-length tamper pauses honestly', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-supp-'))
+  const h = createHarness(dir)
   try {
     await mkdir(join(dir, 'src'), { recursive: true })
     await writeFile(join(dir, 'src/sdk.ts'), 'export const ok = true ;\n', 'utf8')
-    const h = createHarness(dir)
     await h.init()
     const { controller, agent, contracts } = h
 
@@ -211,18 +213,22 @@ test('P0-4 E2E 2 & 3: piped check triggers 1 supplement steer to SAME executor; 
     assert.notEqual(contracts.getCached(agent.id).verificationStatus, 'verified')
     assert.equal(contracts.getCached(agent.id).outcome, 'pause')
   } finally {
+    await h.store.flush()
+    await h.contracts.flush()
     await rm(dir, { recursive: true, force: true })
   }
 })
 
 test('P0-4 E2E 4, 5 & 6: missing creds pause_env, post-owner approval & stale turn rejection, unavailable reviewer', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-e2e-edge-'))
+  let h1
+  let h2
   try {
     await mkdir(join(dir, 'src'), { recursive: true })
     await writeFile(join(dir, 'src/a.js'), 'export const a = 1\n', 'utf8')
 
     // Case A: missing credentials -> pause_env (not planner!)
-    const h1 = createHarness(dir)
+    h1 = createHarness(dir)
     await h1.init()
     h1.controller.onInboxClaimed(h1.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Run live check' }] }, 1)
     await h1.controller.executeContract({
@@ -238,7 +244,7 @@ test('P0-4 E2E 4, 5 & 6: missing creds pause_env, post-owner approval & stale tu
 
     // Case B: approval arrives AFTER new user turn -> rejected cleanly
     let askedQuestion = null
-    const h2 = createHarness(dir, {
+    h2 = createHarness(dir, {
       requireUserApproval: true,
       userQuestions: {
         ask: async (req) => {
@@ -264,6 +270,10 @@ test('P0-4 E2E 4, 5 & 6: missing creds pause_env, post-owner approval & stale tu
     assert.equal(res.ok, false)
     assert.match(res.error, /invalidated/i)
   } finally {
+    await h1?.store.flush()
+    await h1?.contracts.flush()
+    await h2?.store.flush()
+    await h2?.contracts.flush()
     await rm(dir, { recursive: true, force: true })
   }
 })

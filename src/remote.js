@@ -343,6 +343,7 @@ export function createOrchestratorRemote({
           }
         : null,
       costPerPassedTurn,
+      costPerCompletedTurn: costPerPassedTurn,
       quotaSavedSteps,
       completedTurns: totalCompletedTurns,
       firstPassTurns: totalFirstPassTurns,

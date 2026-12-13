@@ -212,7 +212,7 @@
     "impact.switchTip": "💡 Savings Tip: {tax} went to re-reading long history after mid-chat model switches. Use \"⚡ Quick Fix (1×)\", \"Slim History\", or Auto isolation to save most of it.",
     "sidepane.autoIsolated": "Auto-isolating heavy work in clean Workers (~{k}K context)",
     "impact.orchTax": "Orchestration Tax",
-    "impact.costPerPassedTurn": "Cost / Passed Turn",
+    "impact.costPerPassedTurn": "Cost / Completed Turn",
     "impact.quotaOffloaded": "Quota Steps Offloaded",
     "impact.exportJson": "Export JSON",
     "impact.exportCsv": "Export CSV",

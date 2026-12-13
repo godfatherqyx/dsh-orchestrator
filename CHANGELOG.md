@@ -2,6 +2,13 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.9.0
+
+- **Contract & Evidence Verification (`contractMode: off | record | on`, default `off`)**:
+  - Added `contractMode` policy switch (`src/config-fields.js`, `src/storage.js`, `docs/CONFIG.md`, `/orchestrator contract <off|record|on>`). `off` and `record` are byte-equivalent on prompts, tool admission, routing, approvals, and final reviews, while `record` writes isolated attribution logs to `<storageDir>/observations/<sessionId>.jsonl`.
+  - Added `src/contract.js`, `src/evidence.js`, `src/decision.js`, and `src/contract-store.js` (`<storageDir>/contracts/<sessionId>.json`) for grounded requirements, SHA-256 baseline/post-verify tamper detection, frozen `tools/result` + async `agent/turn-stopping` hooks, and 10-priority single-action `decide(snapshot)` settlement.
+  - Preserved `telemetry.json` (`version: 1`) and `telemetry.json.wal.jsonl` wire format untouched; updated `completedTurns` / `costPerCompletedTurn` labeling for accuracy.
+
 ## 0.8.6
 
 - **Inline `wait_agent` Deadlock Guard (`src/protocol.js`, `src/state-machine.js`, `src/host-wiring.js`)**: Blocked `wait_agent` during inline `executing` phase unless a real background subagent was spawned in that execution turn, and clarified inline handoff output (`YOU are now the Executor ... do NOT call wait_agent`) so lightweight Executors never hang waiting for a non-existent worker.

@@ -140,7 +140,7 @@ async function main() {
     assert.equal(controller.isSubagentSession(forkAgent), false)
 
     const caps = controller.getHostCapabilities()
-    assert.deepEqual(caps, { compaction: true, subagents: true, spawnProvider: true })
+    assert.deepEqual(caps, { compaction: true, subagents: true, spawnProvider: true, contractReady: true })
 
     // 1. Isolated handoff sends spec.prompt and keeps parent in planning
     const hRes = await controller.executeHandoff({

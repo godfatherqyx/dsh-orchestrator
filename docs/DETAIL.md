@@ -1,4 +1,4 @@
-# DSH-Orchestrator (v0.8.6)
+# DSH-Orchestrator (v0.9.0)
 
 DSH-Orchestrator brings **Planner ↔ Executor** (inline same-session routing plus optional **Isolated Worker** `spawn` sub-sessions via `ctx.subagents` with `maxDepth: 1` and optional dedicated **Reviewer**) and **quantified cost savings** to DeepSeek Harness (DSH), while preserving the prompt prefix / KV-cache.
 
@@ -16,7 +16,7 @@ DSH-Orchestrator brings **Planner ↔ Executor** (inline same-session routing pl
 - **Composer Pill**: click the **Orchestrator** chip in the chat input bar to configure Planner ↔ Executor ↔ optional Reviewer per session, or open the per-session Side Panel.
 - **Per-Session Right Sidebar Panel**: click the **Orchestrator** icon in the conversation top-right header (or open via the right sidebar `+` guide / composer popover) to monitor the active session's phase, toggle Direct Executor mode, hand back to Planner, and inspect its plan, verification evidence, cost breakdown, and timeline.
 - **Sidebar Control Center**: **Control Center**, **Impact**, **Sessions & Timeline**, **Models & Pricing** (including per-role × per-model token & cost breakdown tables).
-- **Slash commands**: `/orchestrator status | usage | on | off | mode <auto|inline|isolated> | stop-worker <workerId> | exec [once] | plan | pair <planner> <executor> [--custom] | planner <model> | executor <model> | fallback <model|off> | reviewer <model|planner|off> | set <role> <model> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | slim | brief | export [json|csv] | budget <usd|off> [plannerSteps] | failover <N|off> | approve <on|off> | handback | reset`.
+- **Slash commands**: `/orchestrator status | usage | on | off | mode <auto|inline|isolated> | stop-worker <workerId> | exec [once] | plan | pair <planner> <executor> [--custom] | planner <model> | executor <model> | fallback <model|off> | reviewer <model|planner|off> | set <role> <model> | models | review <N|off> | final-review <smart|always|off> | compact <120k|off> | slim | brief | export [json|csv] | budget <usd|off> [plannerSteps] | failover <N|off> | approve <on|off> | contract <off|record|on> | handback | reset`.
 - **Typert RPC methods (12)**: `getCatalog`, `getState`, `updateGlobal`, `updateSession`, `resetSession`, `forceHandback`, `getTelemetry`, `updatePricingOverride`, `stopWorker`, `compactSession`, `generateBrief`, `exportReport`.
 - Full configuration reference: [CONFIG.md](CONFIG.md). Boundaries and honest limitations: [LIMITATIONS.md](LIMITATIONS.md).
 
