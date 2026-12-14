@@ -1576,7 +1576,7 @@ export class OrchestratorController {
       const structured = callId ? rt.toolOutcomes.get(callId) : null
       if (callId) rt.toolOutcomes.delete(callId)
       const isErr = !unknown && parseShellFailureFromToolResult(event, structured)
-      this._trackContractToolResult(rt, callId, event, structured, repairCode, isErr)
+      const contractTrack = this._trackContractToolResult(rt, callId, event, structured, repairCode, isErr)
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
         const pending = rt.verifyPendingCalls.get(callId)
@@ -1701,7 +1701,8 @@ export class OrchestratorController {
         }
         return
       }
-      if (state?.phase === 'executing' && !unknown) {
+      const isForeignContractCall = Boolean(contractTrack?.activeContract && !contractTrack.belongsToActiveTask)
+      if (state?.phase === 'executing' && !unknown && !isForeignContractCall) {
         if (isErr) {
           rt.toolErrorsInTurn += 1
           rt.consecutiveToolErrors += 1
@@ -2667,7 +2668,7 @@ export class OrchestratorController {
   }
 
   _trackContractToolResult(rt, callId, event, structured, repairCode, isErr) {
-    if (!rt?.contractTracker || !rt?.contract) return
+    if (!rt?.contractTracker || !rt?.contract) return { activeContract: false, belongsToActiveTask: true }
     const ownerEntry = callId ? rt.contractCallOwners?.get(callId) : null
     const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
     if (callId) {
@@ -2680,7 +2681,7 @@ export class OrchestratorController {
       (ownerEntry && ownerEntry.taskId === activeTaskId && Number(ownerEntry.generation || 1) === activeGen)
       || (mapped && (!mapped.taskId || (mapped.taskId === activeTaskId && Number(mapped.generation || 1) === activeGen))),
     )
-    if (!belongsToActiveTask) return
+    if (!belongsToActiveTask) return { activeContract: true, belongsToActiveTask: false }
 
     const tracker = rt.contractTracker
     if (structured?.sandboxDenied) {
@@ -2703,7 +2704,7 @@ export class OrchestratorController {
       }
     }
 
-    if (!mapped) return
+    if (!mapped) return { activeContract: true, belongsToActiveTask: true }
     const evOut = event?.data?.output?.stdout
     const stdoutText = structured
       ? (structured.missingOutput ? '' : (structured.stdout || ''))
@@ -2763,12 +2764,13 @@ export class OrchestratorController {
     if (anyPassed && rt.workspaceRoot) {
       rt.contractLastVerifiedDigests = this._syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [])
     }
+    return { activeContract: true, belongsToActiveTask: true }
   }
 
   async _persistContractState(sessionId, rt, extra = {}) {
-    if (!this.contracts || !rt?.contract || !rt?.contractTracker) return
+    if (!this.contracts || !rt?.contract || !rt?.contractTracker) return true
     const summary = rt.contractTracker.summarize()
-    await this.contracts.saveSession(sessionId, {
+    return this.contracts.saveSession(sessionId, {
       taskId: rt.contract.taskId,
       generation: rt.contract.generation,
       contractRev: rt.contract.contractRev,
@@ -3030,16 +3032,42 @@ export class OrchestratorController {
       }
       return true
     }
-    const rollbackPreemptedDispatch = async (actionIdToAbort) => {
+    const rollbackPreemptedDispatch = async (actionIdToAbort, { reason = 'handback_preempted', preempted = true } = {}) => {
       if (this.contracts && actionIdToAbort) {
-        await this.contracts.abortUnstartedAction(sessionId, {
+        const aborted = await this.contracts.abortUnstartedAction(sessionId, {
           taskId: preDispatch.taskId,
           generation: preDispatch.generation,
           actionId: actionIdToAbort,
           remainingActions: preDispatch.remainingActions,
           dedupedFailures: preDispatch.dedupedFailures,
-          reason: 'handback_preempted',
+          reason,
         })
+        if (!aborted?.ok) {
+          const committed = await this.contracts.readCommitted(sessionId).catch(() => this.contracts.getCached(sessionId))
+          if (committed) {
+            rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(committed.remainingActions || {}) }
+            rt.contractDedupedFailures = Array.isArray(committed.dedupedFailures) ? [...committed.dedupedFailures] : []
+            rt.contractPendingActionId = committed.pendingActionId || null
+            if (!committed.pendingActionId || rt.contractPendingAction?.actionId !== committed.pendingActionId) {
+              rt.contractPendingAction = null
+            }
+          }
+          this.store.pushHistory(sessionId, {
+            type: 'contract_abort_failed',
+            summary: `Failed to roll back unstarted contract action ${actionIdToAbort}; run /orchestrator contract reconcile`,
+            reason: aborted?.error || 'abort_failed',
+          })
+          if (!preempted) {
+            this._finalizeTurn(state, rt)
+            state.phase = 'planning'
+            state.executorStepsSinceReview = 0
+            rt.plannerSelfExecuting = false
+            state.updatedAt = Date.now()
+            this._trySelectModel(agent, effective.planner)
+          }
+          this.store.scheduleSave()
+          return false
+        }
       }
       if (actionIdToAbort && rt.contractPendingActionId === actionIdToAbort) {
         rt.contractPendingActionId = null
@@ -3047,7 +3075,41 @@ export class OrchestratorController {
       }
       rt.contractQuotas = { ...preDispatch.remainingActions }
       rt.contractDedupedFailures = [...preDispatch.dedupedFailures]
+      if (!preempted) {
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        rt.plannerSelfExecuting = false
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+      }
       return false
+    }
+
+    const commitAndCheckDispatch = async (patch, prevWave = null) => {
+      let persisted = false
+      let persistErr = null
+      try {
+        const saved = await this._persistContractState(sessionId, rt, patch)
+        persisted = saved !== false
+      } catch (err) {
+        persistErr = err
+        persisted = false
+      }
+      const stillValid = isDispatchStillValid()
+      if (!stillValid || !persisted) {
+        if (prevWave !== null) rt.contractWave = prevWave
+        const preempted = !stillValid
+        const reason = preempted
+          ? (persistErr ? 'handback_preempted_after_persist_failed' : 'handback_preempted')
+          : 'dispatch_persist_failed'
+        return {
+          ok: false,
+          result: await rollbackPreemptedDispatch(pendingActionId, { reason, preempted }),
+        }
+      }
+      return { ok: true }
     }
 
     let pendingActionId = null
@@ -3067,7 +3129,7 @@ export class OrchestratorController {
           verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
           riskIds: [...decision.reasonCodes, beg.error || 'ledger_begin_failed'],
           outcome: 'pause',
-        })
+        }).catch(() => false)
         this._finalizeTurn(state, rt)
         state.phase = 'planning'
         state.executorStepsSinceReview = 0
@@ -3077,7 +3139,7 @@ export class OrchestratorController {
         return false
       }
       if (!isDispatchStillValid()) {
-        return rollbackPreemptedDispatch(actionId)
+        return rollbackPreemptedDispatch(actionId, { reason: 'handback_preempted', preempted: true })
       }
       if (beg.record?.remainingActions) {
         rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...beg.record.remainingActions }
@@ -3112,11 +3174,11 @@ export class OrchestratorController {
         targetChecks.push(tracker.regression)
       }
       const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
-      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) })
-      if (!isDispatchStillValid()) {
-        rt.contractWave = prevWave
-        return rollbackPreemptedDispatch(pendingActionId)
-      }
+      const committed = await commitAndCheckDispatch(
+        { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) },
+        prevWave,
+      )
+      if (!committed.ok) return committed.result
       rt.contractTransientInfraError = false
       agent.steer(this._freezeContractNotice(`[orchestrator: contract infra_recover] Retry check(s) after transient infrastructure error (keep same owner=${contract.owner}):\n${cmdLines}`))
       return true
@@ -3131,20 +3193,21 @@ export class OrchestratorController {
       }
       const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
       const verb = decision.action === 'executor_supplement_checks' ? 'Supplement missing/stale verification check(s)' : 'Fix failing check(s) and re-run'
-      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) })
-      if (!isDispatchStillValid()) {
-        rt.contractWave = prevWave
-        return rollbackPreemptedDispatch(pendingActionId)
-      }
+      const committed = await commitAndCheckDispatch(
+        { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) },
+        prevWave,
+      )
+      if (!committed.ok) return committed.result
       agent.steer?.(this._freezeContractNotice(`[orchestrator: contract ${decision.action}] ${verb} (keep same owner=${contract.owner}, do NOT handback unless blocked):\n${cmdLines}`))
       return true
     }
 
     if (decision.action === 'planner_adjudicate') {
-      await this._persistContractState(sessionId, rt, { workStatus: 'waiting', verificationStatus: 'failed', ...(pendingActionId ? { pendingActionId } : {}) })
-      if (!isDispatchStillValid()) {
-        return rollbackPreemptedDispatch(pendingActionId)
-      }
+      const committed = await commitAndCheckDispatch(
+        { workStatus: 'waiting', verificationStatus: 'failed', ...(pendingActionId ? { pendingActionId } : {}) },
+        null,
+      )
+      if (!committed.ok) return committed.result
       this._trySelectModel(agent, effective.planner)
       state.phase = 'planning'
       rt.plannerSelfExecuting = false
@@ -3285,12 +3348,29 @@ export class OrchestratorController {
     if (!ledger) {
       return { ok: false, error: 'No contract ledger exists for this session.' }
     }
-    const alreadySettled = Array.isArray(ledger.settledActionIds) && ledger.settledActionIds.includes(actionId)
+    const settledList = Array.isArray(ledger.settledActions) ? ledger.settledActions : []
+    const hasExactSettled = settledList.some(
+      (r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation),
+    )
+    const hasAnySettledForAction = settledList.some((r) => r && r.actionId === actionId)
+    const legacySettledMatch = !hasAnySettledForAction
+      && Array.isArray(ledger.settledActionIds)
+      && ledger.settledActionIds.includes(actionId)
+      && ledger.taskId === taskId
+      && Number(ledger.generation || 1) === Number(generation)
+    const alreadySettled = hasExactSettled || legacySettledMatch
+    const settledIdentityMismatch = !alreadySettled && (
+      hasAnySettledForAction
+      || (Array.isArray(ledger.settledActionIds) && ledger.settledActionIds.includes(actionId))
+    )
     const alreadyAbandoned = Array.isArray(ledger.reconciledActions)
       && ledger.reconciledActions.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation) && r.resolution === 'abandoned_unverified')
     if (ledger.pendingActionId !== actionId) {
       if (mode === 'settle' && alreadySettled) {
         return { ok: true, idempotent: true, mode, record: ledger }
+      }
+      if (mode === 'settle' && settledIdentityMismatch) {
+        return { ok: false, error: 'Reconcile target mismatch (taskId/generation does not match settled action identity).' }
       }
       if (mode === 'abandon' && alreadyAbandoned) {
         return { ok: true, idempotent: true, mode, record: ledger }
@@ -3330,7 +3410,7 @@ export class OrchestratorController {
       if (!info.hasMatchingTerminalEvidence) {
         return { ok: false, error: 'No matching terminal evidence for pending action; cannot settle (use --abandon after verifying side effects).' }
       }
-      const res = await this.contracts.settleAction(sessionId, actionId)
+      const res = await this.contracts.settleAction(sessionId, actionId, {}, { taskId, generation })
       if (!res?.ok) return { ok: false, error: res?.error || 'settle_failed' }
       if (rt.contractPendingActionId === actionId) {
         rt.contractPendingActionId = null
@@ -3467,7 +3547,49 @@ export class OrchestratorController {
       return { ok: false, action: 'submit', error: `Contract submit rejected (ineligible: ${elig.reasons.join(', ')}).` }
     }
 
+    const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
+    const submitToken = {
+      state,
+      phase: state.phase,
+      turnSeq: rt.userTurnSeq || 0,
+      configGen: rt.configGen || 0,
+      requireUserApproval: Boolean(effective.requireUserApproval),
+      plannerKey: routeKey(effective.planner),
+      executorKey: routeKey(effective.executor),
+    }
+    const validateSubmitContext = (targetOwner = null) => {
+      const curEffective = this.store.getEffective(sessionId)
+      const curState = this.store.getSession(sessionId)
+      if (
+        exec?.signal?.aborted
+        || !this.isReady(curEffective)
+        || (curEffective.contractMode || 'off') !== 'on'
+        || (curEffective.executionMode || 'auto') !== 'auto'
+        || Boolean(curEffective.requireUserApproval) !== submitToken.requireUserApproval
+        || !curState
+        || curState !== submitToken.state
+        || curState.phase !== submitToken.phase
+        || (rt.userTurnSeq || 0) !== submitToken.turnSeq
+        || (rt.configGen || 0) !== submitToken.configGen
+        || routeKey(curEffective.planner) !== submitToken.plannerKey
+        || routeKey(curEffective.executor) !== submitToken.executorKey
+      ) {
+        return { ok: false }
+      }
+      if (targetOwner !== null) {
+        const routeToCheck = targetOwner === 'self' ? curEffective.planner : curEffective.executor
+        if (!validateRouteAvailable(this.llm, routeToCheck).ok) {
+          return { ok: false }
+        }
+      }
+      return { ok: true, effective: curEffective, state: curState }
+    }
+
     const persistedLedger = this.contracts ? await this.contracts.readCommitted(sessionId) : null
+    if (!validateSubmitContext().ok) {
+      if (effective.requireUserApproval) rt.contractApprovalInvalid = true
+      return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
+    }
     if (persistedLedger?._newerVersion || this.contracts?.isReadOnlyProtected(sessionId)) {
       return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
     }
@@ -3521,16 +3643,6 @@ export class OrchestratorController {
     }
 
     this._captureWorkspaceRoot(sessionId, agent)
-    const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
-    const approvalToken = {
-      state,
-      phase: state.phase,
-      turnSeq: rt.userTurnSeq || 0,
-      configGen: rt.configGen || 0,
-      contractRev: val.contract.contractRev,
-      plannerKey: routeKey(effective.planner),
-      executorKey: routeKey(effective.executor),
-    }
 
     if (effective.requireUserApproval) {
       const userQuestions = this.getUserQuestions()
@@ -3566,21 +3678,7 @@ export class OrchestratorController {
       if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
         return { ok: false, action: 'submit', error: 'User chose to keep planning.' }
       }
-      const curEffective = this.store.getEffective(sessionId)
-      const curState = this.store.getSession(sessionId)
-      if (
-        exec?.signal?.aborted
-        || !this.isReady(curEffective)
-        || (curEffective.contractMode || 'off') !== 'on'
-        || (curEffective.executionMode || 'auto') !== 'auto'
-        || !curState
-        || curState !== approvalToken.state
-        || curState.phase !== approvalToken.phase
-        || (rt.userTurnSeq || 0) !== approvalToken.turnSeq
-        || (rt.configGen || 0) !== approvalToken.configGen
-        || routeKey(curEffective.planner) !== approvalToken.plannerKey
-        || routeKey(curEffective.executor) !== approvalToken.executorKey
-      ) {
+      if (!validateSubmitContext(owner).ok) {
         rt.contractApprovalInvalid = true
         return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
       }
@@ -3596,23 +3694,38 @@ export class OrchestratorController {
       }
     }
 
-    if (owner !== 'self') {
-      const selRes = this._trySelectModel(agent, effective.executor)
-      if (!selRes.ok) {
-        return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
-      }
+    const baselineDigests = rt.workspaceRoot
+      ? (await computeSafeInputDigests(rt.workspaceRoot, val.contract.writeTargets)).digests
+      : {}
+
+    let latestCtx = validateSubmitContext(owner)
+    if (!latestCtx.ok) {
+      if (effective.requireUserApproval) rt.contractApprovalInvalid = true
+      return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
     }
 
     let settledAdjRecord = null
     if (pendingAdjudicateId && this.contracts) {
       const settledAdj = await this.contracts.settleAction(sessionId, pendingAdjudicateId)
       if (!settledAdj?.ok) {
-        if (owner !== 'self') this._trySelectModel(agent, effective.planner)
         return { ok: false, action: 'submit', error: `Failed to settle adjudication action (${settledAdj?.error || 'settle_failed'}).` }
       }
       settledAdjRecord = settledAdj.record || null
       rt.contractPendingActionId = null
       rt.contractPendingAction = null
+      latestCtx = validateSubmitContext(owner)
+      if (!latestCtx.ok) {
+        if (effective.requireUserApproval) rt.contractApprovalInvalid = true
+        return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
+      }
+    }
+
+    const activeEffective = latestCtx.effective
+    if (owner !== 'self') {
+      const selRes = this._trySelectModel(agent, activeEffective.executor)
+      if (!selRes.ok) {
+        return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
+      }
     }
 
     const prevContract = rt.contract
@@ -3641,9 +3754,7 @@ export class OrchestratorController {
       rt.contractCallOwners?.clear()
     }
     rt.contractLatestReview = null
-    rt.contractBaselineDigests = rt.workspaceRoot
-      ? (await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)).digests
-      : {}
+    rt.contractBaselineDigests = baselineDigests
     rt.contractLastVerifiedDigests = null
     rt.targetFiles = contract.writeTargets.slice()
     rt.modifiedFiles.clear()

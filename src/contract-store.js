@@ -89,6 +89,9 @@ export class ContractStore {
       settledActionIds: record.settledActionIds !== undefined
         ? (Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [])
         : (Array.isArray(existing?.settledActionIds) ? existing.settledActionIds.slice(-32) : []),
+      settledActions: record.settledActions !== undefined
+        ? (Array.isArray(record.settledActions) ? record.settledActions.slice(-32) : [])
+        : (Array.isArray(existing?.settledActions) ? existing.settledActions.slice(-32) : []),
       reconciledActions: record.reconciledActions !== undefined
         ? (Array.isArray(record.reconciledActions) ? record.reconciledActions.slice(-16) : [])
         : (Array.isArray(existing?.reconciledActions) ? existing.reconciledActions.slice(-16) : []),
@@ -203,10 +206,33 @@ export class ContractStore {
     })
   }
 
+  _matchesSettledIdentity(record, actionId, expected = null) {
+    const settledEntries = Array.isArray(record?.settledActions) ? record.settledActions : []
+    if (expected && expected.taskId !== undefined && expected.generation !== undefined) {
+      if (settledEntries.some((r) => r && r.actionId === actionId && r.taskId === expected.taskId && Number(r.generation || 1) === Number(expected.generation))) {
+        return { matched: true, mismatch: false }
+      }
+      if (settledEntries.some((r) => r && r.actionId === actionId)) {
+        return { matched: false, mismatch: true }
+      }
+      if (Array.isArray(record?.settledActionIds) && record.settledActionIds.includes(actionId)) {
+        if (record.taskId === expected.taskId && Number(record.generation || 1) === Number(expected.generation)) {
+          return { matched: true, mismatch: false }
+        }
+        return { matched: false, mismatch: true }
+      }
+      return { matched: false, mismatch: false }
+    }
+    return {
+      matched: Array.isArray(record?.settledActionIds) && record.settledActionIds.includes(actionId),
+      mismatch: false,
+    }
+  }
+
   /**
    * Idempotently settle an action by `actionId`.
    */
-  async settleAction(sessionId, actionId, patch = {}) {
+  async settleAction(sessionId, actionId, patch = {}, expected = null) {
     const file = this._fileFor(sessionId)
     if (!file || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable' }
     return this._enqueue(sessionId, async () => {
@@ -216,25 +242,48 @@ export class ContractStore {
         return { ok: false, error: 'ledger_unavailable' }
       }
       const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
+      const hasExpected = Boolean(expected && expected.taskId !== undefined && expected.generation !== undefined)
       if (
-        existingReconciled.some((r) => r && r.actionId === actionId && r.resolution === 'abandoned_unverified')
+        existingReconciled.some((r) => (
+          r
+          && r.actionId === actionId
+          && r.resolution === 'abandoned_unverified'
+          && (!hasExpected || (r.taskId === expected.taskId && Number(r.generation || 1) === Number(expected.generation)))
+        ))
         && current.pendingActionId !== actionId
       ) {
         return { ok: false, conflict: true, error: `action_already_abandoned:${actionId}`, record: current }
       }
       const settled = new Set(current.settledActionIds || [])
-      if (settled.has(actionId) && current.pendingActionId !== actionId) {
-        return { ok: true, idempotent: true, record: current }
+      const settledMatch = this._matchesSettledIdentity(current, actionId, expected)
+      if (current.pendingActionId !== actionId) {
+        if (settledMatch.matched) {
+          return { ok: true, idempotent: true, record: current }
+        }
+        if (settledMatch.mismatch) {
+          return { ok: false, error: 'reconcile_mismatch' }
+        }
       }
       if (!current.pendingActionId || current.pendingActionId !== actionId) {
         return { ok: false, error: `pending_action_mismatch:${current.pendingActionId || 'none'}` }
       }
+      if (hasExpected && (current.taskId !== expected.taskId || Number(current.generation || 1) !== Number(expected.generation))) {
+        return { ok: false, error: 'reconcile_mismatch' }
+      }
       settled.add(actionId)
+      const prevSettledActions = Array.isArray(current.settledActions) ? current.settledActions : []
+      const curGen = Number(current.generation || 1)
+      const nextSettledActions = prevSettledActions.some(
+        (r) => r && r.actionId === actionId && r.taskId === current.taskId && Number(r.generation || 1) === curGen,
+      )
+        ? prevSettledActions
+        : [...prevSettledActions, { actionId, taskId: current.taskId, generation: curGen, at: Date.now() }]
       const next = {
         ...current,
         ...patch,
         pendingActionId: null,
         settledActionIds: [...settled],
+        settledActions: nextSettledActions,
       }
       try {
         const committed = await this._commitUnlocked(sessionId, file, current, next)
@@ -267,8 +316,8 @@ export class ContractStore {
       ) {
         return { ok: true, idempotent: true, record: current }
       }
-      const settled = new Set(current.settledActionIds || [])
-      if (settled.has(actionId) && current.pendingActionId !== actionId) {
+      const settledCheck = this._matchesSettledIdentity(current, actionId, { taskId, generation })
+      if (settledCheck.matched && current.pendingActionId !== actionId) {
         return { ok: false, conflict: true, error: `action_already_settled:${actionId}`, record: current }
       }
       if (

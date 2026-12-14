@@ -756,3 +756,417 @@ test('Finding #4: opposite reconcile decision (--settle after --abandon, or --ab
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('0af2d29 #1: contract off during post-approval readCommitted window and approve on during initial readCommitted reject old submit before model switch', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-hold25-1-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on', highContext: false })
+    await h.init()
+    h.store.updateGlobal({ requireUserApproval: true })
+    h.controller.getUserQuestions = () => ({
+      ask: async ({ questions }) => ({
+        answers: [{ id: questions[0].id, selected: [questions[0].options[0].label] }],
+      }),
+    })
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Modify a.js' }] }, 1)
+
+    let releaseReadCommitted = null
+    let readCount = 0
+    const origReadCommitted = h.contracts.readCommitted.bind(h.contracts)
+    h.contracts.readCommitted = async (sid) => {
+      readCount += 1
+      const res = await origReadCommitted(sid)
+      if (readCount === 2) {
+        await new Promise((resolve) => { releaseReadCommitted = resolve })
+      }
+      return res
+    }
+
+    const submitPromise = h.controller.executeContract({
+      action: 'submit',
+      summary: 'Modify a.js with post-approval contract off',
+      plan: '1. Edit a.js and run check',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-1', quote: 'Modify a.js', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+
+    while (!releaseReadCommitted) await new Promise((r) => setTimeout(r, 5))
+    const offRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'contract off',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(offRes.kind, 'success')
+    assert.equal(h.store.getEffective(h.agent.id).contractMode, 'off')
+    releaseReadCommitted()
+
+    const submitRes = await submitPromise
+    assert.equal(submitRes.ok, false)
+    assert.match(submitRes.error, /invalidated/i)
+    assert.equal(h.agent.model.current().model, PLANNER.model)
+    const st = h.store.getSession(h.agent.id)
+    assert.equal(st.phase, 'planning')
+    assert.equal(st.totalHandoffs, 0)
+
+    // Also verify #27: approve on during initial readCommitted (without configGen bump) invalidates approval-free submit
+    await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'contract on',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    h.store.updateGlobal({ requireUserApproval: false })
+    let releaseFirstRead = null
+    readCount = 0
+    h.contracts.readCommitted = async (sid) => {
+      readCount += 1
+      const res = await origReadCommitted(sid)
+      if (readCount === 1) {
+        await new Promise((resolve) => { releaseFirstRead = resolve })
+      }
+      return res
+    }
+    const submitPromise2 = h.controller.executeContract({
+      action: 'submit',
+      summary: 'Modify a.js while approve on flips during first readCommitted',
+      plan: '1. Edit a.js and run check',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-2', quote: 'Modify a.js', expect: 'passes', checks: ['chk-2'] }],
+      checks: [{ id: 'chk-2', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    while (!releaseFirstRead) await new Promise((r) => setTimeout(r, 5))
+    const appRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'approve on',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(appRes.kind, 'success')
+    assert.equal(h.store.getEffective(h.agent.id).requireUserApproval, true)
+    releaseFirstRead()
+    const submitRes2 = await submitPromise2
+    assert.equal(submitRes2.ok, false)
+    assert.match(submitRes2.error, /invalidated/i)
+    assert.equal(h.agent.model.current().model, PLANNER.model)
+    assert.equal(h.store.getSession(h.agent.id).totalHandoffs, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('0af2d29 #2a: second _atomicWrite EIO after handback preemption cleanly rolls back without throwing or steering', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-hold25-2a-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Modify a.js' }] }, 1)
+
+    const sub = await h.controller.executeContract({
+      action: 'submit',
+      summary: 'Test second write EIO after handback',
+      plan: '1. Edit a.js and run check',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-1', quote: 'Modify a.js', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(sub.ok, true)
+
+    h.emitBash('call-fail-1', 'node -e "process.exit(0)"', 1, 'fail')
+
+    let pendingWriteCount = 0
+    let releaseSecondWrite = null
+    const origAtomicWrite = h.contracts._atomicWrite.bind(h.contracts)
+    h.contracts._atomicWrite = async (file, content) => {
+      const parsed = JSON.parse(content)
+      if (parsed.pendingActionId) {
+        pendingWriteCount += 1
+        if (pendingWriteCount === 2) {
+          await new Promise((resolve) => { releaseSecondWrite = resolve })
+          const err = new Error('Simulated second-write EIO')
+          err.code = 'EIO'
+          throw err
+        }
+      }
+      return origAtomicWrite(file, content)
+    }
+
+    const turnPromise = h.agent.ctx.emitTurnStopping({ agent: h.agent })
+    while (!releaseSecondWrite) await new Promise((r) => setTimeout(r, 5))
+
+    const hbRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'handback',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(hbRes.kind, 'success')
+    releaseSecondWrite()
+
+    const keptRunning = await turnPromise
+    assert.equal(keptRunning, false)
+    assert.equal(h.agent.steered.length, 0)
+
+    const ledger = await h.contracts.readCommitted(h.agent.id)
+    assert.equal(ledger.workStatus, 'paused')
+    assert.equal(ledger.pendingActionId, null)
+    assert.equal(ledger.remainingActions.localFix, 1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('0af2d29 #2b: abortUnstartedAction EIO during preemption preserves disk pendingActionId & deducted quota without faking recovery', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-hold25-2b-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Modify a.js' }] }, 1)
+
+    const sub = await h.controller.executeContract({
+      action: 'submit',
+      summary: 'Test abortUnstartedAction EIO',
+      plan: '1. Edit a.js and run check',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-1', quote: 'Modify a.js', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(sub.ok, true)
+
+    h.emitBash('call-fail-1', 'node -e "process.exit(0)"', 1, 'fail')
+
+    let pendingWriteCount = 0
+    let failAbortWrite = false
+    let releaseSecondWrite = null
+    const origAtomicWrite = h.contracts._atomicWrite.bind(h.contracts)
+    h.contracts._atomicWrite = async (file, content) => {
+      const parsed = JSON.parse(content)
+      if (parsed.pendingActionId) {
+        pendingWriteCount += 1
+        if (pendingWriteCount === 2) {
+          await new Promise((resolve) => { releaseSecondWrite = resolve })
+          failAbortWrite = true
+          const err = new Error('Simulated second-write EIO')
+          err.code = 'EIO'
+          throw err
+        }
+      } else if (failAbortWrite) {
+        failAbortWrite = false
+        const err = new Error('Simulated abortUnstartedAction EIO')
+        err.code = 'EIO'
+        throw err
+      }
+      return origAtomicWrite(file, content)
+    }
+
+    const turnPromise = h.agent.ctx.emitTurnStopping({ agent: h.agent })
+    while (!releaseSecondWrite) await new Promise((r) => setTimeout(r, 5))
+
+    const hbRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'handback',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(hbRes.kind, 'success')
+    releaseSecondWrite()
+
+    const keptRunning = await turnPromise
+    assert.equal(keptRunning, false)
+    assert.equal(h.agent.steered.length, 0)
+
+    const rt = h.controller._runtimeFor(h.agent.id)
+    const ledger = await h.contracts.readCommitted(h.agent.id)
+    assert.ok(ledger.pendingActionId)
+    assert.equal(rt.contractPendingActionId, ledger.pendingActionId)
+    assert.equal(rt.contractQuotas.localFix, 0)
+    assert.equal(ledger.remainingActions.localFix, 0)
+    const hist = h.store.getSession(h.agent.id).history
+    assert.ok(hist.some((entry) => entry.type === 'contract_abort_failed'))
+
+    const blockedSubmit = await h.controller.executeContract({
+      action: 'submit',
+      summary: 'Blocked while pendingActionId persists',
+      plan: '1. Edit a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-2', quote: 'Edit a.js', expect: 'passes', checks: ['chk-2'] }],
+      checks: [{ id: 'chk-2', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(blockedSubmit.ok, false)
+    assert.match(blockedSubmit.error, /Unresolved pending contract action/i)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('0af2d29 #3: failover 1 ignores stale foreign double-stage denial while preserving current-task non-check errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-hold25-3-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Task 1' }] }, 1)
+
+    const sub1 = await h.controller.executeContract({
+      action: 'submit',
+      taskId: 'task-old',
+      summary: 'Old task',
+      plan: '1. Edit a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-1', quote: 'Task 1', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(sub1.ok, true)
+
+    h.emitBash('old-call-1', 'node -e "process.exit(0)"', 1, 'fail')
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent })
+    await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'handback',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    const l1 = await h.contracts.readCommitted(h.agent.id)
+    const ab = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --abandon --task "${l1.taskId}" --gen ${l1.generation} --action "${l1.pendingActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(ab.kind, 'success')
+
+    const fo = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'failover 1',
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(fo.kind, 'success')
+    assert.equal(h.store.getEffective(h.agent.id).failoverConsecutiveErrors, 1)
+
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Task 2' }] }, 2)
+    const sub2 = await h.controller.executeContract({
+      action: 'submit',
+      taskId: 'task-new',
+      summary: 'New task',
+      plan: '1. Edit a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-2', quote: 'Task 2', expect: 'passes', checks: ['chk-2'] }],
+      checks: [{ id: 'chk-2', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(sub2.ok, true)
+    assert.equal(h.agent.model.current().model, EXECUTOR.model)
+
+    // Inject double-stage old-task permission denial without a new tool/call
+    h.emitHost('tools/result', { agent: h.agent, callId: 'old-call-late' }, {
+      output: { kind: 'foreground', cwd: dir, exitCode: 1, stdout: { text: '', truncated: false }, stderr: { text: 'permission denied', truncated: false } },
+      isError: true,
+    })
+    h.emitHost('session/event', h.agent.session, {
+      type: 'tool/result',
+      data: { callId: 'old-call-late', isError: true, error: 'permission denied' },
+    })
+
+    const stAfterLate = h.store.getSession(h.agent.id)
+    const rt = h.controller._runtimeFor(h.agent.id)
+    assert.equal(stAfterLate.phase, 'executing')
+    assert.equal(h.agent.model.current().model, EXECUTOR.model)
+    assert.equal(stAfterLate.autoFailoverCount || 0, 0)
+    assert.equal(rt.consecutiveToolErrors, 0)
+    assert.equal(rt.contractPermissionDenied, false)
+
+    // Control: real current-task non-check tool failure STILL triggers error_failover under failover 1
+    h.emitHost('session/event', h.agent.session, {
+      type: 'tool/call',
+      data: { callId: 'new-noncheck-1', name: 'bash', arguments: JSON.stringify({ command: 'ls /nonexistent_xyz' }) },
+    })
+    h.emitHost('tools/result', { agent: h.agent, callId: 'new-noncheck-1' }, {
+      output: { kind: 'foreground', cwd: dir, exitCode: 2, stdout: { text: '', truncated: false }, stderr: { text: 'No such file', truncated: false } },
+      isError: true,
+    })
+    h.emitHost('session/event', h.agent.session, {
+      type: 'tool/result',
+      data: { callId: 'new-noncheck-1', isError: true, error: 'No such file' },
+    })
+    const stAfterReal = h.store.getSession(h.agent.id)
+    assert.equal(stAfterReal.phase, 'planning')
+    assert.equal(stAfterReal.autoFailoverCount, 1)
+    assert.equal(h.agent.model.current().model, PLANNER.model)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('0af2d29 #4: --settle replay verifies full (taskId, generation, actionId) triple after natural settle', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-hold25-4-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+
+    const sub = await h.controller.executeContract({
+      action: 'submit',
+      taskId: 'task-triple',
+      summary: 'Test settled triple verification',
+      plan: '1. Edit a.js and pass check',
+      writeTargets: ['a.js'],
+      items: [{ id: 'it-1', quote: 'Fix a.js', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h.agent })
+    assert.equal(sub.ok, true)
+
+    h.emitBash('call-fail-1', 'node -e "process.exit(0)"', 1, 'fail')
+    assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), true)
+    const pendingLedger = await h.contracts.readCommitted(h.agent.id)
+    const settledActionId = pendingLedger.pendingActionId
+    assert.ok(settledActionId)
+
+    // Natural fix passes check and settles P
+    h.emitBash('call-pass-2', 'node -e "process.exit(0)"', 0, 'pass')
+    assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), false)
+    const settledLedger = await h.contracts.readCommitted(h.agent.id)
+    assert.equal(settledLedger.pendingActionId, null)
+    assert.ok(settledLedger.settledActionIds.includes(settledActionId))
+
+    const exactReplay = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --settle --task "${settledLedger.taskId}" --gen ${settledLedger.generation} --action "${settledActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(exactReplay.kind, 'success')
+    assert.match(exactReplay.text, /already reconciled|settle/i)
+
+    const wrongTask = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --settle --task "wrong-task" --gen ${settledLedger.generation} --action "${settledActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(wrongTask.kind, 'error')
+    assert.match(wrongTask.text, /mismatch/i)
+
+    const wrongGen = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --settle --task "${settledLedger.taskId}" --gen ${Number(settledLedger.generation || 1) + 9} --action "${settledActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(wrongGen.kind, 'error')
+    assert.match(wrongGen.text, /mismatch/i)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
