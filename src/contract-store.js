@@ -40,9 +40,14 @@ export class ContractStore {
     return this._newerVersionSessions.has(sessionId) || this._corruptSessions.has(sessionId)
   }
 
-  async loadSession(sessionId) {
+  async _readCommittedUnlocked(sessionId) {
     const file = this._fileFor(sessionId)
-    if (!file) return null
+    if (!file || this.isReadOnlyProtected(sessionId)) {
+      return { protected: true, record: null }
+    }
+    if (this._cache.has(sessionId)) {
+      return { protected: false, record: this._cache.get(sessionId) }
+    }
     try {
       const raw = await readFile(file, 'utf8')
       const parsed = JSON.parse(raw)
@@ -51,18 +56,65 @@ export class ContractStore {
       if (ver > CONTRACT_LEDGER_SCHEMA_VERSION) {
         this._newerVersionSessions.add(sessionId)
         this.logger?.warn?.(`[dsh-orchestrator] Contract ledger for ${sessionId} has newer schemaVersion ${ver}; refusing overwrite.`)
-        return { ...parsed, _newerVersion: true }
+        return { protected: true, record: { ...parsed, _newerVersion: true } }
       }
       this._cache.set(sessionId, parsed)
-      return parsed
+      return { protected: false, record: parsed }
     } catch (err) {
-      if (err && err.code === 'ENOENT') return null
+      if (err && err.code === 'ENOENT') return { protected: false, record: null }
       this._corruptSessions.add(sessionId)
       const backup = `${file}.corrupt-${Date.now()}`
       try { await rename(file, backup) } catch { /* ignore */ }
       this.logger?.warn?.(`[dsh-orchestrator] Corrupt contract ledger for ${sessionId} backed up to ${backup}`)
-      return null
+      return { protected: true, record: null }
     }
+  }
+
+  async _commitUnlocked(sessionId, file, existing, record) {
+    const payload = {
+      schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,
+      taskId: record.taskId,
+      generation: record.generation || 1,
+      contractRev: record.contractRev || 1,
+      workRev: record.workRev || 0,
+      owner: record.owner || 'inline',
+      workStatus: record.workStatus || 'running',
+      verificationStatus: record.verificationStatus || 'pending',
+      items: Array.isArray(record.items) ? record.items : [],
+      checks: Array.isArray(record.checks) ? record.checks : [],
+      riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
+      remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
+      dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
+      pendingActionId: record.pendingActionId !== undefined ? (record.pendingActionId || null) : (existing?.pendingActionId ?? null),
+      settledActionIds: record.settledActionIds !== undefined
+        ? (Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [])
+        : (Array.isArray(existing?.settledActionIds) ? existing.settledActionIds.slice(-32) : []),
+      reconciledActions: record.reconciledActions !== undefined
+        ? (Array.isArray(record.reconciledActions) ? record.reconciledActions.slice(-16) : [])
+        : (Array.isArray(existing?.reconciledActions) ? existing.reconciledActions.slice(-16) : []),
+      archivedTasks: record.archivedTasks !== undefined
+        ? (Array.isArray(record.archivedTasks) ? record.archivedTasks.slice(-8) : [])
+        : (Array.isArray(existing?.archivedTasks) ? existing.archivedTasks.slice(-8) : []),
+      outcome: record.outcome || null,
+      updatedAt: Date.now(),
+    }
+    await this._atomicWrite(file, JSON.stringify(payload, null, 2))
+    this._cache.set(sessionId, payload)
+    return payload
+  }
+
+  async loadSession(sessionId) {
+    return this._enqueue(sessionId, async () => {
+      const res = await this._readCommittedUnlocked(sessionId)
+      return res.record
+    })
+  }
+
+  async readCommitted(sessionId) {
+    return this._enqueue(sessionId, async () => {
+      const res = await this._readCommittedUnlocked(sessionId)
+      return res.record
+    })
   }
 
   loadSessionSync(sessionId) {
@@ -103,53 +155,11 @@ export class ContractStore {
   saveSession(sessionId, record) {
     const file = this._fileFor(sessionId)
     if (!file || this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
-    if (!this._cache.has(sessionId)) {
-      this.loadSessionSync(sessionId)
-      if (this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
-    }
-    const existing = this._cache.get(sessionId)
-    const payload = {
-      schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,
-      taskId: record.taskId,
-      generation: record.generation || 1,
-      contractRev: record.contractRev || 1,
-      workRev: record.workRev || 0,
-      owner: record.owner || 'inline',
-      workStatus: record.workStatus || 'running',
-      verificationStatus: record.verificationStatus || 'pending',
-      items: Array.isArray(record.items) ? record.items : [],
-      checks: Array.isArray(record.checks) ? record.checks : [],
-      riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
-      remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
-      dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
-      pendingActionId: record.pendingActionId !== undefined ? (record.pendingActionId || null) : (existing?.pendingActionId ?? null),
-      settledActionIds: record.settledActionIds !== undefined
-        ? (Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [])
-        : (Array.isArray(existing?.settledActionIds) ? existing.settledActionIds.slice(-32) : []),
-      reconciledActions: record.reconciledActions !== undefined
-        ? (Array.isArray(record.reconciledActions) ? record.reconciledActions.slice(-16) : [])
-        : (Array.isArray(existing?.reconciledActions) ? existing.reconciledActions.slice(-16) : []),
-      archivedTasks: record.archivedTasks !== undefined
-        ? (Array.isArray(record.archivedTasks) ? record.archivedTasks.slice(-8) : [])
-        : (Array.isArray(existing?.archivedTasks) ? existing.archivedTasks.slice(-8) : []),
-      outcome: record.outcome || null,
-      updatedAt: Date.now(),
-    }
-    this._cache.set(sessionId, payload)
     return this._enqueue(sessionId, async () => {
-      if (this.isReadOnlyProtected(sessionId)) {
-        if (existing) this._cache.set(sessionId, existing)
-        else this._cache.delete(sessionId)
-        return false
-      }
-      try {
-        await this._atomicWrite(file, JSON.stringify(payload, null, 2))
-        return true
-      } catch (err) {
-        if (existing) this._cache.set(sessionId, existing)
-        else this._cache.delete(sessionId)
-        throw err
-      }
+      const cur = await this._readCommittedUnlocked(sessionId)
+      if (cur.protected || this.isReadOnlyProtected(sessionId)) return false
+      await this._commitUnlocked(sessionId, file, cur.record, record)
+      return true
     })
   }
 
@@ -157,58 +167,82 @@ export class ContractStore {
    * Persist `pendingActionId` and deduct quota BEFORE dispatching the action.
    */
   async beginAction(sessionId, actionId, deductKey = null, retryGroupKey = null) {
-    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
-    if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable_or_protected' }
-    if (Array.isArray(current.settledActionIds) && current.settledActionIds.includes(actionId)) {
-      return { ok: false, error: `action_already_settled:${actionId}` }
-    }
-    if (current.pendingActionId) {
-      return { ok: false, error: `pending_action_active:${current.pendingActionId}` }
-    }
-    const nextQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) }
-    if (deductKey && Object.hasOwn(nextQuotas, deductKey)) {
-      if (nextQuotas[deductKey] <= 0) return { ok: false, error: `quota_exhausted:${deductKey}` }
-      nextQuotas[deductKey] -= 1
-    }
-    const dedup = new Set(current.dedupedFailures || [])
-    if (retryGroupKey) dedup.add(retryGroupKey)
-    const next = {
-      ...current,
-      remainingActions: nextQuotas,
-      dedupedFailures: [...dedup],
-      pendingActionId: actionId,
-    }
-    await this.saveSession(sessionId, next)
-    return { ok: true, record: next }
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable_or_protected' }
+    return this._enqueue(sessionId, async () => {
+      const cur = await this._readCommittedUnlocked(sessionId)
+      const current = cur.record
+      if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+        return { ok: false, error: 'ledger_unavailable_or_protected' }
+      }
+      if (Array.isArray(current.settledActionIds) && current.settledActionIds.includes(actionId)) {
+        return { ok: false, error: `action_already_settled:${actionId}` }
+      }
+      if (current.pendingActionId) {
+        return { ok: false, error: `pending_action_active:${current.pendingActionId}` }
+      }
+      const nextQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) }
+      if (deductKey && Object.hasOwn(nextQuotas, deductKey)) {
+        if (nextQuotas[deductKey] <= 0) return { ok: false, error: `quota_exhausted:${deductKey}` }
+        nextQuotas[deductKey] -= 1
+      }
+      const dedup = new Set(current.dedupedFailures || [])
+      if (retryGroupKey) dedup.add(retryGroupKey)
+      const next = {
+        ...current,
+        remainingActions: nextQuotas,
+        dedupedFailures: [...dedup],
+        pendingActionId: actionId,
+      }
+      try {
+        const committed = await this._commitUnlocked(sessionId, file, current, next)
+        return { ok: true, record: committed }
+      } catch {
+        return { ok: false, error: 'persist_failed' }
+      }
+    })
   }
 
   /**
    * Idempotently settle an action by `actionId`.
    */
   async settleAction(sessionId, actionId, patch = {}) {
-    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
-    if (!current || current._newerVersion) return { ok: false, error: 'ledger_unavailable' }
-    const settled = new Set(current.settledActionIds || [])
-    if (settled.has(actionId) && current.pendingActionId !== actionId) {
-      return { ok: true, idempotent: true, record: current }
-    }
-    if (!current.pendingActionId || current.pendingActionId !== actionId) {
-      return { ok: false, error: `pending_action_mismatch:${current.pendingActionId || 'none'}` }
-    }
-    settled.add(actionId)
-    const next = {
-      ...current,
-      ...patch,
-      pendingActionId: null,
-      settledActionIds: [...settled],
-    }
-    try {
-      const saved = await this.saveSession(sessionId, next)
-      if (!saved) return { ok: false, error: 'persist_failed' }
-      return { ok: true, idempotent: false, record: next }
-    } catch {
-      return { ok: false, error: 'persist_failed' }
-    }
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) return { ok: false, error: 'ledger_unavailable' }
+    return this._enqueue(sessionId, async () => {
+      const cur = await this._readCommittedUnlocked(sessionId)
+      const current = cur.record
+      if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+        return { ok: false, error: 'ledger_unavailable' }
+      }
+      const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
+      if (
+        existingReconciled.some((r) => r && r.actionId === actionId && r.resolution === 'abandoned_unverified')
+        && current.pendingActionId !== actionId
+      ) {
+        return { ok: false, conflict: true, error: `action_already_abandoned:${actionId}`, record: current }
+      }
+      const settled = new Set(current.settledActionIds || [])
+      if (settled.has(actionId) && current.pendingActionId !== actionId) {
+        return { ok: true, idempotent: true, record: current }
+      }
+      if (!current.pendingActionId || current.pendingActionId !== actionId) {
+        return { ok: false, error: `pending_action_mismatch:${current.pendingActionId || 'none'}` }
+      }
+      settled.add(actionId)
+      const next = {
+        ...current,
+        ...patch,
+        pendingActionId: null,
+        settledActionIds: [...settled],
+      }
+      try {
+        const committed = await this._commitUnlocked(sessionId, file, current, next)
+        return { ok: true, idempotent: false, record: committed }
+      } catch {
+        return { ok: false, error: 'persist_failed' }
+      }
+    })
   }
 
   /**
@@ -216,80 +250,130 @@ export class ContractStore {
    * preserving original taskId, consumed quotas, dedupedFailures, and audit trail.
    */
   async reconcileAbandonPendingAction(sessionId, { taskId, generation, actionId, reason = 'user_abandoned' } = {}) {
-    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
-    if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) {
       return { ok: false, error: 'ledger_unavailable_or_protected' }
     }
-    const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
-    if (
-      existingReconciled.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation))
-      && current.pendingActionId !== actionId
-    ) {
-      return { ok: true, idempotent: true, record: current }
+    return this._enqueue(sessionId, async () => {
+      const cur = await this._readCommittedUnlocked(sessionId)
+      const current = cur.record
+      if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+        return { ok: false, error: 'ledger_unavailable_or_protected' }
+      }
+      const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
+      if (
+        existingReconciled.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation) && r.resolution === 'abandoned_unverified')
+        && current.pendingActionId !== actionId
+      ) {
+        return { ok: true, idempotent: true, record: current }
+      }
+      const settled = new Set(current.settledActionIds || [])
+      if (settled.has(actionId) && current.pendingActionId !== actionId) {
+        return { ok: false, conflict: true, error: `action_already_settled:${actionId}`, record: current }
+      }
+      if (
+        !current.pendingActionId
+        || current.pendingActionId !== actionId
+        || current.taskId !== taskId
+        || Number(current.generation || 1) !== Number(generation)
+      ) {
+        return { ok: false, error: 'reconcile_mismatch' }
+      }
+      const riskIds = [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'reconciled_abandoned'])]
+      const at = Date.now()
+      const next = {
+        ...current,
+        workStatus: 'abandoned',
+        verificationStatus: 'unverified',
+        outcome: 'abandoned',
+        pendingActionId: null,
+        riskIds,
+        reconciledActions: [
+          ...existingReconciled,
+          {
+            actionId,
+            taskId: current.taskId,
+            generation: current.generation || 1,
+            resolution: 'abandoned_unverified',
+            reason: String(reason || 'user_abandoned'),
+            at,
+          },
+        ],
+        archivedTasks: [
+          ...(Array.isArray(current.archivedTasks) ? current.archivedTasks : []),
+          {
+            taskId: current.taskId,
+            generation: current.generation || 1,
+            contractRev: current.contractRev || 1,
+            workRev: current.workRev || 0,
+            actionId,
+            owner: current.owner || 'inline',
+            workStatus: 'abandoned',
+            verificationStatus: 'unverified',
+            outcome: 'abandoned',
+            remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
+            dedupedFailures: Array.isArray(current.dedupedFailures) ? [...current.dedupedFailures] : [],
+            riskIds,
+            reconciledAt: at,
+          },
+        ],
+      }
+      try {
+        const committed = await this._commitUnlocked(sessionId, file, current, next)
+        return { ok: true, idempotent: false, record: committed }
+      } catch {
+        return { ok: false, error: 'persist_failed' }
+      }
+    })
+  }
+
+  /**
+   * Roll back an unstarted pending action when handback/preemption wins the async boundary.
+   */
+  async abortUnstartedAction(sessionId, { taskId, generation, actionId, remainingActions, dedupedFailures, reason = 'handback_preempted' } = {}) {
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) {
+      return { ok: false, error: 'ledger_unavailable_or_protected' }
     }
-    if (
-      !current.pendingActionId
-      || current.pendingActionId !== actionId
-      || current.taskId !== taskId
-      || Number(current.generation || 1) !== Number(generation)
-    ) {
-      return { ok: false, error: 'reconcile_mismatch' }
-    }
-    const riskIds = [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'reconciled_abandoned'])]
-    const at = Date.now()
-    const next = {
-      ...current,
-      workStatus: 'abandoned',
-      verificationStatus: 'unverified',
-      outcome: 'abandoned',
-      pendingActionId: null,
-      riskIds,
-      reconciledActions: [
-        ...existingReconciled,
-        {
-          actionId,
-          taskId: current.taskId,
-          generation: current.generation || 1,
-          resolution: 'abandoned_unverified',
-          reason: String(reason || 'user_abandoned'),
-          at,
-        },
-      ],
-      archivedTasks: [
-        ...(Array.isArray(current.archivedTasks) ? current.archivedTasks : []),
-        {
-          taskId: current.taskId,
-          generation: current.generation || 1,
-          contractRev: current.contractRev || 1,
-          workRev: current.workRev || 0,
-          actionId,
-          owner: current.owner || 'inline',
-          workStatus: 'abandoned',
-          verificationStatus: 'unverified',
-          outcome: 'abandoned',
-          remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
-          dedupedFailures: Array.isArray(current.dedupedFailures) ? [...current.dedupedFailures] : [],
-          riskIds,
-          reconciledAt: at,
-        },
-      ],
-    }
-    try {
-      const saved = await this.saveSession(sessionId, next)
-      if (!saved) return { ok: false, error: 'persist_failed' }
-      return { ok: true, idempotent: false, record: next }
-    } catch {
-      return { ok: false, error: 'persist_failed' }
-    }
+    return this._enqueue(sessionId, async () => {
+      const cur = await this._readCommittedUnlocked(sessionId)
+      const current = cur.record
+      if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+        return { ok: false, error: 'ledger_unavailable_or_protected' }
+      }
+      if (
+        !current.pendingActionId
+        || current.pendingActionId !== actionId
+        || current.taskId !== taskId
+        || Number(current.generation || 1) !== Number(generation)
+      ) {
+        return { ok: false, error: 'abort_mismatch' }
+      }
+      const next = {
+        ...current,
+        workStatus: 'paused',
+        outcome: 'pause',
+        pendingActionId: null,
+        remainingActions: remainingActions ? { ...DEFAULT_CONTRACT_QUOTAS, ...remainingActions } : current.remainingActions,
+        dedupedFailures: Array.isArray(dedupedFailures) ? [...dedupedFailures] : current.dedupedFailures,
+        riskIds: [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), reason])],
+      }
+      try {
+        const committed = await this._commitUnlocked(sessionId, file, current, next)
+        return { ok: true, record: committed }
+      } catch {
+        return { ok: false, error: 'persist_failed' }
+      }
+    })
   }
 
   async deleteSession(sessionId) {
-    this._cache.delete(sessionId)
-    this._newerVersionSessions.delete(sessionId)
-    this._corruptSessions.delete(sessionId)
     const file = this._fileFor(sessionId)
-    if (!file) return false
     return this._enqueue(sessionId, async () => {
+      this._cache.delete(sessionId)
+      this._newerVersionSessions.delete(sessionId)
+      this._corruptSessions.delete(sessionId)
+      if (!file) return false
       try {
         await unlink(file)
         return true

@@ -391,3 +391,368 @@ test('Q2(a): explicit human /orchestrator contract reconcile (preview, safety ga
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Finding #1a & #1b: serialized ContractStore blocks concurrent submit and handles concurrent duplicate --abandon cleanly during faulting _atomicWrite barrier', async () => {
+  // 1a. Concurrent new turn submit while --abandon write hangs and then throws EIO
+  const dirA = await mkdtemp(join(tmpdir(), 'dsh-f1a-'))
+  try {
+    await writeFile(join(dirA, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dirA, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+    const sub1 = await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Fix a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i1', quote: 'Fix a.js', expect: 'passes', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+    }, { agent: h.agent, callId: 'sub-f1a', signal: new AbortController().signal })
+    assert.equal(sub1.ok, true)
+
+    h.emitBash('b1', 'npm test', 1, 'FAIL')
+    assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal }), true)
+    assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal }), false)
+
+    const oldLedger = await h.contracts.readCommitted(h.agent.id)
+    const origWrite = h.contracts._atomicWrite.bind(h.contracts)
+    let enteredBarrier
+    const barrierEntered = new Promise((r) => { enteredBarrier = r })
+    let releaseBarrier
+    const barrierGate = new Promise((r) => { releaseBarrier = r })
+    let armed = true
+    h.contracts._atomicWrite = async (file, content) => {
+      if (armed && content.includes('"outcome": "abandoned"')) {
+        armed = false
+        enteredBarrier()
+        await barrierGate
+        throw new Error('EIO barrier')
+      }
+      return origWrite(file, content)
+    }
+
+    const abandonP = handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --abandon --task "${oldLedger.taskId}" --gen ${oldLedger.generation} --action "${oldLedger.pendingActionId}"`,
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    await barrierEntered
+
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'New task T2' }] }, 2)
+    const submitP = h.controller.executeContract({
+      action: 'submit',
+      plan: 'New task T2',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i2', quote: 'New task T2', expect: 'passes', checks: ['c2'] }],
+      checks: [{ id: 'c2', when: 'after', command: 'npm run lint' }],
+    }, { agent: h.agent, callId: 'sub-f1a-2', signal: new AbortController().signal })
+
+    releaseBarrier()
+    const [abandonRes, submitRes] = await Promise.all([abandonP, submitP])
+    assert.equal(abandonRes.kind, 'error')
+    assert.equal(submitRes.ok, false)
+    assert.match(submitRes.error, /Unresolved pending contract action/)
+    assert.equal(h.store.getSession(h.agent.id).phase, 'planning')
+    assert.equal(h.agent.model.provider, PLANNER.provider)
+
+    const diskStore = new ContractStore({ storageDir: dirA })
+    const reloaded = await diskStore.loadSession(h.agent.id)
+    assert.equal(reloaded.taskId, oldLedger.taskId)
+    assert.equal(reloaded.outcome, 'pause')
+    assert.equal(reloaded.pendingActionId, oldLedger.pendingActionId)
+  } finally {
+    await rm(dirA, { recursive: true, force: true })
+  }
+
+  // 1b. Concurrent duplicate --abandon: (i) when 1st fails EIO and 2nd succeeds on disk; (ii) when both fail EIO
+  for (const failBoth of [false, true]) {
+    const dirB = await mkdtemp(join(tmpdir(), `dsh-f1b-${failBoth}-`))
+    try {
+      await writeFile(join(dirB, 'a.js'), 'export const a = 1\n', 'utf8')
+      const h = createHarness(dirB, { contractMode: 'on' })
+      await h.init()
+      h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+      await h.controller.executeContract({
+        action: 'submit',
+        plan: 'Fix a.js',
+        writeTargets: ['a.js'],
+        items: [{ id: 'i1', quote: 'Fix a.js', expect: 'passes', checks: ['c1'] }],
+        checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+      }, { agent: h.agent, callId: 'sub-f1b', signal: new AbortController().signal })
+      h.emitBash('b1', 'npm test', 1, 'FAIL')
+      await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+      await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+
+      const oldLedger = await h.contracts.readCommitted(h.agent.id)
+      const origWrite = h.contracts._atomicWrite.bind(h.contracts)
+      let enteredBarrier
+      const barrierEntered = new Promise((r) => { enteredBarrier = r })
+      let releaseBarrier
+      const barrierGate = new Promise((r) => { releaseBarrier = r })
+      let abandonWrites = 0
+      h.contracts._atomicWrite = async (file, content) => {
+        if (content.includes('"outcome": "abandoned"')) {
+          abandonWrites += 1
+          if (abandonWrites === 1) {
+            enteredBarrier()
+            await barrierGate
+            throw new Error('EIO #1')
+          }
+          if (failBoth) throw new Error('EIO #2')
+        }
+        return origWrite(file, content)
+      }
+
+      const cmd = `contract reconcile --abandon --task "${oldLedger.taskId}" --gen ${oldLedger.generation} --action "${oldLedger.pendingActionId}"`
+      const p1 = handleOrchestratorCommand({
+        agent: h.agent, rawInput: cmd, controller: h.controller, store: h.store,
+        llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+      })
+      await barrierEntered
+      const p2 = handleOrchestratorCommand({
+        agent: h.agent, rawInput: cmd, controller: h.controller, store: h.store,
+        llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+      })
+      releaseBarrier()
+      const [r1, r2] = await Promise.all([p1, p2])
+
+      assert.equal(r1.kind, 'error')
+      const diskStore = new ContractStore({ storageDir: dirB })
+      const reloaded = await diskStore.loadSession(h.agent.id)
+      if (failBoth) {
+        assert.equal(r2.kind, 'error')
+        assert.equal(reloaded.outcome, 'pause')
+        assert.equal(reloaded.pendingActionId, oldLedger.pendingActionId)
+      } else {
+        assert.equal(r2.kind, 'success')
+        assert.equal(reloaded.outcome, 'abandoned')
+        assert.equal(reloaded.pendingActionId, null)
+      }
+    } finally {
+      await rm(dirB, { recursive: true, force: true })
+    }
+  }
+})
+
+test('Finding #2: manual /orchestrator handback overlapping beginAction write aborts unstarted dispatch without steering read-only Planner', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-f2-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+    await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Fix a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i1', quote: 'Fix a.js', expect: 'passes', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+    }, { agent: h.agent, callId: 'sub-f2', signal: new AbortController().signal })
+
+    h.emitBash('b1', 'npm test', 1, 'FAIL')
+
+    const origWrite = h.contracts._atomicWrite.bind(h.contracts)
+    let enteredBarrier
+    const barrierEntered = new Promise((r) => { enteredBarrier = r })
+    let releaseBarrier
+    const barrierGate = new Promise((r) => { releaseBarrier = r })
+    let armed = true
+    h.contracts._atomicWrite = async (file, content) => {
+      const parsed = JSON.parse(content)
+      if (armed && parsed.pendingActionId && parsed.pendingActionId.includes('executor_local_fix')) {
+        armed = false
+        enteredBarrier()
+        await barrierGate
+      }
+      return origWrite(file, content)
+    }
+
+    const stopPromise = h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+    await barrierEntered
+
+    const hbRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'handback',
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(hbRes.kind, 'success')
+    assert.equal(h.store.getSession(h.agent.id).phase, 'planning')
+    assert.equal(h.agent.model.provider, PLANNER.provider)
+
+    releaseBarrier()
+    const cont = await stopPromise
+    assert.equal(cont, false)
+    assert.equal(h.agent.steered.length, 0)
+    assert.equal(h.store.getSession(h.agent.id).phase, 'planning')
+
+    const diskStore = new ContractStore({ storageDir: dir })
+    const reloaded = await diskStore.loadSession(h.agent.id)
+    assert.equal(reloaded.pendingActionId, null)
+    assert.equal(reloaded.remainingActions.localFix, 1)
+    assert.equal(reloaded.workStatus, 'paused')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Finding #3: old-task failed tools/result + session/event tool/result injection does not taint new task, while current-task non-check errors still pause', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-f3-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+    await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Fix a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i1', quote: 'Fix a.js', expect: 'passes', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+    }, { agent: h.agent, callId: 'sub-f3-1', signal: new AbortController().signal })
+    h.emitBash('b1', 'npm test', 1, 'FAIL')
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+
+    const oldLedger = await h.contracts.readCommitted(h.agent.id)
+    const abRes = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --abandon --task "${oldLedger.taskId}" --gen ${oldLedger.generation} --action "${oldLedger.pendingActionId}"`,
+      controller: h.controller,
+      store: h.store,
+      llm: { listProviders: () => [], listModels: async () => [] },
+      telemetry: h.telemetry,
+    })
+    assert.equal(abRes.kind, 'success')
+
+    // Start independent new task T2
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Run lint' }] }, 2)
+    const sub2 = await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Run lint',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i2', quote: 'Run lint', expect: 'lint passes', checks: ['c2'] }],
+      checks: [{ id: 'c2', when: 'after', command: 'npm run lint' }],
+    }, { agent: h.agent, callId: 'sub-f3-2', signal: new AbortController().signal })
+    assert.equal(sub2.ok, true)
+
+    // Inject late old-task failure (both tools/result and session/event tool/result) with NO new tool/call
+    h.emitHost('tools/result', { agent: h.agent, callId: 'b1' }, {
+      output: {
+        kind: 'foreground', cwd: dir, exitCode: 1,
+        stdout: { text: '', truncated: false },
+        stderr: { text: 'sandbox denied', truncated: false },
+        sandbox: { mode: 'workspace-write', denied: true },
+      },
+      isError: true,
+    })
+    h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { callId: 'b1', isError: true } })
+
+    // T2's own check passes cleanly -> must deliver_done (verified), NOT paused/permission_denied
+    h.emitBash('b2', 'npm run lint', 0, 'OK')
+    const contDone = await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 2, signal: new AbortController().signal })
+    assert.equal(contDone, false)
+    const t2Ledger = await h.contracts.readCommitted(h.agent.id)
+    assert.equal(t2Ledger.workStatus, 'done')
+    assert.equal(t2Ledger.verificationStatus, 'verified')
+    assert.equal(t2Ledger.outcome, 'verified')
+
+    // Positive control: current-task non-check tool permission error STILL pauses
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Edit a.js' }] }, 3)
+    const sub3 = await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Edit a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i3', quote: 'Edit a.js', expect: 'passes', checks: ['c3'] }],
+      checks: [{ id: 'c3', when: 'after', command: 'npm test' }],
+    }, { agent: h.agent, callId: 'sub-f3-3', signal: new AbortController().signal })
+    assert.equal(sub3.ok, true)
+    h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { callId: 'e1', name: 'edit_file', arguments: JSON.stringify({ path: 'a.js' }) } })
+    h.emitHost('tools/result', { agent: h.agent, callId: 'e1' }, {
+      output: { kind: 'foreground', cwd: dir, exitCode: 1, stdout: { text: '', truncated: false }, stderr: { text: 'permission denied', truncated: false } },
+      isError: true,
+    })
+    h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { callId: 'e1', isError: true } })
+    const contPause = await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 3, signal: new AbortController().signal })
+    assert.equal(contPause, false)
+    const t3Ledger = await h.contracts.readCommitted(h.agent.id)
+    assert.equal(t3Ledger.outcome, 'pause')
+    assert.ok(t3Ledger.riskIds.includes('permission_denied'))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('Finding #4: opposite reconcile decision (--settle after --abandon, or --abandon after --settle) returns conflict error', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-f4-'))
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    const h = createHarness(dir, { contractMode: 'on' })
+    await h.init()
+
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix a.js' }] }, 1)
+    await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Fix a.js',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i1', quote: 'Fix a.js', expect: 'passes', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+    }, { agent: h.agent, callId: 'sub-f4-1', signal: new AbortController().signal })
+    h.emitBash('b1', 'npm test', 1, 'FAIL')
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 1, signal: new AbortController().signal })
+
+    const l1 = await h.contracts.readCommitted(h.agent.id)
+    const ab = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --abandon --task "${l1.taskId}" --gen ${l1.generation} --action "${l1.pendingActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(ab.kind, 'success')
+
+    const settleAfterAbandon = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --settle --task "${l1.taskId}" --gen ${l1.generation} --action "${l1.pendingActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(settleAfterAbandon.kind, 'error')
+    assert.match(settleAfterAbandon.text, /Conflict.*abandoned/i)
+
+    // Opposite direction: --abandon after --settle
+    h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Run lint' }] }, 2)
+    await h.controller.executeContract({
+      action: 'submit',
+      plan: 'Run lint',
+      writeTargets: ['a.js'],
+      items: [{ id: 'i2', quote: 'Run lint', expect: 'passes', checks: ['c2'] }],
+      checks: [{ id: 'c2', when: 'after', command: 'npm run lint' }],
+    }, { agent: h.agent, callId: 'sub-f4-2', signal: new AbortController().signal })
+    h.emitBash('b2', 'npm run lint', 1, 'FAIL')
+    await h.agent.ctx.emitTurnStopping({ agent: h.agent, turn: 2, signal: new AbortController().signal })
+    const l2 = await h.contracts.readCommitted(h.agent.id)
+    h.emitBash('b3', 'npm run lint', 0, 'OK')
+    h.store.getSession(h.agent.id).phase = 'planning'
+
+    const stOk = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --settle --task "${l2.taskId}" --gen ${l2.generation} --action "${l2.pendingActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(stOk.kind, 'success')
+
+    const abandonAfterSettle = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: `contract reconcile --abandon --task "${l2.taskId}" --gen ${l2.generation} --action "${l2.pendingActionId}"`,
+      controller: h.controller, store: h.store, llm: { listProviders: () => [], listModels: async () => [] }, telemetry: h.telemetry,
+    })
+    assert.equal(abandonAfterSettle.kind, 'error')
+    assert.match(abandonAfterSettle.text, /Conflict.*settled/i)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
