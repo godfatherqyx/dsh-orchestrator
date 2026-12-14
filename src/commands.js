@@ -39,6 +39,9 @@ function renderStatus(controller, sessionId) {
   ]
   if (s?.contract) {
     lines.push(`- Contract status: work=${s.contract.workStatus}, verify=${s.contract.verificationStatus} (${s.contract.verifiedItems}/${s.contract.totalItems} verified)`)
+    if (s.contract.pendingActionId) {
+      lines.push(`- Pending contract action: ${s.contract.pendingActionId} (run /orchestrator contract reconcile)`)
+    }
   }
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
   if (s?.lastBilledInput > 0) {
@@ -85,7 +88,7 @@ function renderHelp() {
     '  budget <usd|off> [plannerSteps]    Set soft per-session USD / Planner-step budget caps',
     '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
-    '  contract <off|record|on>           Set contractMode (off=default, record=observe only, on=trial)',
+    '  contract <off|record|on|reconcile> Set contractMode (off/record/on) or reconcile a stalled pending action',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
   ].join('\n')
@@ -229,8 +232,93 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
 
   if (sub === 'contract') {
     const modeArg = (tokens[1] || '').trim().toLowerCase()
+    if (modeArg === 'reconcile') {
+      const rest = tokens.slice(2)
+      let wantsSettle = false
+      let wantsAbandon = false
+      let taskId = ''
+      let genRaw = ''
+      let actionId = ''
+      for (let i = 0; i < rest.length; i++) {
+        const tok = rest[i]
+        if (tok === '--settle') wantsSettle = true
+        else if (tok === '--abandon') wantsAbandon = true
+        else if (tok === '--task' && rest[i + 1]) taskId = rest[++i]
+        else if (tok === '--gen' && rest[i + 1]) genRaw = rest[++i]
+        else if (tok === '--action' && rest[i + 1]) actionId = rest[++i]
+        else {
+          return {
+            kind: 'error',
+            text: 'Usage: /orchestrator contract reconcile [--settle|--abandon --task <taskId> --gen <generation> --action <pendingActionId>]',
+          }
+        }
+      }
+      if (wantsSettle && wantsAbandon) {
+        return { kind: 'error', text: 'Pass either --settle or --abandon, never both.' }
+      }
+      if (!wantsSettle && !wantsAbandon) {
+        const info = await controller.inspectContractReconcile(sessionId, { agent })
+        if (info.readOnlyProtected) {
+          return { kind: 'error', text: 'Contract ledger is read-only protected (newer schema or corrupt backup); cannot reconcile.' }
+        }
+        const led = info.ledger
+        if (!led) {
+          return { kind: 'success', text: 'No contract ledger exists for this session.' }
+        }
+        const q = led.remainingActions || {}
+        const quotaStr = `localFix=${q.localFix ?? 0}, adjudicate=${q.adjudicate ?? 0}, postAdjudicateFix=${q.postAdjudicateFix ?? 0}, supplement=${q.supplementBatch ?? 0}, infraRecover=${q.infraRecover ?? 0}`
+        const checkLines = (info.sideEffects?.checks || []).map((c) => `  - ${c.id} (${c.when || 'after'}): ${c.status}`).join('\n') || '  (none)'
+        const lines = [
+          `Contract Reconcile Inspection (session: ${sessionId})`,
+          `- Task: ${led.taskId} (gen=${led.generation || 1}, contractRev=${led.contractRev || 1}, workRev=${led.workRev || 0}, owner=${led.owner || 'inline'})`,
+          `- Status: work=${led.workStatus}, verify=${led.verificationStatus}, outcome=${led.outcome || 'none'}`,
+          `- Pending action: ${led.pendingActionId || 'none'}`,
+          `- Risks: ${(led.riskIds || []).join(', ') || 'none'}`,
+          `- Remaining quotas: ${quotaStr}`,
+          `- Deduped failures: ${(led.dedupedFailures || []).join(', ') || 'none'}`,
+          `- Checks:\n${checkLines}`,
+          `- Modified files in runtime: ${info.sideEffects?.modifiedFiles?.length ? info.sideEffects.modifiedFiles.join(', ') : 'none'}`,
+          `- Safety checks: inFlightCalls=${info.inFlightCalls}, runningWorkers=${info.runningWorkers}, writerStopped=${info.writerStopped}, matchingTerminalEvidence=${info.hasMatchingTerminalEvidence}`,
+        ]
+        if (!led.pendingActionId) {
+          lines.push('No pending action requires reconciliation.')
+        } else if (info.inFlightCalls > 0 || !info.writerStopped) {
+          lines.push('Action blocked until active execution/workers stop and in-flight tool calls reach 0.')
+        } else if (info.hasMatchingTerminalEvidence) {
+          lines.push(`Confirm settle: /orchestrator contract reconcile --settle --task "${led.taskId}" --gen ${led.generation || 1} --action "${led.pendingActionId}"`)
+        } else {
+          lines.push(`No matching terminal evidence found. After verifying workspace side effects, confirm unverified abandon:\n/orchestrator contract reconcile --abandon --task "${led.taskId}" --gen ${led.generation || 1} --action "${led.pendingActionId}"`)
+        }
+        return { kind: 'success', text: lines.join('\n') }
+      }
+      if (!taskId || !genRaw || !actionId || !/^\d+$/.test(genRaw)) {
+        return {
+          kind: 'error',
+          text: 'Explicit confirmation requires --task <taskId> --gen <generation> --action <pendingActionId>. Run `/orchestrator contract reconcile` first to inspect exact values.',
+        }
+      }
+      const res = await controller.reconcileContractPendingAction(sessionId, {
+        mode: wantsSettle ? 'settle' : 'abandon',
+        taskId,
+        generation: Number(genRaw),
+        actionId,
+        agent,
+      })
+      if (!res.ok) return { kind: 'error', text: res.error }
+      const flushErr = await flushPersist()
+      if (flushErr) return { kind: 'error', text: flushErr }
+      if (res.idempotent) {
+        return { kind: 'success', text: `Already reconciled (${actionId}); current session state unchanged.` }
+      }
+      return {
+        kind: 'success',
+        text: wantsSettle
+          ? `Settled pending action ${actionId} with matched terminal evidence.`
+          : `Abandoned pending action ${actionId} (archived as unverified; original taskId/quotas/audit preserved). New contract tasks can now be submitted.`,
+      }
+    }
     if (!['off', 'record', 'on'].includes(modeArg)) {
-      return { kind: 'error', text: 'Usage: /orchestrator contract <off|record|on>' }
+      return { kind: 'error', text: 'Usage: /orchestrator contract <off|record|on|reconcile>' }
     }
     store.updateSession(sessionId, { contractMode: modeArg })
     controller.bumpConfigGen?.(sessionId)

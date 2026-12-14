@@ -1222,7 +1222,7 @@ export function buildContractProtocolSection({ effective }) {
   const reviewerLabel = effective.reviewer ? routeModelLabel(effective.reviewer) : null
   const lines = [
     `## DSH Orchestrator Contract (${plannerLabel} ↔ ${executorLabel}${reviewerLabel ? ` → ${reviewerLabel}` : ''})`,
-    `Start in **Planning** (${plannerLabel}); use \`${CONTRACT_TOOL_NAME}\` / \`${HANDBACK_TOOL}\`.`,
+    `Start in **Planning** (${plannerLabel}); use \`${CONTRACT_TOOL_NAME}\`.`,
     '',
     '### Planning (Define What & Invariants — Do NOT pick mode)',
     `- Call \`${CONTRACT_TOOL_NAME}({ action: "submit", plan, writeTargets, findings, items, checks, verifyCommand?, replanIf?, review? })\`.`,
@@ -1233,7 +1233,7 @@ export function buildContractProtocolSection({ effective }) {
     '',
     `### Execution (${executorLabel})`,
     `- Call \`${CONTRACT_TOOL_NAME}({ action: "bind", taskId, contractRev, bindings })\` BEFORE running unbound checks.`,
-    `- Batch reads/edits & run checks verbatim (no \`| tail\`/\`| head\`). Conclude directly when checks pass; call \`${HANDBACK_TOOL}\` only if blocked/conflict.`,
+    '- Batch reads/edits & run checks verbatim (no `| tail`/`| head`). Conclude directly when checks pass or if blocked/conflicted — the contract decision engine handles local fix, adjudication, or pause.',
     '',
     '### Review',
     reviewerLabel
@@ -1626,6 +1626,11 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
       }
     }
   } else if (sessionState.phase === 'executing') {
+    if (toolName === HANDBACK_TOOL && options?.contractExecutionActive) {
+      return {
+        reason: `Legacy "${HANDBACK_TOOL}" is disabled while an active contract governs execution. Stop and report status/blockers honestly so the contract decision engine handles local fix, adjudication, or pause.`,
+      }
+    }
     if (toolName === HANDOFF_TOOL) {
       return {
         reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,

@@ -736,6 +736,7 @@ export class OrchestratorController {
           verificationStatus: ledger.verificationStatus,
           verifiedItems: (ledger.items || []).filter((i) => i.status === 'passed').length,
           totalItems: (ledger.items || []).length,
+          pendingActionId: ledger.pendingActionId || null,
           pendingUnblockReasons: (ledger.riskIds || []),
         }
       : null
@@ -2494,6 +2495,7 @@ export class OrchestratorController {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
       contractActive: this.isContractPathActive(sessionId),
+      contractExecutionActive: this.isContractExecutionActive(sessionId),
       contractBeforeChecksPending,
       contractBeforeCheckAllowed,
       activeWorkerCount,
@@ -2528,6 +2530,15 @@ export class OrchestratorController {
     return elig.eligible
   }
 
+  isContractExecutionActive(sessionId) {
+    const rt = this.runtime.get(sessionId)
+    if (!rt?.contract || !rt?.contractTracker) return false
+    const state = this.store.getSession(sessionId)
+    if (!state) return false
+    if (rt.contract.owner === 'self') return Boolean(rt.plannerSelfExecuting && state.phase === 'planning')
+    return state.phase === 'executing'
+  }
+
   isToolAdmitted(toolName, agent) {
     if (!agent || !agent.id || this.isSubagentSession(agent)) return false
     if (toolName !== HANDOFF_TOOL && toolName !== HANDBACK_TOOL && toolName !== CONTRACT_TOOL) return false
@@ -2536,7 +2547,7 @@ export class OrchestratorController {
     const state = this.store.getSession(sessionId)
     const readyOrEntered = this.isReady(effective) || Boolean(state?.entered)
     if (!readyOrEntered) return false
-    if (toolName === HANDBACK_TOOL) return true
+    if (toolName === HANDBACK_TOOL) return !this.isContractExecutionActive(sessionId)
     const contractPath = this.isContractPathActive(sessionId)
     if (toolName === CONTRACT_TOOL) return contractPath
     return !contractPath
@@ -2619,7 +2630,14 @@ export class OrchestratorController {
         }
       }
       if (matched.length > 0) {
-        rt.contractCheckCallMap.set(callId, { matched, pipedDisplay, workRev: rt.contract.workRev, wave: rt.contractWave || 0 })
+        rt.contractCheckCallMap.set(callId, {
+          matched,
+          pipedDisplay,
+          workRev: rt.contract.workRev,
+          wave: rt.contractWave || 0,
+          taskId: rt.contract.taskId,
+          generation: rt.contract.generation || 1,
+        })
         return
       }
     }
@@ -2664,6 +2682,9 @@ export class OrchestratorController {
     const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
     if (!mapped) return
     rt.contractCheckCallMap.delete(callId)
+    if (mapped.taskId && (mapped.taskId !== rt.contract.taskId || Number(mapped.generation || 1) !== Number(rt.contract.generation || 1))) {
+      return
+    }
     const evOut = event?.data?.output?.stdout
     const stdoutText = structured
       ? (structured.missingOutput ? '' : (structured.stdout || ''))
@@ -2919,6 +2940,11 @@ export class OrchestratorController {
           ...(tracker.regression?.command && summary.regressionStatus !== EVIDENCE_STATUS.PASSED ? ['__repo_regression__'] : []),
         ]
       : []
+    const isExecutionAction = (
+      decision.action === 'executor_supplement_checks'
+      || decision.action === 'executor_local_fix'
+      || decision.action === 'infra_recover'
+    )
     const isSteerableAction = (
       decision.action === 'executor_supplement_checks'
       || decision.action === 'executor_local_fix'
@@ -2939,6 +2965,24 @@ export class OrchestratorController {
       this._trySelectModel(agent, effective.planner)
       this.store.scheduleSave()
       return false
+    }
+    if (decision.deductKey && isExecutionAction) {
+      const execAuth = this._canDispatchContractExecutionAction(agent, effective, state, rt, contract)
+      if (!execAuth.ok) {
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: [...decision.reasonCodes, execAuth.reason],
+          outcome: 'pause',
+        })
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+        return false
+      }
     }
 
     const targetEvidenceIds = decision.action === 'infra_recover' ? infraTargetIds : [...(decision.evidenceIds || [])]
@@ -3070,6 +3114,165 @@ export class OrchestratorController {
     this._trySelectModel(agent, effective.planner)
     this.store.scheduleSave()
     return false
+  }
+
+  _canDispatchContractExecutionAction(agent, effective, state, rt, contract) {
+    const curModel = typeof agent?.model?.current === 'function'
+      ? agent.model.current()
+      : (agent?.model?.provider && agent?.model?.model ? agent.model : null)
+    if (contract.owner === 'inline') {
+      if (state.phase !== 'executing' || rt.plannerSelfExecuting) {
+        return { ok: false, reason: 'owner_role_mismatch' }
+      }
+      const expected = rt.activeExecutorRoute || effective.executor
+      if (!expected || !validateRouteAvailable(this.llm, expected).ok) {
+        return { ok: false, reason: 'owner_route_unavailable' }
+      }
+      if (curModel?.provider && curModel?.model && (curModel.provider !== expected.provider || curModel.model !== expected.model)) {
+        return { ok: false, reason: 'owner_model_mismatch' }
+      }
+      return { ok: true }
+    }
+    if (contract.owner === 'self') {
+      if (state.phase !== 'planning' || !rt.plannerSelfExecuting) {
+        return { ok: false, reason: 'owner_write_authority_mismatch' }
+      }
+      const expected = effective.planner
+      if (!expected || !validateRouteAvailable(this.llm, expected).ok) {
+        return { ok: false, reason: 'owner_route_unavailable' }
+      }
+      if (curModel?.provider && curModel?.model && (curModel.provider !== expected.provider || curModel.model !== expected.model)) {
+        return { ok: false, reason: 'owner_model_mismatch' }
+      }
+      return { ok: true }
+    }
+    return { ok: false, reason: 'owner_role_mismatch' }
+  }
+
+  async inspectContractReconcile(sessionId, { agent = null } = {}) {
+    const ledger = this.contracts ? (this.contracts.getCached(sessionId) || await this.contracts.loadSession(sessionId)) : null
+    const readOnlyProtected = Boolean(this.contracts?.isReadOnlyProtected(sessionId) || ledger?._newerVersion)
+    const rt = this.runtime.get(sessionId)
+    const state = this.store.getSession(sessionId)
+    const liveAgent = agent || this._agents.get(sessionId)
+    const inFlightCalls = (rt?.contractTracker?.summarize?.().inFlightCount || 0) + (rt?.verifyPendingCalls?.size || 0)
+    const runningWorkers = this.workers.countRunning(sessionId)
+    const agentStatus = liveAgent?.status || null
+    const agentBusy = Boolean(agentStatus && agentStatus !== 'idle')
+    const sameTaskExecuting = Boolean(
+      rt?.contract
+      && ledger
+      && rt.contract.taskId === ledger.taskId
+      && Number(rt.contract.generation || 1) === Number(ledger.generation || 1)
+      && (state?.phase === 'executing' || rt.plannerSelfExecuting),
+    )
+    const writerStopped = !agentBusy && runningWorkers === 0 && !sameTaskExecuting
+    const hasMatchingTerminalEvidence = Boolean(
+      ledger?.pendingActionId
+      && inFlightCalls === 0
+      && rt?.contractPendingAction
+      && rt.contractPendingAction.actionId === ledger.pendingActionId
+      && rt.contractPendingAction.observedMatchingResult === true,
+    )
+    const sideEffects = {
+      workRev: ledger?.workRev || 0,
+      modifiedFiles: [...new Set([...(rt?.modifiedFiles || []), ...(rt?.plannerSelfModifiedFiles || [])])],
+      checks: (ledger?.checks || []).map((c) => ({ id: c.id, status: c.status, when: c.when })),
+    }
+    return {
+      ok: true,
+      readOnlyProtected,
+      ledger,
+      hasPending: Boolean(ledger?.pendingActionId),
+      inFlightCalls,
+      runningWorkers,
+      agentStatus,
+      writerStopped,
+      hasMatchingTerminalEvidence,
+      sideEffects,
+    }
+  }
+
+  async reconcileContractPendingAction(sessionId, { mode, taskId, generation, actionId, agent = null, reason = 'user_abandoned' } = {}) {
+    if (mode !== 'settle' && mode !== 'abandon') {
+      return { ok: false, error: `Unsupported reconcile mode "${String(mode)}".` }
+    }
+    const info = await this.inspectContractReconcile(sessionId, { agent })
+    if (info.readOnlyProtected) {
+      return { ok: false, error: 'Contract ledger is read-only protected; refusing reconcile.' }
+    }
+    const ledger = info.ledger
+    if (!ledger) {
+      return { ok: false, error: 'No contract ledger exists for this session.' }
+    }
+    const alreadySettled = Array.isArray(ledger.settledActionIds) && ledger.settledActionIds.includes(actionId)
+    const alreadyReconciled = Array.isArray(ledger.reconciledActions)
+      && ledger.reconciledActions.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation))
+    if ((alreadySettled || alreadyReconciled) && ledger.pendingActionId !== actionId) {
+      return { ok: true, idempotent: true, mode, record: ledger }
+    }
+    if (!ledger.pendingActionId) {
+      return { ok: false, error: 'No unresolved pending contract action to reconcile.' }
+    }
+    if (
+      ledger.taskId !== taskId
+      || Number(ledger.generation || 1) !== Number(generation)
+      || ledger.pendingActionId !== actionId
+    ) {
+      return { ok: false, error: 'Reconcile target mismatch (session/taskId/generation/pendingActionId does not match current ledger).' }
+    }
+    if (info.inFlightCalls > 0) {
+      return { ok: false, error: 'Cannot reconcile while tool calls are still in flight.' }
+    }
+    if (!info.writerStopped) {
+      return { ok: false, error: 'Cannot reconcile until active execution/writer is confirmed stopped.' }
+    }
+
+    const rt = this._runtimeFor(sessionId)
+    if (mode === 'settle') {
+      if (!info.hasMatchingTerminalEvidence) {
+        return { ok: false, error: 'No matching terminal evidence for pending action; cannot settle (use --abandon after verifying side effects).' }
+      }
+      const res = await this.contracts.settleAction(sessionId, actionId)
+      if (!res?.ok) return { ok: false, error: res?.error || 'settle_failed' }
+      if (rt.contractPendingActionId === actionId) {
+        rt.contractPendingActionId = null
+        rt.contractPendingAction = null
+      }
+      if (res.record?.remainingActions) {
+        rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...res.record.remainingActions }
+      }
+      if (Array.isArray(res.record?.dedupedFailures)) {
+        rt.contractDedupedFailures = [...res.record.dedupedFailures]
+      }
+      this.store.pushHistory(sessionId, {
+        type: 'contract_reconcile_settle',
+        summary: `Reconciled & settled ${actionId}`,
+      })
+      this.store.scheduleSave()
+      return { ok: true, idempotent: Boolean(res.idempotent), mode: 'settle', record: res.record }
+    }
+
+    const res = await this.contracts.reconcileAbandonPendingAction(sessionId, { taskId, generation, actionId, reason })
+    if (!res?.ok) return { ok: false, error: res?.error || 'reconcile_persist_failed' }
+    if (!res.idempotent && rt.contract?.taskId === taskId && Number(rt.contract?.generation || 1) === Number(generation)) {
+      rt.contract = null
+      rt.contractTracker = null
+      rt.contractPendingActionId = null
+      rt.contractPendingAction = null
+      rt.contractLastVerifiedDigests = null
+      rt.contractCheckCallMap?.clear()
+      rt.plannerSelfExecuting = false
+    } else if (!res.idempotent && rt.contractPendingActionId === actionId) {
+      rt.contractPendingActionId = null
+      rt.contractPendingAction = null
+    }
+    this.store.pushHistory(sessionId, {
+      type: 'contract_reconcile_abandon',
+      summary: `Abandoned pending action ${actionId} (unverified)`,
+    })
+    this.store.scheduleSave()
+    return { ok: true, idempotent: Boolean(res.idempotent), mode: 'abandon', record: res.record }
   }
 
   async executeContract(args, exec) {
@@ -4001,6 +4204,9 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) {
       throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')
+    }
+    if (this.isContractExecutionActive(sessionId)) {
+      throw new Error(`Legacy "${HANDBACK_TOOL}" is disabled while an active contract governs execution. Stop and report status/blockers honestly so the contract decision engine handles local fix, adjudication, or pause.`)
     }
     const state = this.store.ensureSession(sessionId)
     if (state.phase !== 'executing' && state.phase !== 'direct') {

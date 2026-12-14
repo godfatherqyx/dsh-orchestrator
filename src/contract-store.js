@@ -126,14 +126,30 @@ export class ContractStore {
       settledActionIds: record.settledActionIds !== undefined
         ? (Array.isArray(record.settledActionIds) ? record.settledActionIds.slice(-32) : [])
         : (Array.isArray(existing?.settledActionIds) ? existing.settledActionIds.slice(-32) : []),
+      reconciledActions: record.reconciledActions !== undefined
+        ? (Array.isArray(record.reconciledActions) ? record.reconciledActions.slice(-16) : [])
+        : (Array.isArray(existing?.reconciledActions) ? existing.reconciledActions.slice(-16) : []),
+      archivedTasks: record.archivedTasks !== undefined
+        ? (Array.isArray(record.archivedTasks) ? record.archivedTasks.slice(-8) : [])
+        : (Array.isArray(existing?.archivedTasks) ? existing.archivedTasks.slice(-8) : []),
       outcome: record.outcome || null,
       updatedAt: Date.now(),
     }
     this._cache.set(sessionId, payload)
     return this._enqueue(sessionId, async () => {
-      if (this.isReadOnlyProtected(sessionId)) return false
-      await this._atomicWrite(file, JSON.stringify(payload, null, 2))
-      return true
+      if (this.isReadOnlyProtected(sessionId)) {
+        if (existing) this._cache.set(sessionId, existing)
+        else this._cache.delete(sessionId)
+        return false
+      }
+      try {
+        await this._atomicWrite(file, JSON.stringify(payload, null, 2))
+        return true
+      } catch (err) {
+        if (existing) this._cache.set(sessionId, existing)
+        else this._cache.delete(sessionId)
+        throw err
+      }
     })
   }
 
@@ -186,8 +202,85 @@ export class ContractStore {
       pendingActionId: null,
       settledActionIds: [...settled],
     }
-    await this.saveSession(sessionId, next)
-    return { ok: true, idempotent: false, record: next }
+    try {
+      const saved = await this.saveSession(sessionId, next)
+      if (!saved) return { ok: false, error: 'persist_failed' }
+      return { ok: true, idempotent: false, record: next }
+    } catch {
+      return { ok: false, error: 'persist_failed' }
+    }
+  }
+
+  /**
+   * Explicitly abandon a paused/stalled pending action after human inspection,
+   * preserving original taskId, consumed quotas, dedupedFailures, and audit trail.
+   */
+  async reconcileAbandonPendingAction(sessionId, { taskId, generation, actionId, reason = 'user_abandoned' } = {}) {
+    const current = this._cache.get(sessionId) || await this.loadSession(sessionId)
+    if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
+      return { ok: false, error: 'ledger_unavailable_or_protected' }
+    }
+    const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
+    if (
+      existingReconciled.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation))
+      && current.pendingActionId !== actionId
+    ) {
+      return { ok: true, idempotent: true, record: current }
+    }
+    if (
+      !current.pendingActionId
+      || current.pendingActionId !== actionId
+      || current.taskId !== taskId
+      || Number(current.generation || 1) !== Number(generation)
+    ) {
+      return { ok: false, error: 'reconcile_mismatch' }
+    }
+    const riskIds = [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'reconciled_abandoned'])]
+    const at = Date.now()
+    const next = {
+      ...current,
+      workStatus: 'abandoned',
+      verificationStatus: 'unverified',
+      outcome: 'abandoned',
+      pendingActionId: null,
+      riskIds,
+      reconciledActions: [
+        ...existingReconciled,
+        {
+          actionId,
+          taskId: current.taskId,
+          generation: current.generation || 1,
+          resolution: 'abandoned_unverified',
+          reason: String(reason || 'user_abandoned'),
+          at,
+        },
+      ],
+      archivedTasks: [
+        ...(Array.isArray(current.archivedTasks) ? current.archivedTasks : []),
+        {
+          taskId: current.taskId,
+          generation: current.generation || 1,
+          contractRev: current.contractRev || 1,
+          workRev: current.workRev || 0,
+          actionId,
+          owner: current.owner || 'inline',
+          workStatus: 'abandoned',
+          verificationStatus: 'unverified',
+          outcome: 'abandoned',
+          remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
+          dedupedFailures: Array.isArray(current.dedupedFailures) ? [...current.dedupedFailures] : [],
+          riskIds,
+          reconciledAt: at,
+        },
+      ],
+    }
+    try {
+      const saved = await this.saveSession(sessionId, next)
+      if (!saved) return { ok: false, error: 'persist_failed' }
+      return { ok: true, idempotent: false, record: next }
+    } catch {
+      return { ok: false, error: 'persist_failed' }
+    }
   }
 
   async deleteSession(sessionId) {
