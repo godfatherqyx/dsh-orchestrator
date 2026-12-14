@@ -13,6 +13,73 @@ function numOr(v, fallback = 0) {
 }
 
 export const PRICE_TABLE_VERIFIED_AT = '2026-12-07'
+export const PRICING_RATE_MAX_DECIMALS = 6
+export const USD_BUDGET_MAX_DECIMALS = 12
+const USD_PICO_SCALE = 1_000_000_000_000n
+
+/**
+ * Parse a non-negative finite decimal number/string into a BigInt scaled by `10^maxDecimals`.
+ * Rejects NaN, Infinity, negative numbers, non-decimal strings, and > `maxDecimals` fractional digits.
+ */
+export function parseNonNegativeDecimalToScaledBigInt(value, maxDecimals = USD_BUDGET_MAX_DECIMALS) {
+  let raw
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) return null
+    raw = Object.is(value, -0) ? '0' : String(value)
+  } else if (typeof value === 'string') {
+    raw = value.trim()
+    if (!raw || raw.startsWith('-') || raw.startsWith('+')) return null
+  } else {
+    return null
+  }
+  const m = raw.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/)
+  if (!m) return null
+  const intDigits = m[1] || '0'
+  const fracDigits = m[2] ?? m[3] ?? ''
+  const exp = m[4] ? Number.parseInt(m[4], 10) : 0
+  if (!Number.isSafeInteger(exp)) return null
+
+  const combined = intDigits + fracDigits
+  const decIndex = intDigits.length + exp
+  let normInt
+  let normFrac
+  if (decIndex <= 0) {
+    normInt = '0'
+    normFrac = '0'.repeat(-decIndex) + combined
+  } else if (decIndex >= combined.length) {
+    normInt = combined + '0'.repeat(decIndex - combined.length)
+    normFrac = ''
+  } else {
+    normInt = combined.slice(0, decIndex)
+    normFrac = combined.slice(decIndex)
+  }
+
+  normFrac = normFrac.replace(/0+$/, '')
+  if (normFrac.length > maxDecimals) return null
+  normInt = normInt.replace(/^0+(?=\d)/, '') || '0'
+  return BigInt(normInt + normFrac.padEnd(maxDecimals, '0'))
+}
+
+/** Parse a non-negative USD value into exact picodollars (`10^-12 USD`), or null if invalid/over-precision. */
+export function parseUsdToPico(value) {
+  return parseNonNegativeDecimalToScaledBigInt(value, USD_BUDGET_MAX_DECIMALS)
+}
+
+/** Format a non-negative picodollar BigInt as an exact decimal USD string without trailing zeros. */
+export function formatScaledUsd(pico) {
+  if (typeof pico !== 'bigint' || pico < 0n) return null
+  const intPart = pico / USD_PICO_SCALE
+  const fracPart = pico % USD_PICO_SCALE
+  if (fracPart === 0n) return intPart.toString()
+  const fracStr = fracPart.toString().padStart(USD_BUDGET_MAX_DECIMALS, '0').replace(/0+$/, '')
+  return `${intPart.toString()}.${fracStr}`
+}
+
+/** Convert a non-negative picodollar BigInt to a JS Number via shortest decimal string. */
+export function scaledPicoToNumber(pico) {
+  const s = formatScaledUsd(pico)
+  return s === null ? 0 : Number(s)
+}
 
 function freezeRate(entry) {
   const rate = {
@@ -352,9 +419,12 @@ export function normalizePricingOverride(raw) {
   const cacheRead = numOr(raw.cacheRead, -1)
   const output = numOr(raw.output, -1)
   if (input < 0 || cacheRead < 0 || output < 0) return null
-  const cacheWrite = raw.cacheWrite !== undefined && typeof raw.cacheWrite === 'number' && Number.isFinite(raw.cacheWrite) && raw.cacheWrite >= 0
-    ? raw.cacheWrite
-    : input
+  if (raw.cacheWrite !== undefined) {
+    if (typeof raw.cacheWrite !== 'number' || !Number.isFinite(raw.cacheWrite) || raw.cacheWrite < 0) {
+      return null
+    }
+  }
+  const cacheWrite = raw.cacheWrite !== undefined ? raw.cacheWrite : input
   return {
     input,
     cacheRead,
@@ -392,15 +462,31 @@ export function resolveModelPricing(provider, model, overrides = {}, runtimeCost
   const fullKey = p && m ? `${p}/${m}` : m
 
   if (overrides && typeof overrides === 'object') {
-    const customRaw = (fullKey && overrides[fullKey]) || (m && overrides[m])
-    const custom = normalizePricingOverride(customRaw)
-    if (custom) {
+    const hasFull = Boolean(fullKey && Object.hasOwn(overrides, fullKey) && overrides[fullKey] !== undefined && overrides[fullKey] !== null)
+    const hasModel = Boolean(m && Object.hasOwn(overrides, m) && overrides[m] !== undefined && overrides[m] !== null)
+    if (hasFull || hasModel) {
+      const customRaw = hasFull ? overrides[fullKey] : overrides[m]
+      const custom = normalizePricingOverride(customRaw)
+      if (custom) {
+        return {
+          ...custom,
+          matched: true,
+          isCustom: true,
+          isFree: custom.input === 0 && custom.cacheRead === 0 && custom.cacheWrite === 0 && custom.output === 0,
+          source: 'Custom Override',
+        }
+      }
       return {
-        ...custom,
-        matched: true,
+        input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+        matched: false,
+        invalidOverride: true,
         isCustom: true,
-        isFree: custom.input === 0 && custom.cacheRead === 0 && custom.cacheWrite === 0 && custom.output === 0,
-        source: 'Custom Override',
+        approximate: false,
+        isFree: false,
+        source: 'Invalid Override',
       }
     }
   }
@@ -488,9 +574,72 @@ function activeRateForStep(pricing, billedInput) {
   return chosen
 }
 
+function parseSafeTokenCountBigInt(val) {
+  if (val === undefined || val === null) return 0n
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) return null
+  return BigInt(val)
+}
+
+function activeRateForStepExact(pricing, billedInputBigInt) {
+  if (!pricing || !Array.isArray(pricing.tiers) || pricing.tiers.length === 0) {
+    return { ok: true, rate: pricing }
+  }
+  let chosen = pricing
+  for (const tier of pricing.tiers) {
+    const threshold = parseSafeTokenCountBigInt(tier?.inputTokensAbove)
+    if (threshold === null) return { ok: false, error: 'invalid_tier_threshold' }
+    if (billedInputBigInt > threshold) {
+      chosen = { ...pricing, ...tier }
+    }
+  }
+  return { ok: true, rate: chosen }
+}
+
+/**
+ * Calculate exact picodollar (`10^-12 USD`) cost for one recorded step in decimal fixed-point BigInt arithmetic.
+ * Fails closed (`{ ok: false, error }`) on unpriced models, invalid/non-integer tokens, or >6-decimal rates.
+ */
+export function calculateStepCostPico(step, pricing) {
+  if (!step || typeof step !== 'object') return { ok: false, error: 'invalid_step' }
+  if (!pricing || !pricing.matched) {
+    return { ok: false, error: pricing?.invalidOverride ? 'invalid_override' : 'unpriced_model' }
+  }
+  const uncachedInput = parseSafeTokenCountBigInt(step.uncachedInput)
+  const cacheRead = parseSafeTokenCountBigInt(step.cacheRead)
+  const cacheWrite = parseSafeTokenCountBigInt(step.cacheWrite)
+  const output = parseSafeTokenCountBigInt(step.output)
+  if (uncachedInput === null || cacheRead === null || cacheWrite === null || output === null) {
+    return { ok: false, error: 'invalid_token_count' }
+  }
+  const billedInput = (step.billedInput === undefined || step.billedInput === null)
+    ? (uncachedInput + cacheRead + cacheWrite)
+    : parseSafeTokenCountBigInt(step.billedInput)
+  if (billedInput === null) {
+    return { ok: false, error: 'invalid_billed_input' }
+  }
+
+  const tierRes = activeRateForStepExact(pricing, billedInput)
+  if (!tierRes.ok) return { ok: false, error: tierRes.error }
+  const rate = tierRes.rate
+
+  const rIn = parseNonNegativeDecimalToScaledBigInt(rate.input, PRICING_RATE_MAX_DECIMALS)
+  const rawWrite = rate.cacheWrite !== undefined ? rate.cacheWrite : rate.input
+  const rWrite = parseNonNegativeDecimalToScaledBigInt(rawWrite, PRICING_RATE_MAX_DECIMALS)
+  const rRead = parseNonNegativeDecimalToScaledBigInt(rate.cacheRead, PRICING_RATE_MAX_DECIMALS)
+  const rOut = parseNonNegativeDecimalToScaledBigInt(rate.output, PRICING_RATE_MAX_DECIMALS)
+  if (rIn === null || rWrite === null || rRead === null || rOut === null) {
+    return { ok: false, error: 'unsupported_rate_precision_or_value' }
+  }
+
+  const pico = (uncachedInput * rIn) + (cacheWrite * rWrite) + (cacheRead * rRead) + (output * rOut)
+  return { ok: true, pico }
+}
+
 /** Calculate exact USD cost for one recorded step using its bound model pricing. */
 export function calculateStepCost(step, pricing) {
   if (!step || !pricing || !pricing.matched) return 0
+  const exact = calculateStepCostPico(step, pricing)
+  if (exact.ok) return scaledPicoToNumber(exact.pico)
   const uncachedInput = numOr(step.uncachedInput, 0)
   const cacheRead = numOr(step.cacheRead, 0)
   const cacheWrite = numOr(step.cacheWrite, 0)
@@ -508,10 +657,21 @@ export function calculateStepCost(step, pricing) {
 /** Calculate total, per-role, and per-model USD cost for an ordered step list. */
 export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}) {
   const list = Array.isArray(steps) ? steps : []
-  let totalUsd = 0
-  const byRole = { planner: 0, executor: 0, reviewer: 0, single: 0 }
+  let totalUsdFloat = 0
+  let totalPico = 0n
+  let exactValid = true
+  const exactErrors = []
+  const byRoleFloat = { planner: 0, executor: 0, reviewer: 0, single: 0 }
+  const byRolePico = { planner: 0n, executor: 0n, reviewer: 0n, single: 0n }
   const byModel = {}
+  const byModelPico = Object.create(null)
   const byRoleModel = { planner: {}, executor: {}, reviewer: {}, single: {} }
+  const byRoleModelPico = {
+    planner: Object.create(null),
+    executor: Object.create(null),
+    reviewer: Object.create(null),
+    single: Object.create(null),
+  }
   const unpricedSet = new Set()
   const approximateSet = new Set()
   const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
@@ -525,10 +685,18 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
     if (!pricing.matched && key !== 'unknown') unpricedSet.add(key)
     else if (pricing.approximate && key !== 'unknown') approximateSet.add(key)
 
-    const usd = calculateStepCost(s, pricing)
-    totalUsd += usd
+    const exactStep = calculateStepCostPico(s, pricing)
+    const usd = exactStep.ok ? scaledPicoToNumber(exactStep.pico) : calculateStepCost(s, pricing)
+    if (exactStep.ok) {
+      totalPico += exactStep.pico
+    } else {
+      exactValid = false
+      exactErrors.push(exactStep.error)
+    }
+    totalUsdFloat += usd
     const role = s?.role === 'planner' || s?.role === 'executor' || s?.role === 'reviewer' ? s.role : 'single'
-    byRole[role] += usd
+    byRoleFloat[role] += usd
+    if (exactStep.ok) byRolePico[role] += exactStep.pico
 
     if (!byModel[key]) {
       byModel[key] = {
@@ -539,9 +707,11 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
         stepCount: 0,
         pricing,
       }
+      byModelPico[key] = 0n
     }
     byModel[key].usd += usd
     byModel[key].stepCount += 1
+    if (exactStep.ok) byModelPico[key] += exactStep.pico
 
     if (!byRoleModel[role][key]) {
       byRoleModel[role][key] = {
@@ -552,14 +722,38 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
         stepCount: 0,
         pricing,
       }
+      byRoleModelPico[role][key] = 0n
     }
     byRoleModel[role][key].usd += usd
     byRoleModel[role][key].stepCount += 1
+    if (exactStep.ok) byRoleModelPico[role][key] += exactStep.pico
+  }
+
+  const byRole = {
+    planner: exactValid ? scaledPicoToNumber(byRolePico.planner) : byRoleFloat.planner,
+    executor: exactValid ? scaledPicoToNumber(byRolePico.executor) : byRoleFloat.executor,
+    reviewer: exactValid ? scaledPicoToNumber(byRolePico.reviewer) : byRoleFloat.reviewer,
+    single: exactValid ? scaledPicoToNumber(byRolePico.single) : byRoleFloat.single,
+  }
+  if (exactValid) {
+    for (const key of Object.keys(byModel)) {
+      byModel[key].usd = scaledPicoToNumber(byModelPico[key])
+    }
+    for (const role of Object.keys(byRoleModel)) {
+      for (const key of Object.keys(byRoleModel[role])) {
+        byRoleModel[role][key].usd = scaledPicoToNumber(byRoleModelPico[role][key])
+      }
+    }
   }
 
   return {
-    totalUsd,
+    totalUsd: exactValid ? scaledPicoToNumber(totalPico) : totalUsdFloat,
+    totalUsdPico: exactValid ? totalPico : null,
+    totalUsdDecimal: exactValid ? formatScaledUsd(totalPico) : null,
+    exact: exactValid,
+    exactErrors,
     byRole,
+    byRolePico: exactValid ? byRolePico : null,
     byModel,
     byRoleModel,
     unpricedModels: [...unpricedSet],

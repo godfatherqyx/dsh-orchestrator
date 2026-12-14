@@ -9,17 +9,27 @@ import { HANDBACK_TOOL, HANDOFF_TOOL } from './protocol.js'
 import { aggregateSessionTelemetry } from './telemetry.js'
 
 export function createSessionUsdReader({ telemetry, store, canAccessSession = () => true }) {
-  return (sessionId) => {
+  const readExact = (sessionId) => {
     try {
       const agg = aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession })
-      if (!agg || !Array.isArray(agg.steps) || agg.steps.length === 0) return 0
+      if (!agg || !Array.isArray(agg.steps) || agg.steps.length === 0) {
+        return { ok: true, usdPico: 0n, usd: 0, usdDecimal: '0' }
+      }
       const cost = calculateStepsCost(agg.steps, store.getPricingOverrides())
-      if (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0) return null
-      return Number.isFinite(cost.totalUsd) ? cost.totalUsd : null
+      if (!cost.exact || typeof cost.totalUsdPico !== 'bigint' || (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0)) {
+        return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: cost.exactErrors?.[0] || 'unpriced_or_inexact' }
+      }
+      return { ok: true, usdPico: cost.totalUsdPico, usd: cost.totalUsd, usdDecimal: cost.totalUsdDecimal }
     } catch {
-      return null
+      return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: 'telemetry_read_failed' }
     }
   }
+  const reader = (sessionId) => {
+    const res = readExact(sessionId)
+    return res.ok && Number.isFinite(res.usd) ? res.usd : null
+  }
+  reader.readExact = readExact
+  return reader
 }
 
 export function createSessionAccessCheck(ctx) {

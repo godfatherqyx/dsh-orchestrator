@@ -5,7 +5,7 @@ import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog
 import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, resolveContractOwner, validateContractSubmit } from './contract.js'
 import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
 import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
-import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
+import { estimateSwitchColdCost, getLongContextTierThreshold, parseUsdToPico } from './pricing.js'
 import {
   analyzePlanCoverage,
   buildCleanSlateBrief,
@@ -3620,10 +3620,24 @@ export class OrchestratorController {
       }
     }
 
-    if ((effective.sessionBudgetUsd || 0) > 0) {
-      const spend = typeof this.getSessionUsd === 'function' ? this.getSessionUsd(sessionId) : null
-      if (spend === null || spend >= effective.sessionBudgetUsd) {
+    const rawBudget = effective.sessionBudgetUsd
+    if (rawBudget !== undefined && rawBudget !== null && rawBudget !== 0) {
+      const capPico = parseUsdToPico(rawBudget)
+      if (capPico === null) {
         return { ok: false, action: 'submit', error: 'USD budget cap reached or model pricing unknown; paid dispatch paused.' }
+      }
+      if (capPico > 0n) {
+        let spendPico = null
+        if (typeof this.getSessionUsd?.readExact === 'function') {
+          const exact = this.getSessionUsd.readExact(sessionId)
+          if (exact?.ok && typeof exact.usdPico === 'bigint') spendPico = exact.usdPico
+        } else if (typeof this.getSessionUsd === 'function') {
+          const spend = this.getSessionUsd(sessionId)
+          spendPico = parseUsdToPico(spend)
+        }
+        if (spendPico === null || spendPico >= capPico) {
+          return { ok: false, action: 'submit', error: 'USD budget cap reached or model pricing unknown; paid dispatch paused.' }
+        }
       }
     }
 
