@@ -32,12 +32,13 @@ export function parseNonNegativeDecimalToScaledBigInt(value, maxDecimals = USD_B
   } else {
     return null
   }
+  if (raw.length > 64) return null
   const m = raw.match(/^(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/)
   if (!m) return null
   const intDigits = m[1] || '0'
   const fracDigits = m[2] ?? m[3] ?? ''
   const exp = m[4] ? Number.parseInt(m[4], 10) : 0
-  if (!Number.isSafeInteger(exp)) return null
+  if (!Number.isSafeInteger(exp) || exp < -32 || exp > 32) return null
 
   const combined = intDigits + fracDigits
   const decIndex = intDigits.length + exp
@@ -57,6 +58,7 @@ export function parseNonNegativeDecimalToScaledBigInt(value, maxDecimals = USD_B
   normFrac = normFrac.replace(/0+$/, '')
   if (normFrac.length > maxDecimals) return null
   normInt = normInt.replace(/^0+(?=\d)/, '') || '0'
+  if (normInt.length > 24) return null
   return BigInt(normInt + normFrac.padEnd(maxDecimals, '0'))
 }
 
@@ -654,8 +656,11 @@ export function calculateStepCost(step, pricing) {
   return (inputCost + cacheWriteCost + cacheReadCost + outputCost) / 1_000_000
 }
 
-/** Calculate total, per-role, and per-model USD cost for an ordered step list. */
-export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}) {
+/**
+ * Calculate total, per-role, and per-model USD cost with internal BigInt picodollar metadata
+ * separated from the JSON-safe numeric DTO.
+ */
+export function calculateStepsCostExact(steps, overrides = {}, runtimeCostsByKey = {}) {
   const list = Array.isArray(steps) ? steps : []
   let totalUsdFloat = 0
   let totalPico = 0n
@@ -746,19 +751,28 @@ export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}
     }
   }
 
-  return {
+  const dto = {
     totalUsd: exactValid ? scaledPicoToNumber(totalPico) : totalUsdFloat,
-    totalUsdPico: exactValid ? totalPico : null,
-    totalUsdDecimal: exactValid ? formatScaledUsd(totalPico) : null,
-    exact: exactValid,
-    exactErrors,
     byRole,
-    byRolePico: exactValid ? byRolePico : null,
     byModel,
     byRoleModel,
     unpricedModels: [...unpricedSet],
     approximateModels: [...approximateSet],
   }
+
+  return {
+    exact: exactValid,
+    totalUsdPico: exactValid ? totalPico : null,
+    totalUsdDecimal: exactValid ? formatScaledUsd(totalPico) : null,
+    byRolePico: exactValid ? byRolePico : null,
+    exactErrors,
+    dto,
+  }
+}
+
+/** Calculate total, per-role, and per-model USD cost for an ordered step list (JSON-safe DTO). */
+export function calculateStepsCost(steps, overrides = {}, runtimeCostsByKey = {}) {
+  return calculateStepsCostExact(steps, overrides, runtimeCostsByKey).dto
 }
 
 function stepRouteKeyForPricing(step) {

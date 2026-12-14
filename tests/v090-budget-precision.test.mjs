@@ -4,15 +4,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { handleOrchestratorCommand } from '../src/commands.js'
 import { ContractStore } from '../src/contract-store.js'
 import { createSessionUsdReader, wireOrchestratorHost } from '../src/host-wiring.js'
 import {
   calculateStepCostPico,
   calculateStepsCost,
+  calculateStepsCostExact,
   parseUsdToPico,
   PRICING_RATE_MAX_DECIMALS,
   USD_BUDGET_MAX_DECIMALS,
 } from '../src/pricing.js'
+import { createOrchestratorRemote } from '../src/remote.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { OrchestratorStore } from '../src/storage.js'
 import { TelemetryStore } from '../src/telemetry.js'
@@ -234,13 +237,14 @@ test('budget precision #4: order invariance, 272K tiering, 10,000-step long sequ
     { provider: 'openai', model: 'gpt-6.2-sol', role: 'reviewer', uncachedInput: 12500, cacheRead: 35000, cacheWrite: 2500, output: 750 },
     { provider: 'workbuddy', model: 'hy4flash-free', role: 'executor', uncachedInput: 50000, cacheRead: 10000, cacheWrite: 0, output: 2000 },
   ]
-  const forward = calculateStepsCost(mixedSteps)
-  const reversed = calculateStepsCost([...mixedSteps].reverse())
+  const forward = calculateStepsCostExact(mixedSteps)
+  const reversed = calculateStepsCostExact([...mixedSteps].reverse())
   assert.equal(forward.exact, true)
   assert.equal(reversed.exact, true)
   assert.equal(forward.totalUsdPico, reversed.totalUsdPico)
-  assert.equal(forward.totalUsd, reversed.totalUsd)
+  assert.equal(forward.dto.totalUsd, reversed.dto.totalUsd)
   assert.equal(forward.byRolePico.planner + forward.byRolePico.executor + forward.byRolePico.reviewer + forward.byRolePico.single, forward.totalUsdPico)
+  assert.doesNotThrow(() => JSON.stringify(calculateStepsCost(mixedSteps)))
 
   // Long sequence: 10,000 x 10 uncached input tokens of gpt-6.3-astra ($8/1M) = exact $0.8
   const longSeq = Array.from({ length: 10000 }, (_, idx) => ({
@@ -252,13 +256,15 @@ test('budget precision #4: order invariance, 272K tiering, 10,000-step long sequ
     cacheWrite: 0,
     output: 0,
   }))
-  const longRes = calculateStepsCost(longSeq)
-  assert.equal(longRes.exact, true)
-  assert.equal(longRes.totalUsdPico, 800_000_000_000n)
-  assert.equal(longRes.totalUsd, 0.8)
-  assert.equal(longRes.byRole.planner, 0.4)
-  assert.equal(longRes.byRole.executor, 0.4)
-  assert.equal(longRes.byModel['openai-codex/gpt-6.3-astra'].usd, 0.8)
+  const longExact = calculateStepsCostExact(longSeq)
+  const longDto = calculateStepsCost(longSeq)
+  assert.equal(longExact.exact, true)
+  assert.equal(longExact.totalUsdPico, 800_000_000_000n)
+  assert.equal(longDto.totalUsd, 0.8)
+  assert.equal(longDto.byRole.planner, 0.4)
+  assert.equal(longDto.byRole.executor, 0.4)
+  assert.equal(longDto.byModel['openai-codex/gpt-6.3-astra'].usd, 0.8)
+  assert.doesNotThrow(() => JSON.stringify(longDto))
 })
 
 test('budget precision #5: child session workers and failed assistant/attempt steps count toward sessionBudgetUsd', async () => {
@@ -339,12 +345,13 @@ test('budget precision #6: unpriced models, invalid overrides, unsupported preci
     assert.equal(blockedUnpriced.ok, false)
 
     // Invalid override (even if official model exists) fails closed instead of falling back
-    const invalidOvCost = calculateStepsCost(
+    const invalidOvCost = calculateStepsCostExact(
       [{ provider: 'openai', model: 'gpt-6.2-sol', role: 'planner', uncachedInput: 100, cacheRead: 0, cacheWrite: 0, output: 0 }],
       { 'openai/gpt-6.2-sol': { input: Number.NaN, cacheRead: 0, output: 10 } },
     )
     assert.equal(invalidOvCost.exact, false)
     assert.equal(invalidOvCost.totalUsdPico, null)
+    assert.doesNotThrow(() => JSON.stringify(invalidOvCost.dto))
 
     // Unsupported cap precision (>12 decimals) or NaN cap fails closed
     h.store.updateGlobal({ sessionBudgetUsd: 0.1234567890123 })
@@ -356,4 +363,84 @@ test('budget precision #6: unpriced models, invalid overrides, unsupported preci
     await h?.contracts?.flush?.()
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('budget precision #7: getTelemetry, getState, and /orchestrator usage JSON round-trip cleanly without BigInt leakage', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-bp-7-'))
+  let h
+  try {
+    await writeFile(join(dir, 'a.js'), 'export const a = 1\n', 'utf8')
+    h = await createBudgetHarness(dir, { sessionBudgetUsd: 0.8 })
+    const sid = h.agent.id
+    h.recordStep(h.agent.session, { provider: 'openai-codex', model: 'gpt-6.3-astra', role: 'planner', uncachedInput: 12500 })
+    h.recordStep(h.agent.session, { provider: 'openai-codex', model: 'gpt-6.3-astra', role: 'executor', uncachedInput: 50000 })
+    h.telemetry.recordSessionEvent(
+      { id: 'worker-json-1', header: { cwd: dir } },
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'openai-codex', model: 'gpt-6.3-astra' } }, usage: makeUsage(37500, 0, 0, 0) } },
+      'executor',
+      { provider: 'openai-codex', model: 'gpt-6.3-astra' },
+      { parentSessionId: sid, workerKind: 'subagent' },
+    )
+
+    const llm = {
+      listProviders: () => [{ id: 'openai' }, { id: 'workbuddy' }],
+      listModels: async (p) => (p === 'openai' ? [{ id: 'gpt-6.2-sol' }] : [{ id: 'hy4flash-free' }]),
+    }
+    const remote = createOrchestratorRemote({
+      store: h.store,
+      telemetry: h.telemetry,
+      controller: h.controller,
+      llm,
+      getAgents: () => [h.agent],
+      getAgent: (id) => (id === sid ? h.agent : undefined),
+    })
+
+    const tel = await remote.getTelemetry(sid)
+    const telJson = JSON.stringify(tel)
+    const telParsed = JSON.parse(telJson)
+    assert.equal(telParsed.session.cost.totalUsd, 0.8)
+    assert.equal(telParsed.session.cost.totalUsdPico, undefined)
+    assert.equal(telParsed.session.cost.byRolePico, undefined)
+
+    const st = await remote.getState(sid)
+    const stParsed = JSON.parse(JSON.stringify(st))
+    assert.equal(stParsed.session.phase, 'planning')
+    assert.equal(stParsed.session.budgetStatus.actualUsd, 0.8)
+
+    const overview = await remote.getState()
+    const overviewParsed = JSON.parse(JSON.stringify(overview))
+    assert.ok(Array.isArray(overviewParsed.sessions))
+    assert.ok(overviewParsed.sessions.some((s) => s.sessionId === sid))
+
+    const report = await remote.exportReport('json', sid)
+    const reportParsed = JSON.parse(JSON.stringify(report))
+    assert.ok(reportParsed)
+
+    const usageCmd = await handleOrchestratorCommand({
+      agent: h.agent,
+      rawInput: 'usage',
+      controller: h.controller,
+      store: h.store,
+      llm,
+      telemetry: h.telemetry,
+    })
+    assert.equal(usageCmd.kind, 'success')
+    assert.match(usageCmd.text, /\$0\.800/)
+  } finally {
+    await h?.store?.flush?.()
+    await h?.telemetry?.flush?.()
+    await h?.contracts?.flush?.()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('budget precision #8: parseNonNegativeDecimalToScaledBigInt rejects oversized inputs and extreme exponents before repeat/padEnd', () => {
+  assert.equal(parseUsdToPico('1e10000000'), null)
+  assert.equal(parseUsdToPico('1e-10000000'), null)
+  assert.equal(parseUsdToPico('1e33'), null)
+  assert.equal(parseUsdToPico('1e-33'), null)
+  assert.equal(parseUsdToPico('1'.repeat(100)), null)
+  assert.equal(parseUsdToPico(`1.${'0'.repeat(100)}`), null)
+  assert.equal(parseUsdToPico('1'.repeat(25)), null)
+  assert.equal(parseUsdToPico('0.000000000001000000000000'), 1n)
 })
