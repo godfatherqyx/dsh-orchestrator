@@ -53,6 +53,16 @@ export const PROVIDER_MODEL_PRICING = Object.freeze({
 
 export const OFFICIAL_MODEL_PRICING = Object.freeze({
   // ---- OpenAI ----
+  'gpt-6.3-astra': freezeRate({
+    input: 8.0,
+    cacheRead: 0.4,
+    cacheWrite: 10.0,
+    output: 40.0,
+    tiers: [{ inputTokensAbove: 272000, input: 16.0, cacheRead: 0.8, cacheWrite: 20.0, output: 60.0 }],
+    source: 'OpenAI Official',
+    verifiedAt: '2026-12-13',
+    note: 'Standard, 30m cache writes; 12h writes cost $20/M (short) or $40/M (long).',
+  }),
   'gpt-6.2-sol': freezeRate({
     input: 2.0,
     cacheRead: 0.1,

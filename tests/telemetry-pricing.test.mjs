@@ -156,6 +156,18 @@ test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner
   }
 })
 
+test('pricing: GPT-6.3 Astra on Codex uses long-context rates only above 272K input tokens', () => {
+  const price = resolveModelPricing('openai-codex', 'gpt-6.3-astra')
+  assert.equal(price.matched, true)
+  assert.equal(price.source, 'OpenAI Official')
+  assert.deepEqual([price.input, price.cacheRead, price.cacheWrite, price.output], [8, 0.4, 10, 40])
+  assert.equal(getLongContextTierThreshold('openai', 'gpt-6.3-astra'), 272000)
+
+  const step = { uncachedInput: 100000, cacheRead: 160000, cacheWrite: 12000, output: 1000 }
+  assert.equal(calculateStepCost(step, price), 1.024)
+  assert.equal(calculateStepCost({ ...step, uncachedInput: 100001 }, price), 2.028016)
+})
+
 test('pricing: model-bound official rates, free promos, long-context tiers, and overrides', () => {
   const sol = resolveModelPricing('openai', 'gpt-6.2-sol')
   assert.equal(sol.matched, true)
