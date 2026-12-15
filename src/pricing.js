@@ -687,7 +687,12 @@ export function calculateStepsCostExact(steps, overrides = {}, runtimeCostsByKey
     const rawKey = provider && model ? `${provider}/${model}` : (model || provider || 'unknown')
     const key = unsafe.has(rawKey) ? 'unknown' : rawKey
     const pricing = resolveModelPricing(provider, model, overrides, runtimeCostsByKey[key] || null)
-    if (!pricing.matched && key !== 'unknown') unpricedSet.add(key)
+    const hasUsage = numOr(s?.uncachedInput, 0) > 0
+      || numOr(s?.cacheRead, 0) > 0
+      || numOr(s?.cacheWrite, 0) > 0
+      || numOr(s?.output, 0) > 0
+      || numOr(s?.billedInput, 0) > 0
+    if (!pricing.matched && (key !== 'unknown' || hasUsage)) unpricedSet.add(key)
     else if (pricing.approximate && key !== 'unknown') approximateSet.add(key)
 
     const exactStep = calculateStepCostPico(s, pricing)

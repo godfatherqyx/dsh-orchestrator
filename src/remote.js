@@ -679,12 +679,19 @@ export function createOrchestratorRemote({
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
+      const enrichedChildren = (agg.childSessions || []).map((c) => {
+        const cTel = telemetry.getSessionTelemetry(c.sessionId)
+        const cCost = calculateStepsCost(cTel.steps, overrides, runtimeCosts)
+        return Array.isArray(cCost.unpricedModels) && cCost.unpricedModels.length > 0
+          ? { ...c, unpricedModels: cCost.unpricedModels }
+          : c
+      })
       const sessionTel = {
         sessionId: agg.sessionId,
         updatedAt: agg.updatedAt,
         steps: agg.steps,
         summary: agg.summary,
-        childSessions: agg.childSessions,
+        childSessions: enrichedChildren,
       }
       if (agg.steps.length > 0) {
         const eff = store.getEffective(sessionId)

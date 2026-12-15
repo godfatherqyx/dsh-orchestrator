@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
@@ -153,6 +153,63 @@ export class ContractStore {
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
     await writeFile(tmp, content, 'utf8')
     await rename(tmp, file)
+  }
+
+  _atomicWriteSync(file, content) {
+    mkdirSync(this.dir, { recursive: true })
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, file)
+  }
+
+  /**
+   * Synchronously converge an active non-pending contract ledger (`running`/`reviewing`)
+   * to `paused` on host cold restart. Ledgers with `pendingActionId` are left untouched
+   * so human `/orchestrator contract reconcile` remains explicit.
+   */
+  pauseActiveOnColdRestartSync(sessionId) {
+    const file = this._fileFor(sessionId)
+    if (!file || this.isReadOnlyProtected(sessionId)) return null
+    const current = this.getCached(sessionId) || this.loadSessionSync(sessionId)
+    if (!current || current._newerVersion || this.isReadOnlyProtected(sessionId) || current.pendingActionId) {
+      return null
+    }
+    if (current.workStatus !== 'running' && current.workStatus !== 'reviewing') {
+      return null
+    }
+    const hasPassedItem = Array.isArray(current.items) && current.items.some((i) => i && i.status === 'passed')
+    const verificationStatus = current.verificationStatus === 'verified'
+      ? 'verified'
+      : (hasPassedItem ? 'partial' : 'unverified')
+    const payload = {
+      schemaVersion: CONTRACT_LEDGER_SCHEMA_VERSION,
+      taskId: current.taskId,
+      generation: current.generation || 1,
+      contractRev: current.contractRev || 1,
+      workRev: current.workRev || 0,
+      owner: current.owner || 'inline',
+      workStatus: 'paused',
+      verificationStatus,
+      items: Array.isArray(current.items) ? current.items : [],
+      checks: Array.isArray(current.checks) ? current.checks : [],
+      riskIds: [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'interrupted_restart'])],
+      remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
+      dedupedFailures: Array.isArray(current.dedupedFailures) ? current.dedupedFailures : [],
+      pendingActionId: null,
+      settledActionIds: Array.isArray(current.settledActionIds) ? current.settledActionIds.slice(-32) : [],
+      settledActions: Array.isArray(current.settledActions) ? current.settledActions.slice(-32) : [],
+      reconciledActions: Array.isArray(current.reconciledActions) ? current.reconciledActions.slice(-16) : [],
+      archivedTasks: Array.isArray(current.archivedTasks) ? current.archivedTasks.slice(-8) : [],
+      outcome: 'interrupted_restart',
+      updatedAt: Date.now(),
+    }
+    try {
+      this._atomicWriteSync(file, JSON.stringify(payload, null, 2))
+      this._cache.set(sessionId, payload)
+      return payload
+    } catch {
+      return null
+    }
   }
 
   saveSession(sessionId, record) {

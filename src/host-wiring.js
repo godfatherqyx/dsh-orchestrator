@@ -288,12 +288,39 @@ export function buildToolDefinitions({ controller }) {
   return { handoffToolDef, handbackToolDef, contractToolDef }
 }
 
+function extractRouteFromModel(modelLike) {
+  if (!modelLike || typeof modelLike !== 'object') return null
+  const cur = typeof modelLike.current === 'function' ? modelLike.current() : modelLike
+  const provider = String(cur?.provider || '').trim()
+  const model = String(cur?.model || '').trim()
+  if (!provider || !model) return null
+  const effort = String(cur?.reasoningEffort || '').trim()
+  return effort ? { provider, model, reasoningEffort: effort } : { provider, model }
+}
+
 export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, defineTool, canAccessSession }) {
   const agentHooks = new Map()
+  const childAgentRoutes = new Map()
+  const rememberChildRoute = (agent) => {
+    const sid = agent?.id || agent?.session?.id
+    if (!sid) return
+    const isSub = controller.isSubagentSession(agent) || Boolean(controller.resolveParentSessionId(agent?.session || agent))
+    if (!isSub) return
+    const route = extractRouteFromModel(agent?.model)
+    if (!route) return
+    if (childAgentRoutes.size >= 200 && !childAgentRoutes.has(sid)) {
+      const oldest = childAgentRoutes.keys().next().value
+      if (oldest) childAgentRoutes.delete(oldest)
+    }
+    childAgentRoutes.set(sid, route)
+  }
 
   const attachAgent = (agent) => {
     if (!agent || agentHooks.has(agent)) return
-    if (controller.isSubagentSession(agent)) return
+    if (controller.isSubagentSession(agent) || controller.resolveParentSessionId(agent?.session || agent)) {
+      rememberChildRoute(agent)
+      return
+    }
     const disposers = []
     controller.onAgentCreated(agent)
     disposers.push(agent.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
@@ -351,7 +378,20 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
           const pEff = store.getEffective(parentSessionId)
           const managed = controller.isManagedWorker(session.id)
           const roleHint = (managed && pEff.enabled && pEff.planner && pEff.executor) ? 'executor' : 'single'
-          const routeHint = managed ? (pEff.executor || null) : null
+          let routeHint = managed ? (pEff.executor || null) : null
+          if (!routeHint) {
+            const liveChild = typeof ctx.agents?.get === 'function' ? ctx.agents.get(session.id) : null
+            const liveRoute = extractRouteFromModel(liveChild?.model)
+            if (liveRoute) {
+              rememberChildRoute({ id: session.id, session, model: liveRoute })
+              routeHint = liveRoute
+            } else {
+              routeHint = extractRouteFromModel(session.model)
+                || extractRouteFromModel(session.header?.model)
+                || childAgentRoutes.get(session.id)
+                || null
+            }
+          }
           telemetry.recordSessionEvent(session, event, roleHint, routeHint, {
             parentSessionId,
             workerKind: managed ? 'isolated_worker' : 'subagent',

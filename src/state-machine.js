@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, resolveContractOwner, validateContractSubmit } from './contract.js'
@@ -619,6 +619,17 @@ export class OrchestratorController {
           summary: `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`,
         })
         reconciled += 1
+      } else if (ledger && !ledger.pendingActionId && (ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
+        const pausedLedger = this.contracts?.pauseActiveOnColdRestartSync?.(sessionId)
+        if (pausedLedger) {
+          this.store.pushHistory(sessionId, {
+            type: 'cold_restart',
+            fromModel: '(contract)',
+            toModel: '(planner)',
+            summary: `Cold restart: interrupted contract ${pausedLedger.taskId} paused (${pausedLedger.verificationStatus}); review or re-submit from Planning`,
+          })
+          reconciled += 1
+        }
       }
 
       if (Array.isArray(state.activeWorkers) && state.activeWorkers.length > 0) {
@@ -2557,11 +2568,13 @@ export class OrchestratorController {
     return !contractPath
   }
 
-  _freezeContractNotice(text) {
+  _freezeContractNotice(text, summary = '') {
+    const cleanSummary = String(summary || text || 'Orchestrator contract notice').trim().slice(0, 140)
     return Object.freeze({
+      id: randomUUID(),
       role: 'user',
       content: Object.freeze([Object.freeze({ type: 'text', text })]),
-      source: Object.freeze({ kind: 'dsh-orchestrator', form: 'notice' }),
+      source: Object.freeze({ kind: 'dsh-orchestrator', form: 'notice', summary: cleanSummary }),
     })
   }
 
