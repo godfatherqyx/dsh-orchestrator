@@ -107,7 +107,7 @@ export function exportTelemetryReport({
       'orchestrationTaxUsd',
       'savedUsd',
       // Legacy CSV column name retained for backward compatibility; equals `actualUsd / completedTurns` (blank when `completedTurns === 0`; USD spend still accumulates).
-      // `completedTurns` excludes zero-handoff `self` turns and unverified (`paused`/`partial`/aborted) contract turns (`contractMode: "on"` counts only `verified` / `deliver_done`; legacy `off`/`record` counts finalized non-`self` turns without external acceptance guarantee). CSV and per-session RPC expose `costPerPassedTurn`; `impact` JSON exposes both `costPerCompletedTurn` and `costPerPassedTurn`.
+      // `completedTurns` excludes zero-handoff `self` turns and unverified (`paused`/`partial`/aborted) contract turns: non-pure-`self` turns entering contract execution require `deliver_done` (`verified`), whereas legacy-path turns (including fallback when `contractMode: "on"` does not activate) count finalized non-`self` turns without external acceptance guarantee. CSV and per-session RPC expose `costPerPassedTurn`; `impact` JSON exposes both `costPerCompletedTurn` and `costPerPassedTurn`.
       'costPerPassedTurn',
     ]
     const lines = [headers.join(',')]

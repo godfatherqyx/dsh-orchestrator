@@ -276,7 +276,8 @@ export function createOrchestratorRemote({
       const sessionExecSteps = tel?.byRole?.executor?.stepCount || 0
       const sessionPlannerSteps = tel?.byRole?.planner?.stepCount || 0
       // `completedTurns` excludes zero-handoff `self` turns and unverified (`paused`/`partial`/aborted) contract turns:
-      // under `contractMode: "on"` only `verified` (`deliver_done`) turns count; under legacy `off`/`record`, finalized non-`self` turns count without guaranteeing an external acceptance pass.
+      // non-pure-`self` turns that actually enter contract execution require `deliver_done` (`verified`) to increment `completedTurns`;
+      // turns on the legacy path (including fallback when `contractMode: "on"` does not activate) follow legacy finalized non-`self` counting without guaranteeing an external acceptance pass.
       // USD spend still accumulates when `completedTurns === 0`, while per-turn cost is `null`. Per-session RPC exposes `costPerPassedTurn`; `impact` exposes both `costPerCompletedTurn` and legacy alias `costPerPassedTurn`.
       const completedTurns = s.completedTurns || 0
       const costPerPassedTurn = (completedTurns > 0 && savings) ? (savings.actualUsd / completedTurns) : null
