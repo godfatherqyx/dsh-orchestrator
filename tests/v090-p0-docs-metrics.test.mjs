@@ -324,3 +324,98 @@ test('P0 usage & export: /orchestrator usage displays 0-step failed child attemp
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('P0 metrics #3: same-turn same-task resubmit across owner switch preserves hadContractLocalFixInTurn and resets at turn boundary', async () => {
+  const cases = [
+    { name: 'self->inline', firstOwner: 'self', secondOwner: 'inline', expected: [1, 0, 1], verifyNextTurnReset: true },
+    { name: 'inline->self', firstOwner: 'inline', secondOwner: 'self', expected: [1, 0, 1], verifyNextTurnReset: false },
+    { name: 'self->self', firstOwner: 'self', secondOwner: 'self', expected: [0, 0, 0], verifyNextTurnReset: false },
+    { name: 'inline->inline', firstOwner: 'inline', secondOwner: 'inline', expected: [1, 0, 1], verifyNextTurnReset: false },
+  ]
+
+  for (const tc of cases) {
+    const dir = await mkdtemp(join(tmpdir(), `dsh-p0-owner-${tc.name.replace(/[^a-z]/g, '')}-`))
+    let h
+    try {
+      const dataPath = join(dir, 'data.js')
+      await writeFile(dataPath, 'export const v = 0\n', 'utf8')
+      h = await createMetricsHarness(dir, { contractMode: 'on' })
+      h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update data.js' }] }, 1)
+
+      let editSeq = 0
+      const editDataFile = async (content) => {
+        editSeq += 1
+        const callId = `edit-${editSeq}`
+        await writeFile(dataPath, content, 'utf8')
+        h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { callId, name: 'edit', arguments: JSON.stringify({ filePath: dataPath }) } })
+        h.emitHost('tools/result', { agent: h.agent, callId }, { output: { cwd: dir }, isError: false })
+        h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { callId, isError: false } })
+      }
+
+      // Ground data.js so owner === 'self' is eligible whenever replanIf is empty.
+      h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { callId: 'read-data-1', name: 'read_file', arguments: JSON.stringify({ path: 'data.js' }) } })
+
+      const buildPayload = (ownerMode) => ({
+        action: 'submit',
+        summary: 'Update data.js',
+        plan: '1. Update data.js and pass check',
+        writeTargets: ['data.js'],
+        ...(ownerMode === 'inline' ? { replanIf: ['If check fails after adjudication, adjust plan'] } : {}),
+        items: [{ id: 'it-1', quote: 'Update data.js', expect: 'passes', checks: ['chk-1'] }],
+        checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+      })
+
+      const sub1 = await h.controller.executeContract(buildPayload(tc.firstOwner), { agent: h.agent })
+      assert.equal(sub1.ok, true, tc.name)
+      assert.equal(sub1.owner, tc.firstOwner, tc.name)
+
+      // 1st attempt fails -> executor_local_fix
+      await editDataFile('export const v = 1\n')
+      h.emitBash('chk-fail-1', 'node -e "process.exit(0)"', 1, 'fail 1')
+      assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), true, tc.name)
+
+      // 2nd attempt fails -> planner_adjudicate
+      await editDataFile('export const v = 2\n')
+      h.emitBash('chk-fail-2', 'node -e "process.exit(0)"', 1, 'fail 2')
+      assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), true, tc.name)
+
+      // Same-turn same-task resubmit, potentially switching owner
+      const sub2 = await h.controller.executeContract(buildPayload(tc.secondOwner), { agent: h.agent })
+      assert.equal(sub2.ok, true, tc.name)
+      assert.equal(sub2.owner, tc.secondOwner, tc.name)
+
+      // Passing check -> deliver_done
+      await editDataFile('export const v = 3\n')
+      h.emitBash('chk-pass-3', 'node -e "process.exit(0)"', 0, 'pass 3')
+      assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), false, tc.name)
+
+      const s = h.store.getSession(h.agent.id)
+      assert.deepEqual(
+        [s.completedTurns || 0, s.firstPassTurns || 0, s.reworkTurns || 0],
+        tc.expected,
+        `${tc.name} turn outcome mismatch`,
+      )
+
+      if (tc.verifyNextTurnReset) {
+        h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Clean follow-up: Update data.js' }] }, 2)
+        const subNext = await h.controller.executeContract(buildPayload('inline'), { agent: h.agent })
+        assert.equal(subNext.ok, true)
+        assert.equal(subNext.owner, 'inline')
+        await editDataFile('export const v = 4\n')
+        h.emitBash('chk-pass-4', 'node -e "process.exit(0)"', 0, 'pass 4')
+        assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), false)
+        const sAfter = h.store.getSession(h.agent.id)
+        assert.deepEqual(
+          [sAfter.completedTurns || 0, sAfter.firstPassTurns || 0, sAfter.reworkTurns || 0],
+          [2, 1, 1],
+          'true turn boundary must reset hadContractLocalFixInTurn',
+        )
+      }
+    } finally {
+      await h?.store?.flush?.()
+      await h?.telemetry?.flush?.()
+      await h?.contracts?.flush?.()
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})

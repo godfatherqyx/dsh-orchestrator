@@ -44,7 +44,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 ## Execution governance & soft budgets
 
 - Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step per-wave hard ceiling with up to `3` `resumeWorkerId` waves, `>=8×` single-file micro-edit alerts, and `5` planning nudges escalating at step `15`) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
-- Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) act as **soft** mid-turn guardrails (warning at 80% and alerting at 100% in UI/CLI without hard-killing an active turn mid-edit); under `contractMode: "on"`, `sessionBudgetUsd > 0` is additionally checked fail-closed in exact decimal fixed-point (`10^-12 USD`) prior to `orchestrator_contract submit` dispatch.
+- Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) act as **soft** mid-turn guardrails (set via `/orchestrator budget` CLI or Control Center, viewed via `/orchestrator status`, and surfacing 80% warning / 100% alert indicators in UI without hard-killing an active turn mid-edit); under `contractMode: "on"`, `sessionBudgetUsd > 0` is additionally checked fail-closed in exact decimal fixed-point (`10^-12 USD`) prior to `orchestrator_contract submit` dispatch.
 
 ## Compatibility
 

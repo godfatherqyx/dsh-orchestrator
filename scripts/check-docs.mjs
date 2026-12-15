@@ -108,31 +108,87 @@ if (/version:\s*'0\.8\.\d+'/.test(exportJs)) {
   errors.push('src/export.js must read version from package.json dynamically instead of hardcoding')
 }
 
-// 2b. current-version engines.dsh & peerDependencies sync (do NOT touch historical matrix rows)
+// 2b. current-version engines.dsh & peerDependencies sync (scoped; do NOT scan historical matrix rows)
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const extractSection = (text, headingRe) => {
+  const m = headingRe.exec(text)
+  if (!m) return ''
+  const rest = text.slice(m.index + m[0].length)
+  const next = rest.search(/^##\s+/m)
+  return next === -1 ? rest : rest.slice(0, next)
+}
+
 const currentDshRange = pkg?.engines?.dsh || ''
 const currentNodeRange = pkg?.engines?.node || ''
+const readmeZh = read('README.md')
+const readmeEn = read('README_en.md')
 const limitationsDoc = read('docs/LIMITATIONS.md')
-for (const [label, text] of [
-  ['README.md', read('README.md')],
-  ['README_en.md', read('README_en.md')],
-  ['docs/LIMITATIONS.md', limitationsDoc],
-  ['CONTRIBUTING.md', contribDoc],
-]) {
-  if (currentDshRange && !text.includes(currentDshRange)) {
-    errors.push(`${label} must declare current engines.dsh range (${currentDshRange})`)
-  }
-  if (currentNodeRange && !text.includes(currentNodeRange)) {
-    errors.push(`${label} must declare current engines.node range (${currentNodeRange})`)
-  }
+
+const zhCompatLine = readmeZh.match(/^- 兼容性：.*$/m)?.[0] || ''
+if (!zhCompatLine || (currentDshRange && !zhCompatLine.includes(currentDshRange)) || (currentNodeRange && !zhCompatLine.includes(currentNodeRange)) || zhCompatLine.includes('<0.3.0-0')) {
+  errors.push(`README.md compatibility line must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+const zhMatrixRow = readmeZh.match(new RegExp(`^\\|\\s*\`v${escapeRegex(pkg.version)}\`.*$`, 'm'))?.[0] || ''
+if (!zhMatrixRow || (currentDshRange && !zhMatrixRow.includes(currentDshRange)) || (currentNodeRange && !zhMatrixRow.includes(currentNodeRange)) || zhMatrixRow.includes('<0.3.0-0')) {
+  errors.push(`README.md v${pkg.version} matrix row must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+
+const enCompatLine = readmeEn.match(/^- Compatibility:.*$/m)?.[0] || ''
+if (!enCompatLine || (currentDshRange && !enCompatLine.includes(currentDshRange)) || (currentNodeRange && !enCompatLine.includes(currentNodeRange)) || enCompatLine.includes('<0.3.0-0')) {
+  errors.push(`README_en.md Compatibility line must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+const enMatrixRow = readmeEn.match(new RegExp(`^\\|\\s*\`v${escapeRegex(pkg.version)}\`.*$`, 'm'))?.[0] || ''
+if (!enMatrixRow || (currentDshRange && !enMatrixRow.includes(currentDshRange)) || (currentNodeRange && !enMatrixRow.includes(currentNodeRange)) || enMatrixRow.includes('<0.3.0-0')) {
+  errors.push(`README_en.md v${pkg.version} matrix row must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+
+const devSetupSection = extractSection(contribDoc, /^## Development setup$/m)
+if (!devSetupSection || (currentDshRange && !devSetupSection.includes(currentDshRange)) || (currentNodeRange && !devSetupSection.includes(currentNodeRange)) || devSetupSection.includes('<0.3.0-0')) {
+  errors.push(`CONTRIBUTING.md Development setup section must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+
+const limCompatSection = extractSection(limitationsDoc, /^## Compatibility$/m)
+const limEnginesLine = limCompatSection.match(/^- Requires DSH .*declared in `engines`.*$/m)?.[0] || ''
+if (!limEnginesLine || (currentDshRange && !limEnginesLine.includes(currentDshRange)) || (currentNodeRange && !limEnginesLine.includes(currentNodeRange)) || limEnginesLine.includes('<0.3.0-0')) {
+  errors.push(`docs/LIMITATIONS.md Compatibility engines line must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+}
+if (!limCompatSection || limCompatSection.includes('<0.3.0-0') || limCompatSection.includes('~4.1.0')) {
+  errors.push('docs/LIMITATIONS.md Compatibility section must not contain stale <0.3.0-0 or ~4.1.0')
 }
 for (const peerKey of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-typert-protocol', '@deepseek-ai/schemastery']) {
   const peerRange = pkg?.peerDependencies?.[peerKey]
-  if (peerRange && (!limitationsDoc.includes(peerKey) || !limitationsDoc.includes(peerRange))) {
-    errors.push(`docs/LIMITATIONS.md must document current peer dependency ${peerKey} (${peerRange})`)
+  if (peerRange && !limCompatSection.includes(`\`${peerKey}\` (\`${peerRange}\`)`)) {
+    errors.push(`docs/LIMITATIONS.md Compatibility section must bind exact peer dependency \`${peerKey}\` (\`${peerRange}\`)`)
   }
 }
-for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
-  for (const kw of ['contractMode', 'reconcile', 'orchestrator_contract']) {
+
+// 2c. negative controls on config/benchmark/completedTurns/contract docs
+if (configDoc.includes('Every key can be overridden per session from the composer pill')) {
+  errors.push('docs/CONFIG.md must not claim every key can be overridden from the composer pill')
+}
+if (readmeZh.includes('运行于 DSH `<0.3.0-0`')) {
+  errors.push('README.md v0.8.6 boundary must refer to engines.dsh declaration, not "运行于 DSH `<0.3.0-0>`"')
+}
+if (readmeEn.includes('run on DSH `<0.3.0-0>`')) {
+  errors.push('README_en.md v0.8.6 boundary must refer to engines.dsh declaration, not "run on DSH `<0.3.0-0>`"')
+}
+const staleCompletedTurnsRe = /completedTurns[\s\S]{0,160}(?:verified[、,\s]+paused|verified,\s*paused,\s*or\s*partial)/i
+for (const [label, text] of [
+  ['README.md', readmeZh],
+  ['README_en.md', readmeEn],
+  ['docs/DETAIL.md', detailDoc],
+  ['src/remote.js', read('src/remote.js')],
+  ['src/export.js', exportJs],
+]) {
+  if (staleCompletedTurnsRe.test(text)) {
+    errors.push(`${label} still contains inaccurate completedTurns paused/partial wording`)
+  }
+}
+for (const [label, text] of [['README.md', readmeZh], ['README_en.md', readmeEn], ['docs/DETAIL.md', detailDoc], ['docs/CONFIG.md', configDoc]]) {
+  if (text.includes('orchestrator_handoff_to_planner')) {
+    errors.push(`${label} contains stale typo orchestrator_handoff_to_planner`)
+  }
+  for (const kw of ['contractMode', 'reconcile', 'orchestrator_contract', 'abandoned_unverified']) {
     if (!text.includes(kw)) errors.push(`${label} must document ${kw}`)
   }
 }

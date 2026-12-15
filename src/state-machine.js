@@ -3821,7 +3821,9 @@ export class OrchestratorController {
     rt.hadExecutedInTurn = true
     rt.turnOutcomeRecorded = false
     rt.hadContractInTurn = true
-    rt.hadContractLocalFixInTurn = false
+    if (!isSameTask) {
+      rt.hadContractLocalFixInTurn = false
+    }
     rt.contractOutcomeInTurn = null
     rt.handoffReviewHint = contract.reviewHint
 

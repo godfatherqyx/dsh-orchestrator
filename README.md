@@ -85,7 +85,7 @@ flowchart LR
 - **何时用小模型直跑 / 失败再升级（`Direct / D2`）**：当廉价模型本身能力已很强且路由稳定时（如 `qwen-token-plan-cn` 下的 `DeepSeek-V4.1-Flash`），先让小模型直跑、失败再升级远比开局就用旗舰规划更省钱（`$0.024–$0.025/pass` vs `$0.095/pass`）且更快；可在插件中直接配合 `/orchestrator exec` 使用。
 - **升级 Planner 未必更划算**：将 `Luna` 的 Planner 从 `Sol` 升至 `Astra6.2` 后，虽然步数进一步压低（`79%`），但通过率反而由 `80%` 降至 `70%`、单通过成本升至 `$1.038`。
 - **详细数据**：完整中英文逐题报告与协议冻结清单见 [report-v086-summary.zh.md](https://github.com/godfatherqyx/dsh-orchestrator-benchmark/blob/main/docs/report-v086-summary.zh.md)。
-- **历史基线边界**：上述 `396` 条跑批数据采集自 **`v0.8.6`（`deeeb1e`，运行于 DSH `<0.3.0-0`、不含 `contractMode`）**，仅代表历史旧版表现，不代表 `v0.9.0` 在 `contractMode: off / record / on` 或 DSH `0.3.0-rc.2` 下的实测结果。
+- **历史基线边界**：上述 `396` 条跑批数据采集自 **`v0.8.6`（`deeeb1e`，`engines.dsh` 声明范围为 `<0.3.0-0`、不含 `contractMode`）**，仅代表历史旧版表现，不代表 `v0.9.0` 在 `contractMode: off / record / on` 或 DSH `0.3.0-rc.2` 下的实测结果。
 
 ---
 
@@ -121,7 +121,7 @@ flowchart LR
 | **执行卸载率（Step Offload Rate）** | 统计由低成本 Executor 承担的步骤占比（典型经验范围 70%–95%，非保证值） |
 | **全量 / 稳态 / 切换缓存三指标** | 主数字展示真实**全量缓存命中率**（Overall），并按**单会话维度**（不跨会话混算）拆出**同模型（含思考强度）连续稳态命中率**（Steady）与**切换首步命中率 / 切换次数 / 消耗未缓存 Token**（Switch S1） |
 | **分角色 × 分模型 Token 与成本明细** | 可视化展示各角色 `Cache Read` / `Uncached Input` / `Cache Write` / `Output` 构成，并按 `Planner / Executor / Reviewer / Single` × `provider/model` 展开步数、输入组成、命中率与费用（同模型不同思考强度合并一行并附 effort 标签） |
-| **编排税 & 单次通过成本** | 显式拆出 `Orchestration Tax`（切换税 + Reviewer + 返工开销）与 `Cost / Passed Turn`（每次通过轮次实际净成本），并支持 `billingMode`（`api` / `token-plan` / `free`）订阅视角与实测模型对 **战绩榜（Track Record）** |
+| **编排税 & 单完成轮次成本** | 显式拆出 `Orchestration Tax`（切换税 + Reviewer + 返工开销）与 `Cost / Completed Turn`（按 `actualUsd / completedTurns` 计算，`completedTurns === 0` 时为 `null`/空；`impact` 同时返回 `costPerCompletedTurn` 与旧兼容别名 `costPerPassedTurn`，单会话对象与 CSV 仅输出 `costPerPassedTurn`），并支持 `billingMode`（`api` / `token-plan` / `free`）订阅视角与实测模型对 **战绩榜（Track Record）** |
 | **首过率与质量告警** | 统计多轮交互中的 Executor 首过率（First-Pass Rate）与自动熔断次数；低于 70%、存在未定价模型或仅靠前缀模糊匹配估算的模型（`approximate`）时主动告警 |
 
 ---
@@ -205,14 +205,14 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator budget <usd\|off> [steps]` | 设置单会话软预算上限（USD 金额与 Planner 步数） |
 | `/orchestrator failover <N\|off>` | 设置 Executor 连续工具报错 N 次后自动熔断切回 Planner |
 | `/orchestrator approve <on\|off>` | 开启或关闭交接给 Executor 前的用户确认弹窗 |
-| `/orchestrator contract <off\|record\|on\|reconcile>` | 切换契约核验模式（默认 `off`、`record` 仅归因记录不改行为、`on` 启用 `orchestrator_contract` 核验）；`reconcile` 用于人工检视并 `--settle` / `--abandon` 暂停遗留的待办动作 |
+| `/orchestrator contract <off\|record\|on\|reconcile>` | 切换契约核验模式（默认 `off` 立即禁止新契约派发、`record` 从下个新任务起仅归因记录不改行为、`on` 从下个新任务起对符合条件会话启用 `orchestrator_contract`）；`reconcile` 须先只读预览并凭输出中的 `--task`/`--gen`/`--action` 执行 `--settle`（仅存在匹配终态证据时允许）或 `--abandon`（须先人工核查工作区副作用，归档为 `abandoned_unverified` 而非验收通过） |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
 | `/orchestrator reset` | 重置当前会话覆盖项，恢复全局默认配置 |
 
 ### Agent 工具（自动注入）
 
 - `orchestrator_handoff_to_executor`：非契约模式（`contractMode: off / record`）由 Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
-- `orchestrator_contract`：`contractMode: "on"` 时的唯一契约入口（`submit` / `bind` / `review`；此模式下隐藏 `orchestrator_handoff_to_executor`，且活跃契约执行期间禁用旧 `orchestrator_handoff_to_planner`/`handback` 改用受控暂停与人工 `reconcile`）；若宿主不具备受支持能力或存在未决 `pendingActionId`，将拒绝新派发或回落至暂停等待人工处理。
+- `orchestrator_contract`：`contractMode: "on"` 且会话满足准入条件（已就绪、`executionMode === "auto"`、非 `direct`、激活前无运行中 Worker、上下文低于 `autoIsolatedContextTokens` 且 `hostCapabilities.contractReady !== false`）时的唯一契约入口（`submit` / `bind` / `review`；激活后隐藏 `orchestrator_handoff_to_executor` 并在活跃契约期间禁用 Agent 工具 `orchestrator_handback_to_planner`（不影响人工 `/orchestrator handback` 斜杠命令））。未达准入条件会在激活前静默回退到旧版 `orchestrator_handoff_to_executor` 路径；若契约已激活且存在未决 `pendingActionId`，则会阻断新派发并暂停等待人工 `/orchestrator contract reconcile`。
 - `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner（契约执行活跃期除外）。
 
 ---
@@ -222,7 +222,7 @@ dsh plugin --profile desktop add "$(pwd)"
 - 全部配置键（含 `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
 - 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
 - 兼容性：DSH `>=0.2.2-rc.2 <0.4.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
-- 预算与统计口径：`sessionBudgetUsd` 在界面/CLI 中为软预算提醒（80% 警告、100% 告警），并在 `contractMode: "on"` 下对 `orchestrator_contract submit` 执行派发前十进制定点域 Fail-Closed 拦截；`completedTurns` 统计已结案的编排轮次（含 verified、paused 与 partial，并非外部验收通过数），`costPerPassedTurn` 作为 `costPerCompletedTurn` 的旧兼容别名保留。
+- 预算与统计口径：`sessionBudgetUsd` / `sessionBudgetPlannerSteps` 通过 `/orchestrator budget`（CLI）或控制中心设置、通过 `/orchestrator status` 查看，并在 UI 中展示 80% 警告 / 100% 告警软预算提醒（`contractMode: "on"` 下还会对 `orchestrator_contract submit` 执行派发前十进制定点域 Fail-Closed 拦截）；零交接纯 `self` 轮次与 `contractMode: "on"` 下的 `paused`/`partial`/中止轮次均不计入 `completedTurns`（`0, 0, 0`），`contractMode: "on"` 下仅 `verified`（`deliver_done`）计入 `completedTurns`，而旧版 `off`/`record` 统计已结案的非 `self` 执行轮次（不保证外部验收通过）。即使 `completedTurns === 0`，USD 花费仍正常累计，此时单轮成本为 `null`（CSV 留空）；`impact` 同时暴露 `costPerCompletedTurn` 与旧兼容别名 `costPerPassedTurn`，单会话对象与 CSV 仅暴露 `costPerPassedTurn`。
 
 ### 兼容矩阵
 
@@ -258,7 +258,7 @@ DSH-Orchestrator 会通过运行时接口读取每个模型实际支持的 `reas
 <details>
 <summary><strong>2. 如果我使用的是包月 / Token Plan 套餐，节省金额如何计算？</strong></summary>
 
-插件提供 `billingMode`（`auto` / `api` / `token-plan` / `free`）视角，可统计省下的旗舰配额步数；同时默认按公开 API 标价（$/1M tokens）计算反事实节省金额、编排税（`Orchestration Tax`）与 `Cost / Passed Turn`。胶囊面板对免费 Executor 组合直接放行并提示未定价模型，你也可以在 **Models & Pricing** 标签页中自定义任意模型费率。
+插件提供 `billingMode`（`auto` / `api` / `token-plan` / `free`）视角，可统计省下的旗舰配额步数；同时默认按公开 API 标价（$/1M tokens）计算反事实节省金额、编排税（`Orchestration Tax`）与 `Cost / Completed Turn`（旧兼容别名 `costPerPassedTurn`）。胶囊面板对免费 Executor 组合直接放行并提示未定价模型，你也可以在 **Models & Pricing** 标签页中自定义任意模型费率。
 </details>
 
 <details>

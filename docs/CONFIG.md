@@ -4,7 +4,7 @@ All values below are defined once in [`src/config-fields.js`](../src/config-fiel
 
 ## Policy fields
 
-Every key can be overridden per session from the composer pill; the "Global default" column is the value used when no session override exists.
+Keys marked `yes` in **Session override** can be overridden per session: the composer pill exposes common session controls (`executionMode`, `finalReview`, `enforceReadOnlyInPlan`, plus routes and `enabled`/`directExecutor`), while other overridable keys (including `contractMode`, `sessionBudgetUsd`, `compactBeforePlannerTokens`, `failoverConsecutiveErrors`, `reviewEverySteps`, `requireUserApproval`, etc.) are configured via `/orchestrator ...` slash commands and/or `updateSession` RPC. `defaultEnabled` is global-only (`Session override: no`). The "Global default" column is used when no session override exists.
 
 | Key | Global default | Range / values | Session override | Meaning |
 |---|---|---|---|---|
@@ -20,9 +20,9 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `compactBeforePlannerTokens` | `120000` | `0` (= off), or `20,000–500,000` (values `1–19,999` clamp to `20,000`) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
 | `billingMode` | `'auto'` | `auto` / `api` / `token-plan` / `free` | yes | Billing perspective for cost panels: `auto` (detect free/token-plan), `api`, `token-plan`, or `free`. |
-| `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (warns at 80%, alerts at 100%); also enforced fail-closed in exact decimal fixed-point (`10^-12 USD`) before `orchestrator_contract submit` dispatch when `contractMode === 'on'`. |
+| `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (set via `/orchestrator budget` CLI, Control Center, or `updateSession` RPC; viewed via `/orchestrator status`; warns at 80% and alerts at 100% in UI); also enforced fail-closed in exact decimal fixed-point (`10^-12 USD`) before `orchestrator_contract submit` dispatch when `contractMode === 'on'`. |
 | `sessionBudgetPlannerSteps` | `0` | 0–5000 (`0` = off) | yes | Soft per-session Planner step budget cap for subscription/quota users. |
-| `contractMode` | `'off'` | `off` / `record` / `on` | yes | Contract & evidence verification mode: `off` (default, legacy handoff), `record` (attribution logging only, zero behavior change), or `on` (`orchestrator_contract` verification with pause & human `/orchestrator contract reconcile`). |
+| `contractMode` | `'off'` | `off` / `record` / `on` | yes | Contract & evidence verification mode (configured via `/orchestrator contract <off\|record\|on\|reconcile>` or `updateSession` RPC; not in composer pill): `off` (default, legacy handoff; stops new contract dispatches immediately), `record` (attribution logging only from next new task, zero behavior change), or `on` (eligible sessions activate `orchestrator_contract` from next new task, with pause & human `/orchestrator contract reconcile`). |
 
 ## Host-only config fields
 
@@ -40,7 +40,8 @@ These come from `cordis.patch.yml` / schemastery config and are not persisted po
 ## Saving and effect
 
 - Global settings are saved by `updateGlobal` (UI: Control Center) and flushed atomically to `state.json`.
-- Session overrides are saved by `updateSession` (UI: composer pill) into the same file.
+- Session overrides are saved by `updateSession` (composer pill for exposed controls, `/orchestrator ...` slash commands, or direct RPC) into the same file.
+- `contractMode: "on"` setting vs activation: `record`/`on` apply from the next new task, while `off` disables new contract dispatches immediately. Before contract activation, `on` requires an eligible session (`enabled` + `planner` + `executor`, `executionMode === 'auto'`, non-`direct`, zero active workers, context `< autoIsolatedContextTokens`, and `hostCapabilities.contractReady !== false`); ineligible sessions fall back to legacy `orchestrator_handoff_to_executor`, whereas an active contract with unresolved `pendingActionId` blocks new dispatches until resolved via `/orchestrator contract reconcile` (run read-only preview first, then supply exact `--task`, `--gen`, and `--action` to `--settle` only when matching terminal evidence exists, or `--abandon` after human inspection of workspace side effects, archiving as `abandoned_unverified` rather than acceptance pass).
 - `reset` (slash command / UI) removes **all** session-overridable policy keys as well as session route overrides (`planner`, `executor`, `reviewer`).
 - Changing routes or enabling a session immediately re-syncs any idle agent's model.
 - Pricing overrides are kept separately in `state.json` under `pricingOverrides`; keys `__proto__`, `constructor`, and `prototype` are rejected.
