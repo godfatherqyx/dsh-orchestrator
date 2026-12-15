@@ -4,7 +4,7 @@ Thanks for helping improve DSH-Orchestrator. This plugin stays deliberately focu
 
 ## Development setup
 
-- Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.3.0-0`.
+- Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.4.0-0`.
 - Zero `pnpm install` / devDependencies required for tests (`node --test`). The UI client is authored as modular files in `client-src/01..09*.js` + `locale/{en,zh}.json` and assembled deterministically into `client.js` via `npm run build:client` — **never edit `client.js` directly** (`npm run check` enforces `build-client.mjs --check`).
 - Work from a checkout: `git clone https://github.com/godfatherqyx/dsh-orchestrator.git`.
 

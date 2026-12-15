@@ -85,6 +85,7 @@ flowchart LR
 - **何时用小模型直跑 / 失败再升级（`Direct / D2`）**：当廉价模型本身能力已很强且路由稳定时（如 `qwen-token-plan-cn` 下的 `DeepSeek-V4.1-Flash`），先让小模型直跑、失败再升级远比开局就用旗舰规划更省钱（`$0.024–$0.025/pass` vs `$0.095/pass`）且更快；可在插件中直接配合 `/orchestrator exec` 使用。
 - **升级 Planner 未必更划算**：将 `Luna` 的 Planner 从 `Sol` 升至 `Astra6.2` 后，虽然步数进一步压低（`79%`），但通过率反而由 `80%` 降至 `70%`、单通过成本升至 `$1.038`。
 - **详细数据**：完整中英文逐题报告与协议冻结清单见 [report-v086-summary.zh.md](https://github.com/godfatherqyx/dsh-orchestrator-benchmark/blob/main/docs/report-v086-summary.zh.md)。
+- **历史基线边界**：上述 `396` 条跑批数据采集自 **`v0.8.6`（`deeeb1e`，运行于 DSH `<0.3.0-0`、不含 `contractMode`）**，仅代表历史旧版表现，不代表 `v0.9.0` 在 `contractMode: off / record / on` 或 DSH `0.3.0-rc.2` 下的实测结果。
 
 ---
 
@@ -204,13 +205,15 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator budget <usd\|off> [steps]` | 设置单会话软预算上限（USD 金额与 Planner 步数） |
 | `/orchestrator failover <N\|off>` | 设置 Executor 连续工具报错 N 次后自动熔断切回 Planner |
 | `/orchestrator approve <on\|off>` | 开启或关闭交接给 Executor 前的用户确认弹窗 |
+| `/orchestrator contract <off\|record\|on\|reconcile>` | 切换契约核验模式（默认 `off`、`record` 仅归因记录不改行为、`on` 启用 `orchestrator_contract` 核验）；`reconcile` 用于人工检视并 `--settle` / `--abandon` 暂停遗留的待办动作 |
 | `/orchestrator handback` | 手动将控制权交还给 Planner |
 | `/orchestrator reset` | 重置当前会话覆盖项，恢复全局默认配置 |
 
 ### Agent 工具（自动注入）
 
-- `orchestrator_handoff_to_executor`：Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
-- `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner。
+- `orchestrator_handoff_to_executor`：非契约模式（`contractMode: off / record`）由 Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
+- `orchestrator_contract`：`contractMode: "on"` 时的唯一契约入口（`submit` / `bind` / `review`；此模式下隐藏 `orchestrator_handoff_to_executor`，且活跃契约执行期间禁用旧 `orchestrator_handoff_to_planner`/`handback` 改用受控暂停与人工 `reconcile`）；若宿主不具备受支持能力或存在未决 `pendingActionId`，将拒绝新派发或回落至暂停等待人工处理。
+- `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner（契约执行活跃期除外）。
 
 ---
 
@@ -218,7 +221,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 - 全部配置键（含 `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
 - 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
-- 兼容性：DSH `>=0.2.2-rc.2 <0.3.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
+- 兼容性：DSH `>=0.2.2-rc.2 <0.4.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
+- 预算与统计口径：`sessionBudgetUsd` 在界面/CLI 中为软预算提醒（80% 警告、100% 告警），并在 `contractMode: "on"` 下对 `orchestrator_contract submit` 执行派发前十进制定点域 Fail-Closed 拦截；`completedTurns` 统计已结案的编排轮次（含 verified、paused 与 partial，并非外部验收通过数），`costPerPassedTurn` 作为 `costPerCompletedTurn` 的旧兼容别名保留。
 
 ### 兼容矩阵
 

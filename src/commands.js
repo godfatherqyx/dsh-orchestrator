@@ -109,23 +109,31 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
   const workerNote = Array.isArray(sessionTel.childSessions) && sessionTel.childSessions.length > 0
     ? ` (includes ${sessionTel.childSessions.length} child worker(s))`
     : ''
+  const retryNote = (sum.retryAttemptCount || 0) > 0
+    ? `, +${sum.retryAttemptCount} failed/retry attempt(s)`
+    : ''
   const lines = [
-    `Session usage: ${sum.stepCount} step(s)${workerNote}, ${fmtTokensShort(sum.total)} tokens, $${cost.totalUsd.toFixed(4)}`,
+    `Session usage: ${sum.stepCount} step(s)${workerNote}${retryNote}, ${fmtTokensShort(sum.total)} tokens, $${cost.totalUsd.toFixed(4)}`,
   ]
   const roleLabels = { planner: 'Planner', executor: 'Executor', reviewer: 'Reviewer', single: 'Single' }
   for (const roleKey of ['planner', 'executor', 'reviewer', 'single']) {
     const rb = sum.byRole?.[roleKey]
-    if (!rb || rb.stepCount === 0) continue
+    if (!rb || (rb.stepCount === 0 && (rb.attemptCount || 0) === 0 && (rb.total || 0) === 0)) continue
     const roleUsd = cost.byRole?.[roleKey] || 0
     const hit = rb.cacheHitRate != null ? `${(rb.cacheHitRate * 100).toFixed(1)}% hit` : '—'
-    lines.push(`\n[${roleLabels[roleKey]}] ${rb.stepCount} step(s) · ${fmtTokensShort(rb.total)} tok · ${hit} · $${roleUsd.toFixed(4)}`)
+    const roleRetry = (rb.retryAttemptCount || 0) > 0 ? ` (+${rb.retryAttemptCount} attempt(s))` : ''
+    lines.push(`\n[${roleLabels[roleKey]}] ${rb.stepCount} step(s)${roleRetry} · ${fmtTokensShort(rb.total)} tok · ${hit} · $${roleUsd.toFixed(4)}`)
     const models = Object.values(sum.byRoleModel?.[roleKey] || {}).sort((a, b) => (b.total - a.total) || a.key.localeCompare(b.key))
     for (const m of models) {
       const mUsd = cost.byRoleModel?.[roleKey]?.[m.key]?.usd ?? 0
       const mHit = m.cacheHitRate != null ? `${(m.cacheHitRate * 100).toFixed(1)}%` : '—'
       const effStr = m.efforts?.length ? ` [${m.efforts.join(', ')}]` : ''
-      lines.push(`  - ${m.key}${effStr}: ${m.stepCount}s · total ${fmtTokensShort(m.total)} (unc ${fmtTokensShort(m.uncachedInput)} / cr ${fmtTokensShort(m.cacheRead)} / cw ${fmtTokensShort(m.cacheWrite)} / out ${fmtTokensShort(m.output)}) · hit ${mHit} · $${mUsd.toFixed(4)}`)
+      const mRetry = (m.retryAttemptCount || 0) > 0 ? `+${m.retryAttemptCount}a` : ''
+      lines.push(`  - ${m.key}${effStr}: ${m.stepCount}s${mRetry} · total ${fmtTokensShort(m.total)} (unc ${fmtTokensShort(m.uncachedInput)} / cr ${fmtTokensShort(m.cacheRead)} / cw ${fmtTokensShort(m.cacheWrite)} / out ${fmtTokensShort(m.output)}) · hit ${mHit} · $${mUsd.toFixed(4)}`)
     }
+  }
+  if (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0) {
+    lines.push(`\nUnpriced models (counted as $0 in display): ${cost.unpricedModels.join(', ')}`)
   }
   return lines.join('\n')
 }

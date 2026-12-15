@@ -20,9 +20,9 @@ Every key can be overridden per session from the composer pill; the "Global defa
 | `compactBeforePlannerTokens` | `120000` | `0` (= off), or `20,000–500,000` (values `1–19,999` clamp to `20,000`) | yes | Programmatically run host compaction (`ctx.compaction.compactNow`) on idle Executor before switching back to Planner/Reviewer at this context size. |
 | `failoverConsecutiveErrors` | `3` | 0–10 (`0` = off) | yes | Auto-handback to Planner after N consecutive Executor tool errors. |
 | `billingMode` | `'auto'` | `auto` / `api` / `token-plan` / `free` | yes | Billing perspective for cost panels: `auto` (detect free/token-plan), `api`, `token-plan`, or `free`. |
-| `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (warns at 80%, alerts at 100%). |
+| `sessionBudgetUsd` | `0` | 0–10000 (`0` = off) | yes | Soft per-session USD budget cap (warns at 80%, alerts at 100%); also enforced fail-closed in exact decimal fixed-point (`10^-12 USD`) before `orchestrator_contract submit` dispatch when `contractMode === 'on'`. |
 | `sessionBudgetPlannerSteps` | `0` | 0–5000 (`0` = off) | yes | Soft per-session Planner step budget cap for subscription/quota users. |
-| `contractMode` | `'off'` | `off` / `record` / `on` | yes | Contract & evidence verification mode: `off` (default), `record` (zero-behavior-change attribution logging), or `on` (opt-in contract-driven verification). |
+| `contractMode` | `'off'` | `off` / `record` / `on` | yes | Contract & evidence verification mode: `off` (default, legacy handoff), `record` (attribution logging only, zero behavior change), or `on` (`orchestrator_contract` verification with pause & human `/orchestrator contract reconcile`). |
 
 ## Host-only config fields
 

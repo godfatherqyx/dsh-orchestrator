@@ -106,6 +106,7 @@ export function exportTelemetryReport({
       'switchTaxUsd',
       'orchestrationTaxUsd',
       'savedUsd',
+      // Legacy CSV column name retained for backward compatibility; equals `actualUsd / completedTurns` (finalized turns, not acceptance pass).
       'costPerPassedTurn',
     ]
     const lines = [headers.join(',')]

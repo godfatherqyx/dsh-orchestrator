@@ -164,6 +164,10 @@ test('Q1(a): active contract hides and blocks legacy handback across include/gua
     const hbRes = await hLegacy.controller.executeHandback({ reason: 'blocked', report: 'need help' }, { agent: hLegacy.agent })
     assert.equal(hbRes.handedBack, true)
     assert.equal(hLegacy.store.getSession(hLegacy.agent.id).phase, 'planning')
+    await h.store.flush()
+    await h.contracts.flush()
+    await hLegacy.store.flush()
+    await hLegacy.contracts.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

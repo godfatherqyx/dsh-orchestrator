@@ -13,7 +13,7 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 
 - Actual token usage and `byRoleModel` breakdown are measured from DSH step events; the counterfactual Planner-only baseline is **estimated** (same-trajectory input volume, steady-state cache ratio applied to switch steps and low-hit Executor steps, 98% cap / 90% fallback, Executor counterfactual output capped at `1.5×` observed Planner average output when `>= 3` Planner steps exist, evaluated against the session's current `planner` route) and does not account for step-count inflation or reduction across models. Direct-mode `single` steps are excluded from orchestrated savings.
 - **No tool-exit silent logic catch without tests**: `smart` final review catches missed/failed `verifyCommand` and `>= 3` unverified file writes, but 1–2 small edits without a `verifyCommand` still rely on Executor accuracy unless `review: "required"` or `finalReview: "always"` is set.
-- Unpriced models count as **$0**; a warning is shown but savings can still be misleading. Set custom rates for any non-standard model.
+- Unpriced models count as **$0** in display/analytics (with explicit `unpricedModels` warnings, including `'unknown'` when usage arrives without a model route); under `contractMode: "on"` with `sessionBudgetUsd > 0`, unpriced/invalid-precision steps fail closed and pause paid `orchestrator_contract submit` dispatch. Set custom rates for any non-standard model.
 - The break-even badge uses measured session/global cache hit rates, output tokens, and first-pass rates when available, falling back to illustrative defaults (95% hit, 600 output at 100K context) when telemetry is sparse. It remains an estimate of future steps.
 - Pricing table entries are a convenience snapshot without a guaranteed refresh date.
 - See [DETAIL.md](DETAIL.md#cost-model-and-assumptions-read-before-trusting-the-numbers) for the full model.
@@ -44,11 +44,11 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 ## Execution governance & soft budgets
 
 - Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step per-wave hard ceiling with up to `3` `resumeWorkerId` waves, `>=8×` single-file micro-edit alerts, and `5` planning nudges escalating at step `15`) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
-- Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) are **soft** guardrails: they warn at 80% and alert at 100% in the UI/CLI without hard-killing an active turn mid-edit.
+- Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) act as **soft** mid-turn guardrails (warning at 80% and alerting at 100% in UI/CLI without hard-killing an active turn mid-edit); under `contractMode: "on"`, `sessionBudgetUsd > 0` is additionally checked fail-closed in exact decimal fixed-point (`10^-12 USD`) prior to `orchestrator_contract submit` dispatch.
 
 ## Compatibility
 
-- Requires DSH `>=0.2.2-rc.2 <0.3.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
+- Requires DSH `>=0.2.2-rc.2 <0.4.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
 - Isolated Worker mode (`executionMode: 'isolated'` or `auto` isolated handoffs) requires the host `ctx.subagents` service with a registered `spawn` provider; if unavailable, the controller falls back cleanly to `inline` same-session execution.
 - Native pre-return idle compaction requires the host `ctx.compaction` service (resolved dynamically via `ctx.get('compaction')`). Availability of both host services is surfaced in the Control Center and right sidebar.
-- The plugin uses `@deepseek-ai/cordis` `~4.1.0` and `@deepseek-ai/dsh-typert-protocol` range `>=0.2.2-rc.2 <0.3.0-0`; an upstream breaking change to the typert remote protocol surface would require a plugin update.
+- The plugin uses `@deepseek-ai/cordis` (`>=4.1.0 <5.0.0`), `@deepseek-ai/dsh-tools` (`>=0.2.2-rc.2 <0.4.0-0`), `@deepseek-ai/dsh-typert-protocol` (`>=0.2.2-rc.2 <0.4.0-0`), and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`); an upstream breaking change to the typert remote protocol or tool schema surface would require a plugin update.

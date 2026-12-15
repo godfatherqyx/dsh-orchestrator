@@ -174,6 +174,10 @@ export class OrchestratorController {
         hadReviewReworkInTurn: false,
         hadExecutedInTurn: false,
         turnOutcomeRecorded: false,
+        executedSelfInTurn: false,
+        hadContractInTurn: false,
+        hadContractLocalFixInTurn: false,
+        contractOutcomeInTurn: null,
         lastBilledInput: 0,
         lastPlannerStepTs: 0,
         lastPlannerRouteKey: '',
@@ -303,6 +307,10 @@ export class OrchestratorController {
     rt.hadReviewReworkInTurn = false
     rt.hadExecutedInTurn = false
     rt.turnOutcomeRecorded = false
+    rt.executedSelfInTurn = false
+    rt.hadContractInTurn = false
+    rt.hadContractLocalFixInTurn = false
+    rt.contractOutcomeInTurn = null
     rt.compactedBeforeReturn = false
     rt.compactedBeforeFinalReview = false
     rt.pendingIdleCompact = null
@@ -1884,8 +1892,22 @@ export class OrchestratorController {
 
   _recordTurnOutcome(state, rt) {
     if (!rt.hadExecutedInTurn || rt.turnOutcomeRecorded) return
+    // Pure zero-handoff self-execution (both legacy and contract) stays out of Executor turn denominators (0, 0, 0).
+    if (rt.executedSelfInTurn && state.handoffsInTurn === 0) {
+      rt.turnOutcomeRecorded = true
+      rt.hadExecutedInTurn = false
+      return
+    }
+    const isContractTurn = Boolean(rt.hadContractInTurn || rt.contract || rt.contractOutcomeInTurn !== null)
+    // Interrupted/paused/partial contracts are NOT completed deliverables and must stay out of completedTurns.
+    if (isContractTurn && rt.contractOutcomeInTurn !== 'verified') {
+      rt.turnOutcomeRecorded = true
+      rt.hadExecutedInTurn = false
+      return
+    }
     state.completedTurns = (state.completedTurns || 0) + 1
     const verifyClean = rt.verifyEvidence?.status !== 'failed' && !rt.verifyNotStartedInTurn
+    const contractCleanFirstPass = !isContractTurn || !rt.hadContractLocalFixInTurn
     const cleanFirstPass = !rt.hadHandbackInTurn
       && !rt.hadAutoFailoverInTurn
       && !rt.hadReviewReworkInTurn
@@ -1894,6 +1916,7 @@ export class OrchestratorController {
       && !rt.isolatedWorkerVerifyMissed
       && state.handoffsInTurn === 1
       && verifyClean
+      && contractCleanFirstPass
     if (cleanFirstPass) {
       state.firstPassTurns = (state.firstPassTurns || 0) + 1
     } else {
@@ -1901,6 +1924,7 @@ export class OrchestratorController {
     }
     rt.turnOutcomeRecorded = true
     rt.hadExecutedInTurn = false
+    this.store.scheduleSave()
   }
 
   _finalizeTurn(state, rt) {
@@ -1925,6 +1949,10 @@ export class OrchestratorController {
     rt.plannerSelfSteps = 0
     rt.plannerSelfModifiedFiles.clear()
     rt.plannerSelfScopeWarned = false
+    rt.executedSelfInTurn = false
+    rt.hadContractInTurn = false
+    rt.hadContractLocalFixInTurn = false
+    rt.contractOutcomeInTurn = null
     rt.handoffReviewHint = 'auto'
     rt.usedFallbackInTurn = false
     rt.activeExecutorRoute = null
@@ -3211,6 +3239,9 @@ export class OrchestratorController {
         prevWave,
       )
       if (!committed.ok) return committed.result
+      if (decision.action === 'executor_local_fix') {
+        rt.hadContractLocalFixInTurn = true
+      }
       agent.steer?.(this._freezeContractNotice(`[orchestrator: contract ${decision.action}] ${verb} (keep same owner=${contract.owner}, do NOT handback unless blocked):\n${cmdLines}`))
       return true
     }
@@ -3221,6 +3252,7 @@ export class OrchestratorController {
         null,
       )
       if (!committed.ok) return committed.result
+      rt.hadContractLocalFixInTurn = true
       this._trySelectModel(agent, effective.planner)
       state.phase = 'planning'
       rt.plannerSelfExecuting = false
@@ -3247,6 +3279,7 @@ export class OrchestratorController {
         verificationStatus: 'verified',
         outcome: 'verified',
       })
+      rt.contractOutcomeInTurn = 'verified'
       this._finalizeTurn(state, rt)
       state.phase = 'planning'
       state.executorStepsSinceReview = 0
@@ -3787,10 +3820,14 @@ export class OrchestratorController {
     rt.modifiedFiles.clear()
     rt.hadExecutedInTurn = true
     rt.turnOutcomeRecorded = false
+    rt.hadContractInTurn = true
+    rt.hadContractLocalFixInTurn = false
+    rt.contractOutcomeInTurn = null
     rt.handoffReviewHint = contract.reviewHint
 
     if (owner === 'self') {
       rt.plannerSelfExecuting = true
+      rt.executedSelfInTurn = true
       rt.plannerSelfSteps = 0
       rt.plannerSelfModifiedFiles.clear()
       state.activePlan = contract.plan
@@ -4056,6 +4093,9 @@ export class OrchestratorController {
         }
       }
       rt.plannerSelfExecuting = true
+      rt.executedSelfInTurn = true
+      rt.hadExecutedInTurn = true
+      rt.turnOutcomeRecorded = false
       rt.plannerSelfSteps = 0
       rt.plannerSelfModifiedFiles.clear()
       rt.plannerSelfScopeWarned = false

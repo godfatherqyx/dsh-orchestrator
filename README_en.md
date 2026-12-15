@@ -85,6 +85,7 @@ In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](http
 - **When Cheap-First / Direct (`B / D2`) Wins**: When the cheap model is already strong on a low-latency route (`DeepSeek-V4.1-Flash` on `qwen-token-plan-cn`), running the cheap model first and escalating only on failure beats upfront flagship planning on both cost (`$0.024–$0.025/pass` vs `$0.095/pass`) and P90 latency (`132–137s` vs `172s`). Use `/orchestrator exec` for direct execution inside an orchestrated session.
 - **Upgrading the Planner Alone (`Sol → Astra6.2`)** cut frontier steps further (`79%`) and reduced rework (`0.03`), but lowered Dev Core pass (`80% → 70%`) and raised `$/pass` to `$1.038`.
 - **Full Reports**: See [report-v086-summary.en.md](https://github.com/godfatherqyx/dsh-orchestrator-benchmark/blob/main/docs/report-v086-summary.en.md) for full per-task breakdowns and provenance disclosures.
+- **Historical Benchmark Scope**: All `396` runs above measured **`v0.8.6` (`deeeb1e`, run on DSH `<0.3.0-0` without `contractMode`)** and do not represent `v0.9.0` results under `contractMode: off / record / on` or DSH `0.3.0-rc.2`.
 
 ---
 
@@ -204,13 +205,15 @@ dsh plugin --profile desktop add "$(pwd)"
 | `/orchestrator budget <usd\|off> [steps]` | Set soft per-session USD and Planner-step budget caps |
 | `/orchestrator failover <N\|off>` | Auto-failover to Planner after N consecutive Executor tool errors |
 | `/orchestrator approve <on\|off>` | Toggle user approval prompt before handing off to Executor |
+| `/orchestrator contract <off\|record\|on\|reconcile>` | Switch contract mode (`off` default, `record` attribution-only, `on` contract verification); `reconcile` inspects & `--settle` / `--abandon` stalled pending actions |
 | `/orchestrator handback` | Manually hand control back to the Planner |
 | `/orchestrator reset` | Clear session overrides and restore global defaults |
 
 ### Agent Tools
 
-- `orchestrator_handoff_to_executor`: Called by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`/`self`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`). `self` lets the Planner handle subjective aesthetic/UI taste or `<=5`-file tweaks in a single turn; other modes hand off to Inline Executor or an Isolated Worker.
-- `orchestrator_handback_to_planner`: Called by the Executor (or during Direct mode escalation) when blocked or when a `Re-plan if:` condition is met.
+- `orchestrator_handoff_to_executor`: Used under `contractMode: off / record` by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`/`self`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`). `self` lets the Planner handle subjective aesthetic/UI taste or `<=5`-file tweaks in a single turn; other modes hand off to Inline Executor or an Isolated Worker.
+- `orchestrator_contract`: Used when `contractMode: "on"` (`submit` / `bind` / `review`; replaces legacy handoff on submission and gates legacy `handback` during active contract execution). Falls back cleanly to Planning/paused state and explicit human `reconcile` on interruption or unresolved `pendingActionId`.
+- `orchestrator_handback_to_planner`: Called by the Executor (or during Direct mode escalation) when blocked or when a `Re-plan if:` condition is met (blocked during active contract execution).
 
 ---
 
@@ -218,7 +221,8 @@ dsh plugin --profile desktop add "$(pwd)"
 
 - All config keys (including `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
 - The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
-- Compatibility: DSH `>=0.2.2-rc.2 <0.3.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
+- Compatibility: DSH `>=0.2.2-rc.2 <0.4.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
+- Budgets & Metrics: `sessionBudgetUsd` acts as a soft UI/CLI guardrail (80% warning, 100% alert) and performs an exact decimal pre-dispatch fail-closed check on `orchestrator_contract submit` when `contractMode: "on"`; `completedTurns` counts finalized orchestrated turns (verified, paused, or partial — not external acceptance passes), and `costPerPassedTurn` is retained as a backward-compatible alias of `costPerCompletedTurn`.
 
 ### Compatibility matrix
 

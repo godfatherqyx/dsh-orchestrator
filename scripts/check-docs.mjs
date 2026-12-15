@@ -108,6 +108,35 @@ if (/version:\s*'0\.8\.\d+'/.test(exportJs)) {
   errors.push('src/export.js must read version from package.json dynamically instead of hardcoding')
 }
 
+// 2b. current-version engines.dsh & peerDependencies sync (do NOT touch historical matrix rows)
+const currentDshRange = pkg?.engines?.dsh || ''
+const currentNodeRange = pkg?.engines?.node || ''
+const limitationsDoc = read('docs/LIMITATIONS.md')
+for (const [label, text] of [
+  ['README.md', read('README.md')],
+  ['README_en.md', read('README_en.md')],
+  ['docs/LIMITATIONS.md', limitationsDoc],
+  ['CONTRIBUTING.md', contribDoc],
+]) {
+  if (currentDshRange && !text.includes(currentDshRange)) {
+    errors.push(`${label} must declare current engines.dsh range (${currentDshRange})`)
+  }
+  if (currentNodeRange && !text.includes(currentNodeRange)) {
+    errors.push(`${label} must declare current engines.node range (${currentNodeRange})`)
+  }
+}
+for (const peerKey of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-typert-protocol', '@deepseek-ai/schemastery']) {
+  const peerRange = pkg?.peerDependencies?.[peerKey]
+  if (peerRange && (!limitationsDoc.includes(peerKey) || !limitationsDoc.includes(peerRange))) {
+    errors.push(`docs/LIMITATIONS.md must document current peer dependency ${peerKey} (${peerRange})`)
+  }
+}
+for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
+  for (const kw of ['contractMode', 'reconcile', 'orchestrator_contract']) {
+    if (!text.includes(kw)) errors.push(`${label} must document ${kw}`)
+  }
+}
+
 // 3. locale meta & ui
 for (const locale of ['en', 'zh']) {
   const file = `locale/${locale}.json`

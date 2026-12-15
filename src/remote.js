@@ -275,8 +275,10 @@ export function createOrchestratorRemote({
       )
       const sessionExecSteps = tel?.byRole?.executor?.stepCount || 0
       const sessionPlannerSteps = tel?.byRole?.planner?.stepCount || 0
-      const passedTurns = s.completedTurns || 0
-      const costPerPassedTurn = (passedTurns > 0 && savings) ? (savings.actualUsd / passedTurns) : null
+      // `completedTurns` counts finalized orchestrated turns (verified, paused, or partial; not acceptance pass count).
+      // Keep both `costPerPassedTurn` (legacy alias) and `costPerCompletedTurn` for RPC/CSV backward compatibility.
+      const completedTurns = s.completedTurns || 0
+      const costPerPassedTurn = (completedTurns > 0 && savings) ? (savings.actualUsd / completedTurns) : null
       const budgetStatus = evaluateSessionBudget({
         actualUsd: savings?.actualUsd || 0,
         plannerSteps: sessionPlannerSteps,
