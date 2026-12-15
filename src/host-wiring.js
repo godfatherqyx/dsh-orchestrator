@@ -212,13 +212,13 @@ export function buildToolDefinitions({ controller }) {
   const contractToolDef = {
     name: CONTRACT_TOOL,
     description:
-      'Contract-mode lifecycle tool (submit by Planner, bind by Executor before running unknown checks, review by Reviewer).',
+      'Contract-mode lifecycle tool (submit by Planner, bind by Executor ONLY for unbound checks lacking a command, review by Reviewer/Planner ONLY — never Executor).',
     parameters: {
       action: {
         type: 'string',
         enum: ['submit', 'bind', 'review'],
         required: true,
-        description: 'Action: submit (Planner), bind (Executor), or review (Reviewer).',
+        description: 'Action: submit (Planner), bind (Executor, unbound checks only), or review (Reviewer/Planner only, never Executor).',
       },
       plan: { type: 'string', description: 'Concise milestone plan (submit).' },
       summary: { type: 'string', description: 'Short 3-8 word summary (submit/review).' },
@@ -244,7 +244,7 @@ export function buildToolDefinitions({ controller }) {
       taskId: { type: 'string', description: 'Contract taskId (bind/review).' },
       contractRev: { type: 'number', description: 'Contract revision (bind/review).' },
       workRev: { type: 'number', description: 'Work revision (review).' },
-      bindings: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Check bindings [{id, command, cwd?, artifact?, assertions?}] (bind).' },
+      bindings: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Check bindings [{id, command, cwd?, artifact?, assertions?}] for unbound checks only (bind).' },
       verdict: { type: 'string', enum: ['approved', 'changes_requested'], description: 'Review verdict (review).' },
       issueIds: { type: 'array', items: { type: 'string' }, description: 'Issue IDs if changes_requested (review).' },
     },

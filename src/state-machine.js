@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
-import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, resolveContractOwner, validateContractSubmit } from './contract.js'
+import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, formatContractSubmitGuidance, resolveContractOwner, validateContractSubmit } from './contract.js'
 import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
 import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
 import { estimateSwitchColdCost, getLongContextTierThreshold, parseUsdToPico } from './pricing.js'
@@ -3524,20 +3524,28 @@ export class OrchestratorController {
         contractRev: args?.contractRev,
       })
       if (!res.ok) return { ok: false, action: 'bind', error: res.error }
-      rt.contract = { ...rt.contract, checks: res.contract.checks }
-      for (const cid of res.boundIds) {
-        const updated = res.contract.checks.find((c) => c.id === cid)
-        const existing = rt.contractTracker?.checks.get(cid)
-        if (existing && updated) {
-          existing.command = updated.command
-          existing.requiredSubcommands = updated.command ? extractVerifySubcommands(updated.command) : []
-          existing.matchedSubcommands = []
-          existing.cwd = updated.cwd
-          existing.artifact = updated.artifact
-          existing.assertions = updated.assertions
+      if (res.boundIds.length > 0) {
+        rt.contract = { ...rt.contract, checks: res.contract.checks }
+        for (const cid of res.boundIds) {
+          const updated = res.contract.checks.find((c) => c.id === cid)
+          const existing = rt.contractTracker?.checks.get(cid)
+          if (existing && updated) {
+            existing.command = updated.command
+            existing.requiredSubcommands = updated.command ? extractVerifySubcommands(updated.command) : []
+            existing.matchedSubcommands = []
+            existing.cwd = updated.cwd
+            existing.artifact = updated.artifact
+            existing.assertions = updated.assertions
+          }
         }
+        await this._persistContractState(sessionId, rt)
       }
-      await this._persistContractState(sessionId, rt)
+      const alreadyList = res.alreadyBoundIds || []
+      const bindSummary = res.boundIds.length > 0 && alreadyList.length > 0
+        ? `Bound check(s): ${res.boundIds.join(', ')} (already bound: ${alreadyList.join(', ')})`
+        : res.boundIds.length > 0
+          ? `Bound check(s): ${res.boundIds.join(', ')}`
+          : `Check(s) already bound: ${alreadyList.join(', ')} (no bind needed — run the bound check command(s) and conclude directly)`
       return {
         ok: true,
         action: 'bind',
@@ -3545,7 +3553,7 @@ export class OrchestratorController {
         contractRev: rt.contract.contractRev,
         workRev: rt.contract.workRev,
         owner: rt.contract.owner,
-        summary: `Bound check(s): ${res.boundIds.join(', ')}`,
+        summary: bindSummary,
       }
     }
 
@@ -3826,6 +3834,7 @@ export class OrchestratorController {
     }
     rt.contractOutcomeInTurn = null
     rt.handoffReviewHint = contract.reviewHint
+    const submitGuidance = formatContractSubmitGuidance(contract)
 
     if (owner === 'self') {
       rt.plannerSelfExecuting = true
@@ -3852,7 +3861,7 @@ export class OrchestratorController {
         workRev: contract.workRev,
         owner: 'self',
         executor: formatRoute(effective.planner),
-        summary: contract.summary,
+        summary: `${contract.summary} | ${submitGuidance}`,
       }
     }
 
@@ -3880,7 +3889,7 @@ export class OrchestratorController {
       workRev: contract.workRev,
       owner: 'inline',
       executor: formatRoute(effective.executor),
-      summary: contract.summary,
+      summary: `${contract.summary} | ${submitGuidance}`,
     }
   }
 

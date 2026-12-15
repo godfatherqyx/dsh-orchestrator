@@ -1232,7 +1232,7 @@ export function buildContractProtocolSection({ effective }) {
       : '- Controller decides `self` vs `inline` on submit.',
     '',
     `### Execution (${executorLabel})`,
-    `- Call \`${CONTRACT_TOOL_NAME}({ action: "bind", taskId, contractRev, bindings })\` BEFORE running unbound checks.`,
+    `- Call \`${CONTRACT_TOOL_NAME}({ action: "bind", taskId, contractRev, bindings: [{ id, command }] })\` ONLY for checks without a command yet (skip \`bind\` if already bound; NEVER call \`submit\` or \`review\` as Executor).`,
     '- Batch reads/edits & run checks verbatim (no `| tail`/`| head`). Conclude directly when checks pass or if blocked/conflicted — the contract decision engine handles local fix, adjudication, or pause.',
     '',
     '### Review',

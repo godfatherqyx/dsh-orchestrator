@@ -258,8 +258,24 @@ export function validateContractSubmit(args, { userText = '', existingContract =
 }
 
 /**
+ * Summarize bound vs unbound checks after `submit` so the Executor knows whether `bind` is needed.
+ */
+export function formatContractSubmitGuidance(contract) {
+  const checks = Array.isArray(contract?.checks) ? contract.checks : []
+  const bound = checks.filter((c) => c?.bound && c?.command)
+  const unbound = checks.filter((c) => !(c?.bound && c?.command))
+  const boundSummary = bound.map((c) => `${c.id}="${c.command}"`).join(', ')
+  if (unbound.length === 0) {
+    return `All checks already bound (${boundSummary || 'none'}) — do NOT call bind or review; apply edits, run checks verbatim, and conclude directly.`
+  }
+  const unboundIds = unbound.map((c) => c.id).join(', ')
+  return `Unbound check(s) (${unboundIds}): call ${CONTRACT_TOOL}({ action: "bind", taskId: "${contract.taskId}", contractRev: ${contract.contractRev}, bindings: [{ id: "${unbound[0].id}", command: "<cmd>" }] }) before running them${boundSummary ? `; already bound (skip bind): ${boundSummary}` : ''}. Do NOT call review.`
+}
+
+/**
  * Executor binds missing check details (`command`, `cwd`, `artifact`, `assertions`) BEFORE execution.
  * Rejects unauthorized callers, stale revisions, downgrades, or attempts to set check status.
+ * Idempotently accepts re-binding an already-bound check to the exact same command/scope.
  */
 export function applyContractBind(contract, args, { callerRole, taskId, contractRev } = {}) {
   if (!contract) return { ok: false, error: 'No active contract to bind.' }
@@ -275,23 +291,41 @@ export function applyContractBind(contract, args, { callerRole, taskId, contract
   if (args?.status || args?.passed || args?.removeItems || args?.downgrade) {
     return { ok: false, error: 'bind cannot set check status, pass state, or remove/downgrade requirements.' }
   }
+  const singleId = args?.checkId ?? args?.id
   const bindings = Array.isArray(args?.bindings)
     ? args.bindings
-    : (args?.checkId ? [{ id: args.checkId, command: args.command, cwd: args.cwd, artifact: args.artifact, assertions: args.assertions }] : [])
+    : (singleId ? [{ id: singleId, command: args.command, cwd: args.cwd, artifact: args.artifact, assertions: args.assertions }] : [])
+  const unboundIds = (contract.checks || []).filter((c) => !(c?.bound && c?.command)).map((c) => c.id)
   if (bindings.length === 0) {
-    return { ok: false, error: 'bind requires bindings[] or checkId + command.' }
+    if (unboundIds.length === 0) {
+      return { ok: false, error: 'All checks are already bound (no bind call needed — run the bound check command(s) and conclude directly).' }
+    }
+    return {
+      ok: false,
+      error: `bind requires bindings[] or checkId + command. Unbound check(s): ${unboundIds.join(', ')}. Example: { action: "bind", taskId: "${contract.taskId}", contractRev: ${contract.contractRev}, bindings: [{ id: "${unboundIds[0]}", command: "<cmd>" }] }.`,
+    }
   }
 
   const checkMap = new Map(contract.checks.map((c) => [c.id, { ...c }]))
   const boundIds = []
+  const alreadyBoundIds = []
   for (const b of bindings) {
-    const cid = typeof b?.id === 'string' ? b.id.trim() : ''
+    const cid = typeof (b?.id ?? b?.checkId) === 'string' ? (b?.id ?? b?.checkId).trim() : ''
     const target = checkMap.get(cid)
     if (!target) return { ok: false, error: `Unknown check "${cid}" in contract.` }
+    const cmd = typeof b?.command === 'string' ? b.command.trim() : ''
     if (target.bound && target.command) {
+      const sameCommand = cmd === target.command.trim()
+      const sameCwd = !(typeof b?.cwd === 'string' && b.cwd.trim()) || b.cwd.trim() === (target.cwd || '')
+      const sameArtifact = !(typeof b?.artifact === 'string' && b.artifact.trim()) || b.artifact.trim() === (target.artifact || '')
+      const sameAssertions = !Array.isArray(b?.assertions)
+        || JSON.stringify(b.assertions.map((a) => String(a || '').trim()).filter(Boolean)) === JSON.stringify(target.assertions || [])
+      if (sameCommand && sameCwd && sameArtifact && sameAssertions) {
+        alreadyBoundIds.push(cid)
+        continue
+      }
       return { ok: false, error: `Check "${cid}" is already bound to "${target.command}"; cannot rebind mid-task.` }
     }
-    const cmd = typeof b?.command === 'string' ? b.command.trim() : ''
     if (!cmd) return { ok: false, error: `Check "${cid}" binding requires a non-empty command.` }
     target.command = cmd
     if (typeof b?.cwd === 'string' && b.cwd.trim()) target.cwd = b.cwd.trim()
@@ -305,6 +339,8 @@ export function applyContractBind(contract, args, { callerRole, taskId, contract
   return {
     ok: true,
     boundIds,
+    alreadyBoundIds,
+    alreadyBound: boundIds.length === 0 && alreadyBoundIds.length > 0,
     contract: {
       ...contract,
       checks: contract.checks.map((c) => checkMap.get(c.id)),
@@ -318,7 +354,7 @@ export function applyContractBind(contract, args, { callerRole, taskId, contract
 export function applyContractReview(contract, args, { callerRole, taskId, contractRev, workRev } = {}) {
   if (!contract) return { ok: false, error: 'No active contract to review.' }
   if (callerRole !== 'reviewer' && callerRole !== 'planner') {
-    return { ok: false, error: `Only authorized Reviewer or Planner may submit review verdict (callerRole=${callerRole || 'unknown'}).` }
+    return { ok: false, error: `Only authorized Reviewer or Planner may submit review verdict (callerRole=${callerRole || 'unknown'}). As Executor, do NOT call review — run the bound check(s) and conclude directly.` }
   }
   if (typeof taskId !== 'string' || !taskId.trim() || taskId !== contract.taskId) {
     return { ok: false, error: `Task ID mismatch or missing (expected ${contract.taskId}, got ${taskId || 'none'}).` }

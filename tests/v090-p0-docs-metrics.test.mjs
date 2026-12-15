@@ -419,3 +419,119 @@ test('P0 metrics #3: same-turn same-task resubmit across owner switch preserves 
     }
   }
 })
+
+test('Contract UX: idempotent same-command bind succeeds without resetting evidence, rebind to different command fails closed, submit guidance & review role error are clear', async () => {
+  const dir1 = await mkdtemp(join(tmpdir(), 'dsh-ux-bound-'))
+  const dir2 = await mkdtemp(join(tmpdir(), 'dsh-ux-unbound-'))
+  let h1
+  let h2
+  try {
+    // 1. Pre-bound check: submit guidance warns not to call bind/review; same-command bind is idempotent & preserves evidence; different-command rebind & executor review fail closed.
+    await writeFile(join(dir1, 'a.js'), 'export const a = 1\n', 'utf8')
+    h1 = await createMetricsHarness(dir1, { contractMode: 'on' })
+    h1.controller.onInboxClaimed(h1.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update a.js and verify' }] }, 1)
+
+    const subBound = await h1.controller.executeContract({
+      action: 'submit',
+      summary: 'Update a.js',
+      plan: '1. Edit a.js and run verify',
+      writeTargets: ['a.js'],
+      replanIf: ['If verify fails'],
+      items: [{ id: 'it-1', quote: 'Update a.js', expect: 'passes', checks: ['chk-1'] }],
+      checks: [{ id: 'chk-1', when: 'after', command: 'node -e "process.exit(0)"', timeoutSec: 10 }],
+    }, { agent: h1.agent })
+    assert.equal(subBound.ok, true)
+    assert.match(subBound.summary, /All checks already bound.*do NOT call bind or review/)
+
+    // Run passing check first
+    h1.emitBash('chk-pass-1', 'node -e "process.exit(0)"', 0, 'ok')
+
+    // Executor redundantly calls bind with same command (using checkId inside bindings[]) -> idempotent ok, evidence preserved!
+    const idemBind = await h1.controller.executeContract({
+      action: 'bind',
+      taskId: subBound.taskId,
+      contractRev: subBound.contractRev,
+      bindings: [{ checkId: 'chk-1', command: 'node -e "process.exit(0)"' }],
+    }, { agent: h1.agent })
+    assert.equal(idemBind.ok, true)
+    assert.match(idemBind.summary, /already bound.*no bind needed/)
+
+    // Trying to rebind to a different command must still fail closed
+    const rebindDiff = await h1.controller.executeContract({
+      action: 'bind',
+      taskId: subBound.taskId,
+      contractRev: subBound.contractRev,
+      bindings: [{ id: 'chk-1', command: 'echo tampered' }],
+    }, { agent: h1.agent })
+    assert.equal(rebindDiff.ok, false)
+    assert.match(rebindDiff.error, /cannot rebind mid-task/)
+
+    // Malformed bind with empty bindings on all-bound contract returns clear guidance
+    const emptyBind = await h1.controller.executeContract({
+      action: 'bind',
+      taskId: subBound.taskId,
+      contractRev: subBound.contractRev,
+    }, { agent: h1.agent })
+    assert.equal(emptyBind.ok, false)
+    assert.match(emptyBind.error, /All checks are already bound/)
+
+    // Executor calling review must fail closed with clear Executor guidance
+    const execRev = await h1.controller.executeContract({
+      action: 'review',
+      taskId: subBound.taskId,
+      contractRev: subBound.contractRev,
+      workRev: subBound.workRev,
+      verdict: 'approved',
+    }, { agent: h1.agent })
+    assert.equal(execRev.ok, false)
+    assert.match(execRev.error, /do NOT call review/)
+
+    // Evidence from before idempotent bind was NOT wiped -> turn completes cleanly!
+    assert.equal(await h1.agent.ctx.emitTurnStopping({ agent: h1.agent }), false)
+
+    // 2. Unbound check: submit guidance includes bind example; top-level { id, command } shorthand works cleanly.
+    await writeFile(join(dir2, 'b.js'), 'export const b = 1\n', 'utf8')
+    h2 = await createMetricsHarness(dir2, { contractMode: 'on' })
+    h2.controller.onInboxClaimed(h2.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update b.js and verify' }] }, 1)
+
+    const subUnbound = await h2.controller.executeContract({
+      action: 'submit',
+      summary: 'Update b.js',
+      plan: '1. Bind and verify b.js',
+      writeTargets: ['b.js'],
+      replanIf: ['If verify fails'],
+      items: [{ id: 'it-1', quote: 'Update b.js', expect: 'passes', checks: ['chk-u'] }],
+      checks: [{ id: 'chk-u', when: 'after', assertions: ['exits 0'] }],
+    }, { agent: h2.agent })
+    assert.equal(subUnbound.ok, true)
+    assert.match(subUnbound.summary, /Unbound check\(s\) \(chk-u\):/)
+    assert.match(subUnbound.summary, /Do NOT call review/)
+
+    const badBind = await h2.controller.executeContract({
+      action: 'bind',
+      taskId: subUnbound.taskId,
+      contractRev: subUnbound.contractRev,
+    }, { agent: h2.agent })
+    assert.equal(badBind.ok, false)
+    assert.match(badBind.error, /Unbound check\(s\): chk-u/)
+
+    const shortBind = await h2.controller.executeContract({
+      action: 'bind',
+      taskId: subUnbound.taskId,
+      contractRev: subUnbound.contractRev,
+      id: 'chk-u',
+      command: 'node -e "process.exit(0)"',
+    }, { agent: h2.agent })
+    assert.equal(shortBind.ok, true)
+    assert.match(shortBind.summary, /Bound check\(s\): chk-u/)
+  } finally {
+    await h1?.store?.flush?.()
+    await h1?.telemetry?.flush?.()
+    await h1?.contracts?.flush?.()
+    await h2?.store?.flush?.()
+    await h2?.telemetry?.flush?.()
+    await h2?.contracts?.flush?.()
+    await rm(dir1, { recursive: true, force: true })
+    await rm(dir2, { recursive: true, force: true })
+  }
+})
