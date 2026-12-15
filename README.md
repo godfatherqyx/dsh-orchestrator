@@ -212,7 +212,7 @@ dsh plugin --profile desktop add "$(pwd)"
 ### Agent 工具（自动注入）
 
 - `orchestrator_handoff_to_executor`：非契约模式（`contractMode: off / record`）由 Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
-- `orchestrator_contract`：`contractMode: "on"` 且会话满足准入条件（已就绪、`executionMode === "auto"`、非 `direct`、激活前无运行中 Worker、上下文低于 `autoIsolatedContextTokens` 且 `hostCapabilities.contractReady !== false`）时的唯一契约入口（`submit` / `bind` / `review`；激活后隐藏 `orchestrator_handoff_to_executor` 并在活跃契约期间禁用 Agent 工具 `orchestrator_handback_to_planner`（不影响人工 `/orchestrator handback` 斜杠命令））。已就绪但未达契约激活条件的会话会在激活前静默回退到旧版 `orchestrator_handoff_to_executor` 路径（未配置或未启用编排器时不会开放旧工具）；契约环内正常补验或同任务裁决可直接结算，仅卡住/遗留的未决 `pendingActionId` 会阻断新派发并需人工 `/orchestrator contract reconcile`。
+- `orchestrator_contract`：`contractMode: "on"` 且会话满足准入条件（已就绪、`executionMode === "auto"`、非 `direct`、激活前无运行中 Worker、上下文低于 `autoIsolatedContextTokens` 且 `hostCapabilities.contractReady !== false`）时的唯一契约入口（`submit` / `bind` / `review`；激活后隐藏 `orchestrator_handoff_to_executor` 并在活跃契约期间禁用 Agent 工具 `orchestrator_handback_to_planner`（不影响人工 `/orchestrator handback` 斜杠命令））。已就绪但未达契约激活条件的会话会在激活前静默回退到旧版 `orchestrator_handoff_to_executor` 路径（未就绪时不能执行交接；曾进入编排的会话仍可能看到旧工具）；契约环内正常补验或同任务裁决可直接结算，仅卡住/遗留的未决 `pendingActionId` 会阻断新派发并需人工 `/orchestrator contract reconcile`。
 - `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner（契约执行活跃期除外）。
 
 ---
