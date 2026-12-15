@@ -114,7 +114,7 @@ async function runSequence(contractMode, { failObsWrite = false } = {}) {
     }
   } finally {
     Date.now = realDateNow
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 }
 

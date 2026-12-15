@@ -152,7 +152,7 @@ test('telemetry & savings: steady-state S2+ cache hit and counterfactual Planner
     assert.equal(rec.reasoningEffort, 'medium')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 

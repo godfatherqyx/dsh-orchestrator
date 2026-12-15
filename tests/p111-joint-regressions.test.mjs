@@ -6,6 +6,8 @@ import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { cleanupTempDir } from './helpers/cleanup.mjs'
+
 import { applyContractReview, validateContractSubmit } from '../src/contract.js'
 import { ContractStore } from '../src/contract-store.js'
 import { decide } from '../src/decision.js'
@@ -87,6 +89,7 @@ function createP111Harness(dir, { userQuestions = null } = {}) {
 
 test('P111 lifecycle: interrupt & offAdmitted, partial/complete, changed/same, replaced/conflict/lateempty, userreview/unversionedReview, artifact/cwd, pendingAtSteer/pendingAfterStop', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-p111-life-'))
+  const harnesses = []
   try {
     // 1. interrupt & offAdmitted: switching session to off during approval blocks dispatch and removes tool admission
     const hInt = createP111Harness(dir, {
@@ -98,6 +101,7 @@ test('P111 lifecycle: interrupt & offAdmitted, partial/complete, changed/same, r
         },
       },
     })
+    harnesses.push(hInt)
     await hInt.init()
     hInt.store.updateSession('s-int', { requireUserApproval: true })
     const aInt = hInt.makeAgent('s-int', dir)
@@ -121,6 +125,7 @@ test('P111 lifecycle: interrupt & offAdmitted, partial/complete, changed/same, r
       await mkdir(join(cwd, 'subdir'), { recursive: true })
       await writeFile(join(cwd, 'entry.txt'), 'draft', 'utf8')
       const h = createP111Harness(dir)
+      harnesses.push(h)
       await h.init()
       let pendingAtSteer = null
       const diskPath = join(dir, 'contracts', `s-${name}.json`)
@@ -213,7 +218,7 @@ test('P111 lifecycle: interrupt & offAdmitted, partial/complete, changed/same, r
     }, { agent: { id: 's-required' } })
     assert.equal(ver.ok, true)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir, harnesses)
   }
 })
 
@@ -261,12 +266,14 @@ test('P111 pure evidence & decision & rollback ledger invariants', async () => {
 
   // 5. rollback ledger: foreignSettlement, foreignWrite, replayedStart, stuckPending
   const dir = await mkdtemp(join(tmpdir(), 'dsh-p111-ledger-'))
+  let ledger = null
+  let reloaded = null
   try {
-    const ledger = new ContractStore({ storageDir: dir })
+    ledger = new ContractStore({ storageDir: dir })
     await ledger.saveSession('s1', { taskId: 't1', checks: [{ id: 'c', status: 'missing' }] })
     assert.equal((await ledger.beginAction('s1', 'new', 'localFix')).ok, true)
 
-    const reloaded = new ContractStore({ storageDir: dir })
+    reloaded = new ContractStore({ storageDir: dir })
     await reloaded.loadSession('s1')
     const foreign = await reloaded.settleAction('s1', 'other', { verificationStatus: 'verified' })
     assert.equal(foreign.ok, false)
@@ -277,6 +284,6 @@ test('P111 pure evidence & decision & rollback ledger invariants', async () => {
     assert.equal(replayed.ok, false)
     assert.equal(Boolean(JSON.parse(await readFile(join(dir, 'contracts/s1.json'), 'utf8')).pendingActionId), false)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir, [ledger, reloaded])
   }
 })

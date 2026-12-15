@@ -87,7 +87,7 @@ test('OrchestratorStore: atomic persist, reload, and session inheritance', async
     assert.equal(eff2.executor.model, 'deepseek-v4.1-flash-1017')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -207,7 +207,7 @@ test('state-machine: stabilizes {{model}}/{{provider}} variables and blocks comp
     assert.equal(controller.checkGuard({ agent, name: 'compress' }), undefined)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -242,7 +242,7 @@ test('state-machine: tools are admitted stably from step 1 and scheduled checkpo
     assert.equal(controller.getSnapshot('sess-stable').session.hasPendingReview, false)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -311,7 +311,7 @@ test('state-machine: full cycle (Planner -> Handoff -> Executor -> Checkpoint ->
     assert.equal(agent.model.current().model, 'gpt-6.2-sol')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -346,7 +346,7 @@ test('commands: /orchestrator pair, models, review, handback, reset', async () =
     assert.equal(store.getEffective('sess-cmd').reviewEverySteps, 10)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -444,7 +444,7 @@ test('storage v2->v3 migration & state-machine: scheduled reviews do not burn ha
     assert.equal(paced._runtimeFor('sess-pace').executorStepsInTurn, 0)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -490,7 +490,7 @@ test('smart finalReview & command: skips clean 1-handoff turns, triggers on tool
     assert.equal(store.getEffective('sess-smart').finalReview, 'off')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -562,7 +562,7 @@ test('pre-return compact & pacing: idle host compaction runs on Executor before 
     assert.equal(store.getEffective('sess-compact').compactBeforePlannerTokens, 0)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -634,7 +634,7 @@ test('v0.3.0 fast-failover, first-pass accounting, structured handoff, and /orch
     assert.equal(store.getEffective('sess-failover').failoverConsecutiveErrors, 0)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -692,7 +692,7 @@ test('tool admission stays stable across phases and after disabling (KV-cache pr
     expectAdmitted()
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -719,7 +719,7 @@ test('approval gate fails closed when no answerer exists', async () => {
     assert.equal(agent.selections.length, 1) // only the initial planner sync, no handoff
   } finally {
     await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -757,7 +757,7 @@ test('approval gate cancel and explicit approve; recheck after await', async () 
     assert.equal(store.getSession(agent.id).phase, 'executing')
   } finally {
     await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -794,7 +794,7 @@ test('verification evidence only from observed tool results, never model prose',
     assert.doesNotMatch(text, /npm test/) // raw command is intentionally not injected into the prompt
   } finally {
     await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -866,7 +866,7 @@ test('dedicated reviewer phase: executing -> reviewing -> handoff fix -> reviewi
     assert.equal(agent.selections.at(-1).model, 'gpt-6.2-sol')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -885,7 +885,7 @@ test('reconcileColdRestart rolls back reviewing phase to planning', async () => 
     assert.equal(store.getSession('sess-cold-rev').history.at(-1).type, 'cold_restart')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -951,7 +951,7 @@ test('slash commands: /orchestrator reviewer and /orchestrator usage', async () 
     assert.match(usageRes.text, /google\/gemini-3\.5-flash/)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1012,7 +1012,7 @@ test('review #2 & #3: JSON-string tool/call.arguments matches verifyCommand, and
     assert.equal(store.getSession(agent.id).history.at(-1).type, 'user_interrupt')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1060,7 +1060,7 @@ test('review #5: turn with Reviewer rework counts as 1 completed turn and 0 firs
     assert.equal(s.firstPassTurns, 1)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1098,7 +1098,7 @@ test('review #6: disabling orchestrator mid-execution stops error_failover and m
     assert.equal(agent.model.current().model, 'deepseek-v4.1-flash-1017')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1167,7 +1167,7 @@ test('direct executor mode: sticky & once, zero prompt/cache mutation, and clean
     assert.equal(agent.model.current().model, 'gpt-6.2-sol')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1217,7 +1217,7 @@ test('direct executor escalation: manual handback & repeated failure loop auto-e
     assert.match(pre.messages[0].content[0].text, /repeated failures/i)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1284,7 +1284,7 @@ test('upgraded smart finalReview: triggers on unobserved verifyCommand, >=3 unve
     assert.equal(agent.steered.length, 3)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1357,6 +1357,6 @@ test('real-usage fixes: fallbackExecutor 429 auto-resume, verifyCommand subcomma
     assert.equal(directEntries.length, 1)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

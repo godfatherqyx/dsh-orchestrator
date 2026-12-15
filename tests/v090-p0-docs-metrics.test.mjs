@@ -151,8 +151,8 @@ test('P0 metrics #1: pure zero-handoff self stays (0,0,0) consistently in both l
     await h2?.store?.flush?.()
     await h2?.telemetry?.flush?.()
     await h2?.contracts?.flush?.()
-    await rm(dir1, { recursive: true, force: true })
-    await rm(dir2, { recursive: true, force: true })
+    await rm(dir1, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(dir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -238,9 +238,9 @@ test('P0 metrics #2: contract pause excludes from denominator (0,0,0); local_fix
     await h3?.store?.flush?.()
     await h3?.telemetry?.flush?.()
     await h3?.contracts?.flush?.()
-    await rm(dir1, { recursive: true, force: true })
-    await rm(dir2, { recursive: true, force: true })
-    await rm(dir3, { recursive: true, force: true })
+    await rm(dir1, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(dir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(dir3, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -323,7 +323,7 @@ test('P0 usage & export: /orchestrator usage displays 0-step failed child attemp
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -424,7 +424,7 @@ test('P0 metrics #3: same-turn same-task resubmit across owner switch preserves 
       await h?.store?.flush?.()
       await h?.telemetry?.flush?.()
       await h?.contracts?.flush?.()
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     }
   }
 })
@@ -556,7 +556,7 @@ test('Contract UX: idempotent same-command bind succeeds without resetting evide
     await h2?.store?.flush?.()
     await h2?.telemetry?.flush?.()
     await h2?.contracts?.flush?.()
-    await rm(dir1, { recursive: true, force: true })
-    await rm(dir2, { recursive: true, force: true })
+    await rm(dir1, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rm(dir2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

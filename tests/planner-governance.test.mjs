@@ -136,7 +136,7 @@ test('Goal 2: mode "self" unlocks Planner edits for current turn only, suppresse
     assert.ok(controller.checkGuard({ agent, name: 'edit', arguments: {} }))
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -227,7 +227,7 @@ test('Goal 3b: Inline anti-thrashing nudge, 45-step efficiency checkpoint, and p
     assert.match(reviewDec.messages[0].content[0].text, /THRASHING WARNING/)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -319,7 +319,7 @@ test('Goal 3c: Isolated Worker governance (pacing, wrap-up, hard step cap, nudge
     assert.equal(postReviewDec.messages.length, 0)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -408,7 +408,7 @@ test('Capsule pairEconomics: handles free Executor with unpriced Planner, report
     assert.equal(rstRes.pairEconomics.tier, 'optimal')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -480,7 +480,7 @@ test('Goal 2b: mode="self" runtime scope guardrail warns once when exceeding fil
     assert.equal(rt.plannerSelfScopeWarned, false)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -561,7 +561,7 @@ test('v0.8.3 #1: resumeWorkerId resets waveSteps so resumed Worker gets a fresh 
     assert.match(h4.error, /max resume waves \(2\)/)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -726,7 +726,7 @@ test('v0.8.3 #4: matchVerifyCommand handles 2>&1, echo markers, and | tail while
     assert.equal(store.getSession('sess-vpipe').firstPassTurns, 1)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -799,7 +799,7 @@ test('v0.8.3 #5 & #6: high-context upgrades inline hint, escalating planning nud
     }
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -940,7 +940,7 @@ test('v0.8.6: controller blocks wait_agent polling & self/inline preemption whil
     assert.match(isoTxt, /END YOUR TURN immediately/)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -1023,6 +1023,6 @@ test('executeHandoff: mode "self" validates planner route instead of unregistere
     )
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

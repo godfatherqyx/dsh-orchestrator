@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { cleanupTempDir } from './helpers/cleanup.mjs'
+
 import { ContractStore } from '../src/contract-store.js'
 import { buildToolDefinitions, wireOrchestratorHost } from '../src/host-wiring.js'
 import { OrchestratorController } from '../src/state-machine.js'
@@ -137,12 +139,9 @@ test('DSH 0.3.0-rc.1 compat: tools/result emit (2 args), dsh-tool-bash DTOs (tru
     assert.equal(h2.contracts.getCached(h2.agent.id).outcome, 'pause_env')
     assert.ok(h2.contracts.getCached(h2.agent.id).riskIds.includes('env_blocked'))
 
-    await h1.store.flush()
-    await h1.contracts.flush()
-    await h2.store.flush()
-    await h2.contracts.flush()
+    await cleanupTempDir(dir, [h1, h2])
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 

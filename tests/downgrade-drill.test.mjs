@@ -80,6 +80,6 @@ test('P0-5 downgrade drill: switching contractMode on -> off stops new contract 
     assert.equal(telJson.version, 1)
     assert.equal(telJson.sessions[sid].steps.length, 1)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

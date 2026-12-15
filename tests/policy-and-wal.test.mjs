@@ -160,7 +160,7 @@ test('policy: plan coverage, test integrity guard, cooling, stall, budget, split
     await writeFile(join(goDir, 'go.mod'), 'module example.com/demo\n')
     assert.deepEqual(detectSuggestedVerifyCommand(goDir), { command: 'go test ./...', source: 'go.mod' })
   } finally {
-    await rm(root, { recursive: true, force: true })
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -249,7 +249,7 @@ test('WAL persistence: recovers un-flushed steps after crash, dedupes, ignores c
     const rawJson = JSON.parse(await readFile(t2.filePath, 'utf8'))
     assert.equal(rawJson.sessions['sess-wal-1'].steps.length, 2)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -350,7 +350,7 @@ test('cold restart reconciles persisted activeWorkers & direct_exit auto-slims h
     assert.equal(exitRes.preSwitchCompacted, true)
     assert.equal(compactedCalls, 1)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 

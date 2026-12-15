@@ -84,7 +84,7 @@ test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wro
     assert.equal(d2.ok, true)
     assert.equal(digestsEqual({ 'src/a.js': d1.digests['src/a.js'] }, d2.digests), false)
 
-    await rm(outsideDir, { recursive: true, force: true })
+    await rm(outsideDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
 
     // EvidenceTracker lifecycle
     const tracker = new EvidenceTracker({
@@ -119,7 +119,7 @@ test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wro
     })
     assert.equal(rWrongArt.status, EVIDENCE_STATUS.FAILED)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -229,6 +229,6 @@ test('P0-3 ContractStore: atomic persistence, beginAction/settleAction idempoten
     assert.equal(loadedBad, null)
     assert.equal(store.isReadOnlyProtected('s_bad'), true)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

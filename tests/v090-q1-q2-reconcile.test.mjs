@@ -12,6 +12,7 @@ import { HANDBACK_TOOL, HANDOFF_TOOL } from '../src/protocol.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { OrchestratorStore } from '../src/storage.js'
 import { TelemetryStore } from '../src/telemetry.js'
+import { cleanupTempDir, trackDirStores } from './helpers/cleanup.mjs'
 
 const PLANNER = { provider: 'openai', model: 'gpt-6.2-sol' }
 const EXECUTOR = { provider: 'workbuddy', model: 'hy4flash-free' }
@@ -20,6 +21,7 @@ function createHarness(dir, { contractMode = 'on', highContext = false } = {}) {
   const store = new OrchestratorStore({ storageDir: dir })
   const telemetry = new TelemetryStore({ storageDir: dir })
   const contracts = new ContractStore({ storageDir: dir })
+  trackDirStores(dir, [store, telemetry, contracts])
   const llm = {
     listProviders: () => [{ id: 'openai' }, { id: 'workbuddy' }],
     listModels: async (p) => (p === 'openai' ? [{ id: 'gpt-6.2-sol' }] : [{ id: 'hy4flash-free' }]),
@@ -169,7 +171,7 @@ test('Q1(a): active contract hides and blocks legacy handback across include/gua
     await hLegacy.store.flush()
     await hLegacy.contracts.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -204,7 +206,7 @@ test('Q1(a) pre-dispatch authority guard: pauses safely without deducting quota 
     assert.equal(ledger.remainingActions.localFix, 1)
     assert.ok(ledger.riskIds.includes('owner_role_mismatch'))
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -392,7 +394,7 @@ test('Q2(a): explicit human /orchestrator contract reconcile (preview, safety ga
     assert.match(settleOk.text, /Settled pending action/)
     assert.equal(h.contracts.getCached(h.agent.id).pendingActionId, null)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -467,7 +469,7 @@ test('Finding #1a & #1b: serialized ContractStore blocks concurrent submit and h
     assert.equal(reloaded.outcome, 'pause')
     assert.equal(reloaded.pendingActionId, oldLedger.pendingActionId)
   } finally {
-    await rm(dirA, { recursive: true, force: true })
+    await cleanupTempDir(dirA)
   }
 
   // 1b. Concurrent duplicate --abandon: (i) when 1st fails EIO and 2nd succeeds on disk; (ii) when both fail EIO
@@ -535,7 +537,7 @@ test('Finding #1a & #1b: serialized ContractStore blocks concurrent submit and h
         assert.equal(reloaded.pendingActionId, null)
       }
     } finally {
-      await rm(dirB, { recursive: true, force: true })
+      await cleanupTempDir(dirB)
     }
   }
 })
@@ -600,7 +602,7 @@ test('Finding #2: manual /orchestrator handback overlapping beginAction write ab
     assert.equal(reloaded.remainingActions.localFix, 1)
     assert.equal(reloaded.workStatus, 'paused')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -688,7 +690,7 @@ test('Finding #3: old-task failed tools/result + session/event tool/result injec
     assert.equal(t3Ledger.outcome, 'pause')
     assert.ok(t3Ledger.riskIds.includes('permission_denied'))
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -757,7 +759,7 @@ test('Finding #4: opposite reconcile decision (--settle after --abandon, or --ab
     assert.equal(abandonAfterSettle.kind, 'error')
     assert.match(abandonAfterSettle.text, /Conflict.*settled/i)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -863,7 +865,7 @@ test('0af2d29 #1: contract off during post-approval readCommitted window and app
     assert.equal(h.agent.model.current().model, PLANNER.model)
     assert.equal(h.store.getSession(h.agent.id).totalHandoffs, 0)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -927,7 +929,7 @@ test('0af2d29 #2a: second _atomicWrite EIO after handback preemption cleanly rol
     assert.equal(ledger.pendingActionId, null)
     assert.equal(ledger.remainingActions.localFix, 1)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -1013,7 +1015,7 @@ test('0af2d29 #2b: abortUnstartedAction EIO during preemption preserves disk pen
     assert.equal(blockedSubmit.ok, false)
     assert.match(blockedSubmit.error, /Unresolved pending contract action/i)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -1111,7 +1113,7 @@ test('0af2d29 #3: failover 1 ignores stale foreign double-stage denial while pre
     assert.equal(stAfterReal.autoFailoverCount, 1)
     assert.equal(h.agent.model.current().model, PLANNER.model)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -1171,6 +1173,6 @@ test('0af2d29 #4: --settle replay verifies full (taskId, generation, actionId) t
     assert.equal(wrongGen.kind, 'error')
     assert.match(wrongGen.text, /mismatch/i)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })

@@ -164,7 +164,7 @@ test('stage1 #1: _freezeContractNotice includes unique UUID id & summary, and su
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -242,7 +242,7 @@ test('stage1 #2: unmanaged child failed attempt captures agent route, while trul
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -295,6 +295,6 @@ test('stage1 #3: cold restart converges non-pending running contract to paused w
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

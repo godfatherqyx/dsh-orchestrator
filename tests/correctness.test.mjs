@@ -28,7 +28,7 @@ test('NO_PROVIDER approval error does not report cancellation', async () => {
     c.onAgentCreated(a)
     await assert.rejects(() => c.executeHandoff({ plan: '# x' }, { agent: a }), /no answerer is attached/i)
     assert.equal(store.getSession(a.id).phase, 'planning')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('route changed during approval aborts handoff', async () => {
@@ -45,7 +45,7 @@ test('route changed during approval aborts handoff', async () => {
     c.onAgentCreated(a)
     await assert.rejects(() => c.executeHandoff({ plan: '# x' }, { agent: a }), /Routes or handoff budget changed/i)
     assert.equal(store.getSession(a.id).phase, 'planning')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('verification exact match only, unknown result stays unconfirmed', async () => {
@@ -63,7 +63,7 @@ test('verification exact match only, unknown result stays unconfirmed', async ()
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'observed-pending')
     c.onSessionEvent(a.session, { type: 'tool/result', data: { message: { toolCallId: 'v1' } } })
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'unconfirmed')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('classifyRoute treats empty catalog provider as unverified', () => {
@@ -81,7 +81,7 @@ test('CLI --custom is a flag, not reasoning effort', async () => {
     assert.equal(res.kind, 'success')
     assert.equal(store.getSession(a.id).planner.model, 'dynamic')
     assert.equal(store.getSession(a.id).planner.reasoningEffort, undefined)
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('remote uses fresh catalog for route writes after cache expires', async () => {
@@ -95,7 +95,7 @@ test('remote uses fresh catalog for route writes after cache expires', async () 
     const ok = await remote.updateGlobal({ planner: { provider: 'p', model: 'new-known' } })
     assert.equal(ok.ok, true)
     assert.ok(calls >= 1, 'route writes must consult a catalog even without a prior UI read')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('a new user turn while awaiting approval invalidates the approval', async () => {
@@ -114,7 +114,7 @@ test('a new user turn while awaiting approval invalidates the approval', async (
     controller.onAgentCreated(a)
     await assert.rejects(() => controller.executeHandoff({ plan: '# x' }, { agent: a }), /new user turn arrived/i)
     assert.equal(store.getSession(a.id).phase, 'planning')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('already-configured routes are not offered for overwrite by the suggestion', async () => {
@@ -136,7 +136,7 @@ test('session summary exposes verification so the Sessions panel can render it',
     assert.ok(row.verification, 'summary rows must carry verification')
     assert.equal(row.verification.status, 'not-observed')
     assert.equal(row.verification.command, 'npm test')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('host repair results count as unconfirmed, not failed', async () => {
@@ -156,7 +156,7 @@ test('host repair results count as unconfirmed, not failed', async () => {
       data: { isError: true, error: { name: 'ToolOutcomeUnknownError', code: 'TOOL_OUTCOME_UNKNOWN' }, message: { toolCallId: 'v9' } },
     })
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'unconfirmed')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('a new user turn clears the previous attempt evidence', async () => {
@@ -173,7 +173,7 @@ test('a new user turn clears the previous attempt evidence', async () => {
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'failed')
     c.onInboxClaimed(a, { source: { kind: 'user' } })
     assert.equal(c._runtimeFor(a.id).verifyEvidence.status, 'not-requested')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('unverified provider requires explicit --custom in the CLI', async () => {
@@ -211,7 +211,7 @@ test('unverified provider requires explicit --custom in the CLI', async () => {
     assert.equal(allowed.kind, 'success')
     assert.match(allowed.text, /unverified/)
     assert.equal(store.getSession(a.id).executor.provider, 'broken')
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('host repair results do not increment error failover streak or taint first-pass rate', async () => {
@@ -242,7 +242,7 @@ test('host repair results do not increment error failover streak or taint first-
     c.onTurnStopping({ agent: a })
     assert.equal(s.completedTurns, 1)
     assert.equal(s.firstPassTurns, 1)
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })
 
 test('getCatalog routeStatus reflects saved global routes and custom route allows effort update', async () => {
@@ -281,5 +281,5 @@ test('getCatalog routeStatus reflects saved global routes and custom route allow
     assert.equal(store.getEffective('s-rev-reset').reviewer.model, 'known')
     store.resetSessionOverrides('s-rev-reset')
     assert.equal(store.getEffective('s-rev-reset').reviewer, null)
-  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true }) }
+  } finally { if (store) await store.flush(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) }
 })

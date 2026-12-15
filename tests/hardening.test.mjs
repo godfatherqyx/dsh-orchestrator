@@ -61,7 +61,7 @@ test('config defaults derive from config-fields and reset clears compact/failove
     assert.equal(s.failoverConsecutiveErrors, undefined)
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -78,7 +78,7 @@ test('pricing override keys reject prototype pollution', async () => {
     assert.equal(Object.getPrototypeOf(ok), null)
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -100,7 +100,7 @@ test('cold restart resets executing sessions to planning with audit entry', asyn
     assert.equal(controller.reconcileColdRestart(), 0) // idempotent
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -211,7 +211,7 @@ test('createOrchestratorRemote: all 8 RPC methods execute with real effect', asy
     assert.equal((await remote.forceHandback('')).ok, false)
     assert.equal((await remote.updatePricingOverride('', {})).ok, false)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -256,7 +256,7 @@ test('review #1: caller authorization isolates sessions and filters global lists
     await assert.rejects(() => remote.getTelemetry('s2'), /Forbidden/)
     assert.equal((await remote.updateSession('s2', { enabled: false })).ok, false)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -294,7 +294,7 @@ test('review #7 & #8: first-start honors explicit host policies, and write failu
     assert.match(res.error, /Failed to persist/)
     assert.equal(unwritableStore.getGlobal().finalReview, 'smart')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -379,7 +379,7 @@ test('v0.4.0: atomic model.select() throws do not half-commit phase, handoffs, o
     assert.notEqual(st.history.at(-1).type, 'final_review')
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -497,7 +497,7 @@ test('v0.4.0: empty session hygiene, listSessionsSummary omits history, and buil
     assert.equal('activePlan' in row, false)
     await store.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -677,6 +677,6 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     await store.flush()
     await telemetry.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

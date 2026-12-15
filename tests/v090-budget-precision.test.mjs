@@ -157,7 +157,7 @@ test('budget precision #1: exact $0.10 + $0.70 = $0.8000 blocks at cap=0.8 & 0.7
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -191,7 +191,7 @@ test('budget precision #2: sub-cent near-boundaries prove no +epsilon false bloc
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -223,7 +223,7 @@ test('budget precision #3: $10,000 max cap (> 2^53 - 1 picodollars) compares wit
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -302,7 +302,7 @@ test('budget precision #5: child session workers and failed assistant/attempt st
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -361,7 +361,7 @@ test('budget precision #6: unpriced models, invalid overrides, unsupported preci
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -430,7 +430,7 @@ test('budget precision #7: getTelemetry, getState, and /orchestrator usage JSON 
     await h?.store?.flush?.()
     await h?.telemetry?.flush?.()
     await h?.contracts?.flush?.()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 

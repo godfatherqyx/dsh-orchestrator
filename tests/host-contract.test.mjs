@@ -139,7 +139,7 @@ test('H1: session IDs reject __proto__/constructor/prototype and use null-protot
       assert.throws(() => store.ensureSession(badId))
     }
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -193,7 +193,7 @@ test('H2 & #02: defaultEnabled=true skips origin=subagent workers while still or
   } finally {
     if (store) await store.flush()
     if (telemetry) await telemetry.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -343,7 +343,7 @@ test('#01, #03, #04, #05: Isolated Worker prompt contract, stopReason mapping, r
     assert.equal(store.getSession('p-iso').completedTurns, 1)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -380,7 +380,7 @@ test('#06: Foreground Bash exitCode 9 with isError=false fails verification, tri
     assert.equal(store.getSession('s-bash').firstPassTurns, 0)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -454,7 +454,7 @@ test('#07, #08, #09, M4, M8: strategy pills preserve phase, forceHandback is ato
     assert.ok(controller._runtimeFor('s-sm').reviewRoundsInTurn <= 2)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -518,7 +518,7 @@ test('#10, #11, M1: capacity protection, serialized RPC write rollback, and corr
     assert.equal(verifyDisk.getSession('s3').reviewEverySteps, undefined)
     assert.equal(verifyDisk.getSession('s3').finalReview, 'always')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -586,7 +586,7 @@ test('#12, #13, #14, #16, M5, M6: attempt/stream usage, per-session switches, ru
     await store.flush()
     await telemetry.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -780,6 +780,6 @@ test('v0.7.0: workspaceRoot out-of-bounds, resume turnModifiedFiles isolation, c
     await telemetry.flush()
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

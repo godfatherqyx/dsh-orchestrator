@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { cleanupTempDir } from './helpers/cleanup.mjs'
+
 import { ContractStore } from '../src/contract-store.js'
 import { wireOrchestratorHost } from '../src/host-wiring.js'
 import { buildContractProtocolSection, CONTRACT_TOOL_NAME, HANDOFF_TOOL } from '../src/protocol.js'
@@ -174,9 +176,7 @@ test('P0-4 E2E 1: SDK happy path (before baseline -> edit -> 3/3 + regression ->
     assert.equal(contracts.getCached(agent.id).verificationStatus, 'verified')
     assert.equal(contracts.getCached(agent.id).workStatus, 'done')
   } finally {
-    await h.store.flush()
-    await h.contracts.flush()
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir, h)
   }
 })
 
@@ -216,9 +216,7 @@ test('P0-4 E2E 2 & 3: piped check triggers 1 supplement steer to SAME executor; 
     assert.notEqual(contracts.getCached(agent.id).verificationStatus, 'verified')
     assert.equal(contracts.getCached(agent.id).outcome, 'pause')
   } finally {
-    await h.store.flush()
-    await h.contracts.flush()
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir, h)
   }
 })
 
@@ -274,10 +272,6 @@ test('P0-4 E2E 4, 5 & 6: missing creds pause_env, post-owner approval & stale tu
     assert.equal(res.ok, false)
     assert.match(res.error, /invalidated/i)
   } finally {
-    await h1?.store.flush()
-    await h1?.contracts.flush()
-    await h2?.store.flush()
-    await h2?.contracts.flush()
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir, [h1, h2])
   }
 })

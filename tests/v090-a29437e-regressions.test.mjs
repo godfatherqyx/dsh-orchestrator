@@ -4,6 +4,8 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { cleanupTempDir, trackDirStores } from './helpers/cleanup.mjs'
+
 import { ContractStore } from '../src/contract-store.js'
 import { createSessionUsdReader, wireOrchestratorHost } from '../src/host-wiring.js'
 import { CONTRACT_TOOL_NAME, HANDBACK_TOOL, HANDOFF_TOOL } from '../src/protocol.js'
@@ -27,6 +29,7 @@ async function openHarness(storageDir, { mode = 'on', approval = false, userQues
   const store = new OrchestratorStore({ storageDir, logger })
   const telemetry = new TelemetryStore({ storageDir, logger })
   const contracts = new ContractStore({ storageDir, logger })
+  trackDirStores(storageDir, [store, telemetry, contracts])
   await store.load()
   await telemetry.load()
   if (!restart) {
@@ -270,7 +273,7 @@ test('v0.9.0-fix #1: ctx.tools.include({ get, getAll }) scoping, fixed def reuse
     await h.flush()
     await hNoInc.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -351,7 +354,7 @@ test('v0.9.0-fix #2 & #3: lateoff pauses without deducting; approve works for in
     assert.match(resInv.error, /invalidated/i)
     await hInv.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -387,7 +390,7 @@ test('v0.9.0-fix #4: native result.value verified & nativeblocked frozen error i
       assert.equal(stopRes.action, kind === 'native' ? 'verified' : 'supplement')
     }
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -450,7 +453,7 @@ test('v0.9.0-fix #5: recover, secondfail (atomic quota), and cold restart pendin
     await runLedgerCase('secondfail')
     await runLedgerCase('cold')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -519,7 +522,7 @@ test('v0.9.0-fix #6: chinese review, resume preserves review without leaking to 
     assert.equal(await runRule('directories'), 'verified')
     assert.equal(await runRule('changedir'), 'supplement')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -575,7 +578,7 @@ test('v0.9.0-fix #7: index.js wires getSessionUsd via createSessionUsdReader to 
     await store.flush()
     await telemetry.flush()
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -757,7 +760,7 @@ test('v0.9.0-fix #8: distinctsame vs distinct, aborted frozen replacement, nores
       assert.equal(stopped.row.remainingActions.infraRecover, 1)
     }
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })
 
@@ -927,6 +930,6 @@ test('v0.9.0-fix #9: adjudication resubmit defers settle until approved & preser
       assert.equal(second.row.settledActionIds.includes(pendingB), false)
     }
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await cleanupTempDir(dir)
   }
 })

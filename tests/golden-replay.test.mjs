@@ -118,6 +118,6 @@ test('golden replay: multi-phase workload with rework, direct mode, planner swit
     const rowCount = csv.content.trim().split('\n').length - 1
     assert.equal(rowCount, 116) // 7 + 3 + 1 + 105
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })

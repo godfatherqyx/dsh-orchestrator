@@ -92,7 +92,7 @@ test('P0-1 Fixture B: legacy piped verify (| tail -5) stays unconfirmed and skip
     assert.equal(store.getSession('sess-p01-pipe').firstPassTurns, 1)
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -110,7 +110,7 @@ test('P0-1 Fixture C: equal-length silent file edit changes SHA-256 while preser
     const h2 = createHash('sha256').update(await readFile(file)).digest('hex')
     assert.notEqual(h1, h2)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
 
@@ -160,6 +160,6 @@ test('P0-1 Fixture D & E: mandatory review triggers even when verify passes, and
     assert.equal(store.getSession('sess-p01-rev').phase, 'planning')
   } finally {
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
 })
