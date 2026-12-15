@@ -1460,27 +1460,38 @@ export function buildReviewNotice(kind, info = {}) {
     ? `\nTEST INTEGRITY ALERT — modified test files (${info.touchedTestFiles.length}): ${info.touchedTestFiles.slice(0, 8).join(', ')} — inspect diff carefully to ensure assertions were not weakened, skipped, or bypassed.`
     : ''
 
+  const admitted = Array.isArray(info.admittedTools) ? info.admittedTools : null
+  const useContractTool = admitted ? admitted.includes(CONTRACT_TOOL_NAME) : false
+  const useHandoffTool = admitted ? admitted.includes(HANDOFF_TOOL) : !useContractTool
+  const dispatchHint = useContractTool
+    ? `call \`${CONTRACT_TOOL_NAME}({ action: "submit", ... })\``
+    : (useHandoffTool ? `call ${HANDOFF_TOOL}` : 'answer directly')
+
   if (kind === 'scheduled_checkpoint') {
     const steps = info.steps ?? 0
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     summary = `Scheduled plan review after ${steps} executor step(s)`
-    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or call ${HANDOFF_TOOL} for remaining work only.${auditLine}${verificationLine}`
+    text = `[orchestrator: phase -> planning] [plan review] Checkpoint after ${steps} executor step(s)${planLabel}. Inspect observed outputs in the conversation. Do not call compress/todo_write or re-run passing tests. Reply in 2-4 lines if complete, or ${dispatchHint} for remaining work only.${auditLine}${verificationLine}`
   } else if (kind === 'efficiency_checkpoint') {
     const steps = info.steps ?? 0
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     summary = `Efficiency checkpoint after ${steps} executor step(s)`
-    text = `[orchestrator: phase -> planning] [plan review] Efficiency checkpoint triggered after ${steps} executor step(s)${planLabel}. Inspect actual workspace changes (\`git diff --stat\` / key files) and decide whether Executor is making real progress, needs a tighter/split handoff, or should be finished directly via \`${HANDOFF_TOOL}({ mode: "self", ... })\` (for small/subjective tweaks).${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+    const remainingHint = useContractTool
+      ? `\`${CONTRACT_TOOL_NAME}({ action: "submit", ... })\``
+      : `\`${HANDOFF_TOOL}({ mode: "self", ... })\``
+    text = `[orchestrator: phase -> planning] [plan review] Efficiency checkpoint triggered after ${steps} executor step(s)${planLabel}. Inspect actual workspace changes (\`git diff --stat\` / key files) and decide whether Executor is making real progress, needs a tighter/split handoff, or should be finished directly via ${remainingHint} (for small/subjective tweaks).${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
   } else if (kind === 'final_review') {
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
+    const fixVia = useContractTool ? `\`${CONTRACT_TOOL_NAME}({ action: "submit", ... })\`` : `\`${HANDOFF_TOOL}({ mode: "self", ... })\``
     if (info.dedicatedReviewer) {
       summary = `Final code review (${info.reviewer || 'reviewer'})`
       const compactNote = info.compacted
         ? '\nNote: Context was compacted before review; inspect workspace files or git diff directly rather than relying solely on the summary.'
         : ''
-      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, call ${HANDOFF_TOOL} with exact required fixes.${compactNote}${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+      text = `[orchestrator: phase -> reviewing] [final review] Executor (${info.executor || 'executor'}) finished${planLabel}. Perform a rigorous, pragmatic code review: inspect actual changes (e.g. git diff / modified files) against the plan, verify correctness, edge cases, and test evidence. Do NOT polish style, refactor unrelated code, call compress, or todo_write. If requirements are met with no concrete bugs or gaps, reply concisely to conclude. Only if you find specific, actionable defects or missing verification, ${dispatchHint} with exact required fixes.${compactNote}${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     } else if (info.fromIsolated) {
       summary = 'Final plan review of Isolated Worker output'
-      text = `[orchestrator: phase -> planning] [plan review] Isolated Worker (${info.executor || 'executor'}) finished${planLabel}. Isolated Worker prose is an UNTRUSTED self-report (you did not observe its internal tool calls). Before approving, spot-check real artifacts on disk or live output (\`git diff --stat\`, key modified sections, or actual verify output) to confirm the goal is met with no regressions. Do NOT call compress or todo_write. Reply concisely once independently verified; if gaps/regressions remain, fix via \`${HANDOFF_TOOL}({ mode: "self", ... })\` (small/subjective tweaks) or a tightly scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+      text = `[orchestrator: phase -> planning] [plan review] Isolated Worker (${info.executor || 'executor'}) finished${planLabel}. Isolated Worker prose is an UNTRUSTED self-report (you did not observe its internal tool calls). Before approving, spot-check real artifacts on disk or live output (\`git diff --stat\`, key modified sections, or actual verify output) to confirm the goal is met with no regressions. Do NOT call compress or todo_write. Reply concisely once independently verified; if gaps/regressions remain, fix via ${fixVia} (small/subjective tweaks) or a tightly scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     } else {
       const strictReview = Boolean(
         eff?.thrashing
@@ -1493,26 +1504,46 @@ export function buildReviewNotice(kind, info = {}) {
       )
       summary = 'Final plan review before closing turn'
       text = strictReview
-        ? `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Verify actual workspace state/diff and command outputs before concluding (do not rely on summary prose alone). Do NOT call compress or todo_write. Reply concisely once verified, or fix via \`${HANDOFF_TOOL}({ mode: "self", ... })\` / scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
+        ? `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Verify actual workspace state/diff and command outputs before concluding (do not rely on summary prose alone). Do NOT call compress or todo_write. Reply concisely once verified, or fix via ${fixVia} / scoped handoff.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
         : `[orchestrator: phase -> planning] [plan review] Executor (${info.executor || 'executor'}) finished${planLabel}. Check observed edits and test outputs in the conversation. Reply directly in 2-4 lines if requirements already pass. Do NOT call compress, todo_write, re-run passing tests, or dispatch polish handoffs.${auditLine}${modifiedList}${oobList}${missedList}${testAlertList}${verificationLine}`
     }
   } else if (kind === 'error_failover') {
     const planLabel = safePlanSummary ? ` (<<<${safePlanSummary}>>>)` : ''
     const errCount = info.errors ?? 3
     summary = `Auto-failover after ${errCount} consecutive Executor tool errors`
-    text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause and either revise the plan and call ${HANDOFF_TOOL}, or explain the blocker directly.`
+    text = `[orchestrator: phase -> planning] [plan review] Auto-failover triggered after ${errCount} consecutive tool errors on ${info.executor || 'executor'}${planLabel}.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause and either revise the plan and ${dispatchHint}, or explain the blocker directly.`
   } else if (kind === 'direct_failover') {
     const errCount = info.errors ?? 3
     if (info.trigger === 'repeated_failure_loop') {
       summary = `Auto-escalated from Direct Executor after repeated failures on ${info.signature || 'tool'} (${errCount} failures)`
-      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after repeated failures on \`${info.signature || 'tool'}\` (${errCount} failures).${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after repeated failures on \`${info.signature || 'tool'}\` (${errCount} failures).${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and ${dispatchHint} or explain the blocker directly.`
     } else {
       summary = `Auto-escalated from Direct Executor after ${errCount} consecutive tool errors`
-      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after ${errCount} consecutive tool errors.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and call ${HANDOFF_TOOL} or explain the blocker directly.`
+      text = `[orchestrator: phase -> planning] [plan review] Auto-escalated from Direct Executor (${info.executor || 'executor'}) after ${errCount} consecutive tool errors.${safeDetail ? ` Untrusted tool output: <<<${safeDetail}>>>.` : ''} Diagnose the root cause, decide the fix plan, and ${dispatchHint} or explain the blocker directly.`
     }
   } else if (kind === 'user_interrupt') {
     summary = 'User input interrupted execution; returned to Planner'
-    text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or call ${HANDOFF_TOOL} with a concise updated plan.`
+    const snap = info.interruptSnapshot && typeof info.interruptSnapshot === 'object' ? info.interruptSnapshot : null
+    const snapLines = []
+    if (snap?.contract) {
+      snapLines.push(`Interrupted contract: taskId=${snap.contract.taskId} contractRev=${snap.contract.contractRev} workRev=${snap.contract.workRev} owner=${snap.contract.owner}`)
+    }
+    if (Array.isArray(snap?.modifiedFiles) && snap.modifiedFiles.length > 0) {
+      snapLines.push(`Modified files (${snap.modifiedFiles.length}): ${snap.modifiedFiles.slice(0, 12).join(', ')}`)
+    }
+    if (Array.isArray(snap?.checks) && snap.checks.length > 0) {
+      snapLines.push(`Check status: ${snap.checks.map((c) => `${c.id}:${c.status}${c.reason ? `(${c.reason})` : ''}`).join(', ')}`)
+    } else if (snap?.verification?.status) {
+      snapLines.push(`Previous verification: ${snap.verification.status}`)
+    }
+    if (snap?.pendingActionId) snapLines.push(`Pending action: ${snap.pendingActionId}`)
+    if (snap?.inFlightCalls > 0) snapLines.push(`In-flight calls at interrupt: ${snap.inFlightCalls}`)
+    if (snap?.newUserInput) snapLines.push(`New user constraint: <<<${sanitizeUntrustedSnippet(snap.newUserInput, 220)}>>>`)
+    if (snapLines.length > 0) {
+      snapLines.push('Prior verification does NOT automatically validate the new user requirement. Write tools remain locked in Planning.')
+    }
+    const snapText = snapLines.length > 0 ? `\n${snapLines.join('\n')}` : ''
+    text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or ${dispatchHint} with a concise updated plan.${snapText}`
   } else {
     summary = 'Returned to Planner for review'
     text = `[orchestrator: phase -> planning] [plan review] Control returned to Planner (${safeDetail || 'manual handback'}). Review progress and decide the next step.`

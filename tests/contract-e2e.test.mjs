@@ -262,6 +262,7 @@ test('P0-4 E2E 4, 5 & 6: missing creds pause_env, post-owner approval & stale tu
     h2.controller.onInboxClaimed(h2.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Update a.js' }] }, 1)
     // Read file so owner resolves to 'self'
     h2.emitHost('session/event', h2.agent.session, { type: 'tool/call', data: { callId: 'r1', name: 'read_file', arguments: JSON.stringify({ filePath: join(dir, 'src/a.js') }) } })
+    h2.emitHost('session/event', h2.agent.session, { type: 'tool/result', data: { callId: 'r1', isError: false } })
     const res = await h2.controller.executeContract({
       action: 'submit',
       plan: 'Update a.js',

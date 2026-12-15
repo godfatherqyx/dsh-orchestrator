@@ -126,6 +126,7 @@ test('P0 metrics #1: pure zero-handoff self stays (0,0,0) consistently in both l
     await writeFile(join(dir2, 'a.js'), 'export const a = 1\n', 'utf8')
     h2 = await createMetricsHarness(dir2, { contractMode: 'on' })
     h2.emitHost('session/event', h2.agent.session, { type: 'tool/call', data: { callId: 'read-self-1', name: 'read_file', arguments: JSON.stringify({ path: 'a.js' }) } })
+    h2.emitHost('session/event', h2.agent.session, { type: 'tool/result', data: { callId: 'read-self-1', isError: false } })
     const conRes = await h2.controller.executeContract({
       action: 'submit',
       summary: 'Polish UI copy in a.js',
@@ -355,6 +356,7 @@ test('P0 metrics #3: same-turn same-task resubmit across owner switch preserves 
 
       // Ground data.js so owner === 'self' is eligible whenever replanIf is empty.
       h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { callId: 'read-data-1', name: 'read_file', arguments: JSON.stringify({ path: 'data.js' }) } })
+      h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { callId: 'read-data-1', isError: false } })
 
       const buildPayload = (ownerMode) => ({
         action: 'submit',
@@ -379,6 +381,12 @@ test('P0 metrics #3: same-turn same-task resubmit across owner switch preserves 
       await editDataFile('export const v = 2\n')
       h.emitBash('chk-fail-2', 'node -e "process.exit(0)"', 1, 'fail 2')
       assert.equal(await h.agent.ctx.emitTurnStopping({ agent: h.agent }), true, tc.name)
+
+      // Planner re-reads modified data.js during adjudication before re-submitting as self
+      if (tc.secondOwner === 'self') {
+        h.emitHost('session/event', h.agent.session, { type: 'tool/call', data: { callId: 'read-data-2', name: 'read_file', arguments: JSON.stringify({ path: 'data.js' }) } })
+        h.emitHost('session/event', h.agent.session, { type: 'tool/result', data: { callId: 'read-data-2', isError: false } })
+      }
 
       // Same-turn same-task resubmit, potentially switching owner
       const sub2 = await h.controller.executeContract(buildPayload(tc.secondOwner), { agent: h.agent })

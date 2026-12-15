@@ -119,7 +119,7 @@ test('DSH 0.3.0-rc.1 compat: tools/result emit (2 args), dsh-tool-bash DTOs (tru
     assert.equal(h1.agent.steered.length, 0)
     assert.equal(h1.contracts.getCached(h1.agent.id).outcome, 'pause')
 
-    // 2. Sandbox denial -> permissionDenied -> pause
+    // 2. Sandbox denial -> env_blocked -> pause_env (not blind retry!)
     const h2 = createRealDtoHarness(dir)
     await h2.init()
     h2.controller.onInboxClaimed(h2.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Run net check' }] }, 1)
@@ -134,7 +134,8 @@ test('DSH 0.3.0-rc.1 compat: tools/result emit (2 args), dsh-tool-bash DTOs (tru
     h2.emitBash('b4', 'npm run net', { kind: 'foreground', cwd: dir, exitCode: 1, stdout: { text: '', truncated: false }, stderr: { text: 'network blocked', truncated: false }, sandbox: { mode: 'workspace-write', denied: true } })
     const contSand = await h2.agent.ctx.emitTurnStopping({ agent: h2.agent, turn: 1, signal: new AbortController().signal })
     assert.equal(contSand, false)
-    assert.equal(h2.contracts.getCached(h2.agent.id).outcome, 'pause')
+    assert.equal(h2.contracts.getCached(h2.agent.id).outcome, 'pause_env')
+    assert.ok(h2.contracts.getCached(h2.agent.id).riskIds.includes('env_blocked'))
 
     await h1.store.flush()
     await h1.contracts.flush()

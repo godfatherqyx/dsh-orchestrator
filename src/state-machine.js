@@ -60,7 +60,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, getSessionUsd = null, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps }) {
+  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, getSessionUsd = null, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps, contractLongCheckPauseMaxMs = 600000 }) {
     this.store = store
     this.llm = llm
     this.observations = observations || null
@@ -85,6 +85,7 @@ export class OrchestratorController {
     this.maxWorkerResumes = maxWorkerResumes
     this.plannerSelfMaxFiles = plannerSelfMaxFiles
     this.plannerSelfMaxSteps = plannerSelfMaxSteps
+    this.contractLongCheckPauseMaxMs = Number(contractLongCheckPauseMaxMs) > 0 ? Number(contractLongCheckPauseMaxMs) : 600000
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
@@ -217,7 +218,10 @@ export class OrchestratorController {
         // Conservative verification evidence: never inferred from model prose.
         verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
         readFilesInTurn: new Set(),
+        partialReadFilesInTurn: new Set(),
+        pendingReadsInTurn: new Map(),
         inspectedDirsInTurn: new Set(),
+        lastOwnerDecision: null,
         lastUserText: '',
         contract: null,
         contractTracker: null,
@@ -226,6 +230,18 @@ export class OrchestratorController {
         contractSubmitRetries: 0,
         contractWave: 0,
         contractStepsWithoutProgress: 0,
+        contractSpinNudgedAt: 0,
+        contractSpinEscalated: false,
+        contractSpinStepSettled: null,
+        contractStepHadProgress: false,
+        contractPendingSpinAction: null,
+        contractPendingSpinAdjudicate: null,
+        contractSpinPauseRequired: false,
+        contractLongCheckStartedAt: null,
+        contractSeenReadDigests: new Map(),
+        contractSeenFailedChecks: new Map(),
+        contractPendingWriteCalls: new Map(),
+        contractPendingExecReadCalls: new Map(),
         contractAdjudicationDone: false,
         contractLatestReview: null,
         contractMissingCreds: false,
@@ -338,7 +354,10 @@ export class OrchestratorController {
     rt.verifyNotStartedInTurn = false
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
     rt.readFilesInTurn?.clear()
+    rt.partialReadFilesInTurn?.clear()
+    rt.pendingReadsInTurn?.clear()
     rt.inspectedDirsInTurn?.clear()
+    rt.lastOwnerDecision = null
     rt.contract = null
     rt.contractTracker = null
     rt.contractBaselineDigests = {}
@@ -346,6 +365,18 @@ export class OrchestratorController {
     rt.contractSubmitRetries = 0
     rt.contractWave = 0
     rt.contractStepsWithoutProgress = 0
+    rt.contractSpinNudgedAt = 0
+    rt.contractSpinEscalated = false
+    rt.contractSpinStepSettled = null
+    rt.contractStepHadProgress = false
+    rt.contractPendingSpinAction = null
+    rt.contractPendingSpinAdjudicate = null
+    rt.contractSpinPauseRequired = false
+    rt.contractLongCheckStartedAt = null
+    rt.contractSeenReadDigests?.clear()
+    rt.contractSeenFailedChecks?.clear()
+    rt.contractPendingWriteCalls?.clear()
+    rt.contractPendingExecReadCalls?.clear()
     rt.contractAdjudicationDone = false
     rt.contractLatestReview = null
     rt.contractMissingCreds = false
@@ -1122,18 +1153,58 @@ export class OrchestratorController {
 
     const wasExecuting = prevPhase === 'executing'
     const wasReviewing = prevPhase === 'reviewing'
+    const wasSelfExecuting = Boolean(prevPhase === 'planning' && rt.plannerSelfExecuting)
     const prevExecutorRoute = rt.activeExecutorRoute || effective.executor
+    let interruptSnapshot = null
+    if (wasExecuting || wasReviewing || wasSelfExecuting) {
+      const prevSummary = rt.contractTracker ? rt.contractTracker.summarize() : null
+      const prevChecks = rt.contractTracker
+        ? [...rt.contractTracker.checks.values()].map((c) => ({
+            id: c.id,
+            status: c.status,
+            reason: c.reason || null,
+            execCategory: c.execCategory || null,
+          }))
+        : []
+      const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
+      interruptSnapshot = Object.freeze({
+        contract: rt.contract ? {
+          taskId: rt.contract.taskId,
+          generation: rt.contract.generation || 1,
+          contractRev: rt.contract.contractRev,
+          workRev: rt.contract.workRev,
+          owner: rt.contract.owner,
+          summary: rt.contract.summary || state.activePlanSummary || '',
+        } : null,
+        modifiedFiles: modFiles,
+        verification: rt.verifyEvidence ? { ...rt.verifyEvidence } : null,
+        checks: prevChecks,
+        regressionStatus: prevSummary?.regressionStatus || null,
+        pendingActionId: rt.contractPendingActionId || null,
+        inFlightCalls: (prevSummary?.inFlightCount || 0) + (rt.verifyPendingCalls?.size || 0),
+        newUserInput: capturedUserText ? capturedUserText.slice(0, 240) : '',
+      })
+      if (rt.contract && rt.contractTracker && this.contracts) {
+        void this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: prevSummary?.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: ['user_interrupt'],
+          ...(rt.contractPendingActionId ? { pendingActionId: rt.contractPendingActionId } : {}),
+          outcome: 'user_interrupt',
+        }).catch(() => {})
+      }
+    }
     this._resetPhaseRuntime(rt)
     if (capturedUserText) {
       rt.lastUserText = capturedUserText
       rt.contractUserRequestedReview = capturedUserReview
     }
 
-    if (wasExecuting || wasReviewing) {
-      rt.pendingReview = { kind: 'user_interrupt' }
+    if (wasExecuting || wasReviewing || wasSelfExecuting) {
+      rt.pendingReview = { kind: 'user_interrupt', interruptSnapshot }
       this.store.pushHistory(sessionId, {
         type: 'user_interrupt',
-        fromModel: formatRoute(wasReviewing ? (effective.reviewer || effective.planner) : prevExecutorRoute),
+        fromModel: formatRoute(wasReviewing ? (effective.reviewer || effective.planner) : (wasSelfExecuting ? effective.planner : prevExecutorRoute)),
         toModel: formatRoute(effective.planner),
         summary: state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : 'User interrupted execution'),
       })
@@ -1168,7 +1239,86 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
 
+    if (rt.contractSpinPauseRequired && rt.contract && rt.contractTracker) {
+      rt.contractSpinPauseRequired = false
+      if (!signal?.aborted && !rt.contractCancelled) {
+        const sum = rt.contractTracker.summarize()
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'paused',
+          verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: ['spin_escalated'],
+          outcome: 'pause',
+        })
+        this._finalizeTurn(state, rt)
+        state.phase = 'planning'
+        state.executorStepsSinceReview = 0
+        rt.plannerSelfExecuting = false
+        state.updatedAt = Date.now()
+        this._trySelectModel(agent, effective.planner)
+        this.store.scheduleSave()
+      }
+      return { kind: 'reject', reason: 'contract_spin_paused' }
+    }
+
     if (state.phase === 'planning') {
+      if (rt.contractPendingSpinAdjudicate && rt.contract && rt.contractTracker) {
+        const adjInfo = rt.contractPendingSpinAdjudicate
+        rt.contractPendingSpinAdjudicate = null
+        if (signal?.aborted || rt.contractCancelled || adjInfo.taskId !== rt.contract.taskId || adjInfo.generation !== (rt.contract.generation || 1)) {
+          return { kind: 'reject', reason: 'cancelled' }
+        }
+        const sum = rt.contractTracker.summarize()
+        let pendingActionId = null
+        if (this.contracts) {
+          const actionId = `${rt.contract.taskId}:g${rt.contract.generation}:w${rt.contractWave}:planner_adjudicate:spin${adjInfo.steps}`
+          const beg = await this.contracts.beginAction(sessionId, actionId, 'adjudicate')
+          if (!beg?.ok) {
+            await this._persistContractState(sessionId, rt, {
+              workStatus: 'paused',
+              verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
+              riskIds: ['spin_escalated', beg?.error || 'ledger_begin_failed'],
+              outcome: 'pause',
+            }).catch(() => false)
+            this._finalizeTurn(state, rt)
+            state.phase = 'planning'
+            state.executorStepsSinceReview = 0
+            rt.plannerSelfExecuting = false
+            state.updatedAt = Date.now()
+            this.store.scheduleSave()
+            return { kind: 'reject', reason: 'contract_spin_paused' }
+          }
+          pendingActionId = actionId
+          rt.contractPendingActionId = actionId
+          rt.contractPendingAction = {
+            actionId,
+            action: 'planner_adjudicate',
+            evidenceIds: [],
+            wave: rt.contractWave,
+            observedCheckIds: new Set(),
+            observedMatchingResult: false,
+          }
+          if (beg.record?.remainingActions) {
+            rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...beg.record.remainingActions }
+          }
+        } else {
+          rt.contractQuotas.adjudicate = Math.max(0, (rt.contractQuotas.adjudicate ?? 1) - 1)
+        }
+        await this._persistContractState(sessionId, rt, {
+          workStatus: 'waiting',
+          verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
+          riskIds: ['spin_escalated'],
+          ...(pendingActionId ? { pendingActionId } : {}),
+        })
+        rt.contractAdjudicationDone = true
+        rt.hadContractLocalFixInTurn = true
+        rt.contractStepsWithoutProgress = 0
+        rt.contractSpinNudgedAt = 0
+        rt.contractSpinEscalated = false
+        const spinNotice = this._freezeContractNotice(
+          `[orchestrator: contract adjudicate] Escalated after ${adjInfo.steps} consecutive steps without verified progress (spin_escalated). Review workspace state and re-submit a revised plan or conclude.`,
+        )
+        return { ...decision, messages: [...decision.messages, spinNotice] }
+      }
       if (rt.pendingReview !== null) {
         const review = rt.pendingReview
         rt.pendingReview = null
@@ -1195,12 +1345,21 @@ export class OrchestratorController {
           outOfBoundsFiles: oobFiles,
           missedTargetFiles: missedFiles,
           touchedTestFiles: testAudit.touchedTestFiles,
+          admittedTools: this.getAdmittedOrchestratorTools(agent),
+          interruptSnapshot: review.interruptSnapshot || null,
         })
         return { ...decision, messages: [...decision.messages, notice] }
       }
 
       if (rt.plannerSelfExecuting) {
         rt.plannerSelfSteps += 1
+        const selfMessages = []
+        if (rt.contractPendingSpinAction === 'nudge' && !signal?.aborted && !rt.contractCancelled) {
+          rt.contractPendingSpinAction = null
+          selfMessages.push(this._freezeContractNotice(
+            `[orchestrator: contract anti-spin] ${rt.contractStepsWithoutProgress} consecutive steps without verified progress. Avoid repeating unchanged reads or failed calls; make a concrete edit, run bound check(s), or conclude.`,
+          ))
+        }
         const overFiles = this.plannerSelfMaxFiles > 0 && rt.plannerSelfModifiedFiles.size > this.plannerSelfMaxFiles
         const overSteps = this.plannerSelfMaxSteps > 0 && rt.plannerSelfSteps > this.plannerSelfMaxSteps
         if (!rt.plannerSelfScopeWarned && (overFiles || overSteps)) {
@@ -1212,14 +1371,16 @@ export class OrchestratorController {
             summary: `Self-execute exceeded compact scope (${rt.plannerSelfModifiedFiles.size} file(s), ${rt.plannerSelfSteps} step(s))`,
           })
           this.store.scheduleSave()
-          const scopeNotice = buildPlannerSelfScopeNotice({
+          selfMessages.push(buildPlannerSelfScopeNotice({
             steps: rt.plannerSelfSteps,
             maxSteps: this.plannerSelfMaxSteps,
             modifiedFilesCount: rt.plannerSelfModifiedFiles.size,
             maxFiles: this.plannerSelfMaxFiles,
             modifiedFiles: [...rt.plannerSelfModifiedFiles],
-          })
-          return { ...decision, messages: [...decision.messages, scopeNotice] }
+          }))
+        }
+        if (selfMessages.length > 0) {
+          return { ...decision, messages: [...decision.messages, ...selfMessages] }
         }
         return decision
       }
@@ -1338,6 +1499,12 @@ export class OrchestratorController {
         thrashEdits: inlineEff.hottestFile.edits,
       }))
     }
+    if (rt.contractPendingSpinAction === 'nudge' && !signal?.aborted && !rt.contractCancelled && this.isContractExecutionActive(sessionId)) {
+      rt.contractPendingSpinAction = null
+      extraMessages.push(this._freezeContractNotice(
+        `[orchestrator: contract anti-spin] ${rt.contractStepsWithoutProgress} consecutive steps without verified progress. Avoid repeating unchanged reads or failed calls; make a concrete edit, run bound check(s), or conclude.`,
+      ))
+    }
     if (extraMessages.length > 0) {
       return { ...decision, messages: [...decision.messages, ...extraMessages] }
     }
@@ -1361,11 +1528,23 @@ export class OrchestratorController {
     const callId = exec?.callId
     if (!agent?.id || !callId || !result) return
     const out = result.value !== undefined ? result.value : result.output
+    const errorCode = result?.error?.code || (out && typeof out === 'object' ? (out.errorCode || out.code || null) : null)
+    const policyBlocked = Boolean(result?.policyBlocked || (out && typeof out === 'object' && (out.policyBlocked || out.guardBlocked)) || errorCode === 'TOOL_GUARD_DENIED')
     const contentText = Array.isArray(result.content)
       ? result.content.filter((c) => c?.type === 'text' && typeof c.text === 'string').map((c) => c.text).join('\n')
       : ''
+    const envelopeErrText = [
+      typeof result?.error === 'string' ? result.error : (result?.error?.message || ''),
+      out && typeof out === 'object' && typeof out.error === 'string' ? out.error : '',
+      contentText,
+    ].filter(Boolean).join('\n')
+    const hasEnvSandboxSig = Boolean(result?.isError || result?.error)
+      && (errorCode === 'SANDBOX_UNAVAILABLE'
+        || errorCode === 'SANDBOX_DENIED'
+        || errorCode === 'SPAWN_FAILED'
+        || /\b(?:no sandbox backend is usable|sandbox-exec:\s*sandbox_apply|sandbox-local:)\b/i.test(envelopeErrText))
     if (!out || typeof out !== 'object') {
-      if (!frozen) return
+      if (!frozen && !hasEnvSandboxSig && !policyBlocked) return
       const errOutcome = {
         exitCode: null,
         signal: null,
@@ -1374,7 +1553,11 @@ export class OrchestratorController {
         background: false,
         truncated: false,
         cwd: null,
-        sandboxDenied: false,
+        sandboxDenied: hasEnvSandboxSig,
+        envBlocked: hasEnvSandboxSig,
+        policyBlocked,
+        errorCode,
+        execCategory: hasEnvSandboxSig ? 'env_sandbox_unavailable' : (policyBlocked ? 'policy_blocked' : 'missing_output'),
         emptyTestSuite: false,
         allTestsSkipped: false,
         outputDigest: null,
@@ -1382,20 +1565,24 @@ export class OrchestratorController {
         stderr: '',
         contentText: contentText.slice(0, 1024),
         isError: Boolean(result.isError),
-        frozen: true,
-        missingOutput: true,
+        frozen: Boolean(frozen),
+        missingOutput: !hasEnvSandboxSig && !policyBlocked,
       }
       if (this.workers.isManagedWorker(agent.id)) {
         this.workers.recordToolOutcome(agent.id, callId, errOutcome)
         return
       }
       const rt = this._runtimeFor(agent.id)
+      const prev = rt.toolOutcomes.get(callId)
+      if (prev?.frozen && !frozen) return
       rt.toolOutcomes.set(callId, errOutcome)
       return
     }
     const isBgOrPromoted = Boolean(out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number'))
-    const sandboxDenied = Boolean(out.sandbox?.denied)
-    if (typeof out.exitCode !== 'number' && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !sandboxDenied && !result.isError) return
+    const sandboxDenied = Boolean(out.sandbox?.denied || out.sandboxDenied)
+    const hasNumericExit = typeof out.exitCode === 'number'
+    const envBlocked = Boolean(sandboxDenied || out.envBlocked || (!hasNumericExit && hasEnvSandboxSig))
+    if (!hasNumericExit && !out.timedOut && !out.aborted && out.signal == null && !isBgOrPromoted && !envBlocked && !policyBlocked && !result.isError) return
     const stdoutText = typeof out.stdout === 'string'
       ? out.stdout
       : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
@@ -1406,8 +1593,21 @@ export class OrchestratorController {
     const emptyTestSuite = /\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(fullText)
     const allTestsSkipped = /^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(fullText)
     const outputDigest = stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null
+    const execCategory = sandboxDenied
+      ? 'sandbox_denied'
+      : (envBlocked
+        ? (out.execCategory || 'env_sandbox_unavailable')
+        : (policyBlocked
+          ? 'policy_blocked'
+          : (isBgOrPromoted
+            ? 'background_running'
+            : (out.timedOut
+              ? 'timed_out'
+              : ((out.aborted || out.signal != null)
+                ? 'aborted_or_signaled'
+                : (hasNumericExit ? (out.exitCode === 0 ? 'exit_zero' : 'exit_nonzero') : 'outcome_unknown'))))))
     const outcome = {
-      exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
+      exitCode: hasNumericExit ? out.exitCode : null,
       signal: out.signal ?? null,
       timedOut: Boolean(out.timedOut),
       aborted: Boolean(out.aborted),
@@ -1415,6 +1615,10 @@ export class OrchestratorController {
       truncated: Boolean(out.truncated || out.stdout?.truncated || out.stderr?.truncated),
       cwd: typeof out.cwd === 'string' ? out.cwd : null,
       sandboxDenied,
+      envBlocked,
+      policyBlocked,
+      errorCode,
+      execCategory,
       emptyTestSuite,
       allTestsSkipped,
       outputDigest,
@@ -1457,15 +1661,36 @@ export class OrchestratorController {
         const parsedArgs = typeof rawArgs === 'string'
           ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
           : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
-        const fp = parsedArgs?.filePath || parsedArgs?.path || parsedArgs?.TargetFile || parsedArgs?.AbsolutePath || ''
+        const fp = parsedArgs?.file_path || parsedArgs?.filePath || parsedArgs?.path || parsedArgs?.TargetFile || parsedArgs?.AbsolutePath || ''
         if (typeof fp === 'string' && fp.trim()) {
           const norm = normalizeFilePath(fp.trim(), rt.workspaceRoot)
           if (norm) {
-            if (/^(?:read|view|get)/i.test(name)) {
-              rt.readFilesInTurn.add(norm)
-              rt.inspectedDirsInTurn.add(dirname(norm).replace(/\\/g, '/'))
-            } else if (/^(?:ls|list|glob|find|grep|batch_search)/i.test(name)) {
-              rt.inspectedDirsInTurn.add(norm)
+            const isPartial = Boolean(
+              parsedArgs
+              && (parsedArgs.offset != null
+                || parsedArgs.limit != null
+                || parsedArgs.startLine != null
+                || parsedArgs.StartLine != null
+                || parsedArgs.endLine != null
+                || parsedArgs.EndLine != null
+                || parsedArgs.line_start != null
+                || parsedArgs.line_end != null),
+            )
+            const kind = /^(?:read|view|get)/i.test(name)
+              ? 'file'
+              : (/^(?:ls|list|glob|find|grep|batch_search)/i.test(name) ? 'dir' : null)
+            if (kind && callId) {
+              if (rt.pendingReadsInTurn.size >= 200) {
+                const oldest = rt.pendingReadsInTurn.keys().next().value
+                if (oldest) rt.pendingReadsInTurn.delete(oldest)
+              }
+              rt.pendingReadsInTurn.set(callId, {
+                kind,
+                path: norm,
+                dir: dirname(norm).replace(/\\/g, '/'),
+                partial: isPartial,
+                turnSeq: rt.userTurnSeq || 0,
+              })
             }
           }
         }
@@ -1475,7 +1700,10 @@ export class OrchestratorController {
       } else if ((!state || state.phase === 'planning') && rt.plannerSelfExecuting) {
         for (const fp of extractModifiedFilePaths(name, rawArgs)) {
           const norm = normalizeFilePath(fp, rt.workspaceRoot)
-          if (norm) rt.plannerSelfModifiedFiles.add(norm)
+          if (norm) {
+            rt.plannerSelfModifiedFiles.add(norm)
+            rt.readFilesInTurn.delete(norm)
+          }
         }
         this._trackContractToolCall(sessionId, rt, callId, name, rawArgs)
       } else if (name === 'compress' && state?.phase === 'executing') {
@@ -1487,6 +1715,7 @@ export class OrchestratorController {
           const norm = normalizeFilePath(fp, rt.workspaceRoot)
           if (norm) {
             rt.modifiedFiles.add(norm)
+            rt.readFilesInTurn.delete(norm)
             rt.executorFileEditCounts.set(norm, (rt.executorFileEditCounts.get(norm) || 0) + 1)
           }
         }
@@ -1534,6 +1763,36 @@ export class OrchestratorController {
     }
     if (event.type === 'turn/end') {
       const state = this.store.getSession(sessionId)
+      const reasonKind = event.data?.reason?.kind
+      if (reasonKind === 'aborted' || reasonKind === 'cancelled' || reasonKind === 'interrupted') {
+        rt.contractCancelled = true
+        rt.pendingIdleCompact = null
+        rt.scheduledReviewAfterStep = null
+        rt.contractPendingSpinAction = null
+        rt.contractPendingSpinAdjudicate = null
+        rt.contractSpinPauseRequired = false
+        if (rt.contract && rt.contractTracker) {
+          const sum = rt.contractTracker.summarize()
+          void this._persistContractState(sessionId, rt, {
+            workStatus: 'paused',
+            verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
+            riskIds: ['cancelled'],
+            ...(rt.contractPendingActionId ? { pendingActionId: rt.contractPendingActionId } : {}),
+            outcome: 'pause',
+          }).catch(() => {})
+          if (state) {
+            this._finalizeTurn(state, rt)
+            state.phase = 'planning'
+            state.executorStepsSinceReview = 0
+            rt.plannerSelfExecuting = false
+            state.updatedAt = Date.now()
+            const liveAgent = this._agents.get(sessionId)
+            if (liveAgent) this._trySelectModel(liveAgent, effective.planner)
+            this.store.scheduleSave()
+          }
+        }
+        return
+      }
       if (event.data?.reason?.kind === 'error') {
         rt.pendingIdleCompact = null
         const rawMsg = event.data?.reason?.error?.message || event.data?.reason?.message || 'Upstream model error'
@@ -1595,6 +1854,31 @@ export class OrchestratorController {
       const structured = callId ? rt.toolOutcomes.get(callId) : null
       if (callId) rt.toolOutcomes.delete(callId)
       const isErr = !unknown && parseShellFailureFromToolResult(event, structured)
+      if (callId && rt.pendingReadsInTurn.has(callId)) {
+        const pendingRead = rt.pendingReadsInTurn.get(callId)
+        rt.pendingReadsInTurn.delete(callId)
+        const readOk = Boolean(
+          pendingRead.turnSeq === (rt.userTurnSeq || 0)
+          && !unknown
+          && !isErr
+          && !event.data?.isError
+          && !event.data?.error
+          && !structured?.isError
+          && !structured?.aborted
+          && !structured?.timedOut
+          && !structured?.sandboxDenied
+          && !structured?.envBlocked,
+        )
+        if (readOk) {
+          if (pendingRead.kind === 'dir') {
+            rt.inspectedDirsInTurn.add(pendingRead.path)
+          } else if (pendingRead.kind === 'file') {
+            rt.inspectedDirsInTurn.add(pendingRead.dir)
+            if (!pendingRead.partial) rt.readFilesInTurn.add(pendingRead.path)
+            else rt.partialReadFilesInTurn.add(pendingRead.path)
+          }
+        }
+      }
       const contractTrack = this._trackContractToolResult(rt, callId, event, structured, repairCode, isErr)
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
@@ -1730,7 +2014,7 @@ export class OrchestratorController {
             || event.data?.result?.error
             || ''
           rt.lastToolErrorSnippet = String(rawErr).trim().replace(/\s+/g, ' ').slice(0, 180)
-          if (rt.contractTracker && (rt.contractMissingCreds || rt.contractPermissionDenied)) {
+          if (rt.contractTracker && (rt.contractMissingCreds || rt.contractPermissionDenied || (rt.contractTracker.summarize().envBlockedCheckIds?.length || 0) > 0 || Boolean(rt.contractTracker.regression?.envBlocked))) {
             return
           }
           const effective = this.store.getEffective(sessionId)
@@ -1783,6 +2067,78 @@ export class OrchestratorController {
     }
 
     if (event.type !== 'step/end') return
+    if (this.isContractExecutionActive(sessionId) && !rt.contractCancelled) {
+      const stepNum = event.data?.step ?? null
+      if (stepNum === null || rt.contractSpinStepSettled !== stepNum) {
+        rt.contractSpinStepSettled = stepNum
+        const hasPendingChecks = (rt.contractTracker?.pendingCalls?.size || 0) > 0
+        const longCheckElapsed = rt.contractLongCheckStartedAt ? (Date.now() - rt.contractLongCheckStartedAt) : 0
+        const waitingOnLongCheck = hasPendingChecks && longCheckElapsed < this.contractLongCheckPauseMaxMs
+        const prevCount = rt.contractStepsWithoutProgress || 0
+        if (waitingOnLongCheck) {
+          this._recordObservation(sessionId, effective, {
+            kind: 'contract_spin_step',
+            step: stepNum,
+            before: prevCount,
+            after: prevCount,
+            paused: true,
+            pauseReason: 'waiting_on_long_check',
+            taskId: rt.contract?.taskId || null,
+            contractRev: rt.contract?.contractRev || null,
+            workRev: rt.contract?.workRev ?? null,
+          })
+        } else {
+          if (rt.contractStepHadProgress) {
+            rt.contractStepsWithoutProgress = 0
+            rt.contractSpinNudgedAt = 0
+            rt.contractSpinEscalated = false
+            rt.contractPendingSpinAction = null
+            rt.contractSpinPauseRequired = false
+          } else {
+            rt.contractStepsWithoutProgress = prevCount + 1
+            const spin = evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress, waitingOnLongCheck: false })
+            if (spin.state === 'nudge' && rt.contractSpinNudgedAt === 0) {
+              rt.contractSpinNudgedAt = rt.contractStepsWithoutProgress
+              rt.contractPendingSpinAction = 'nudge'
+            } else if (spin.state === 'escalate') {
+              rt.contractSpinEscalated = true
+              const canAdj = !hasPendingChecks
+                && !rt.contractPendingActionId
+                && (rt.contractQuotas?.adjudicate ?? 0) > 0
+                && validateRouteAvailable(this.llm, effective.planner).ok
+              const liveAgent = this._agents.get(sessionId)
+              if (canAdj && (!liveAgent || this._trySelectModel(liveAgent, effective.planner).ok)) {
+                const st = this.store.ensureSession(sessionId)
+                st.phase = 'planning'
+                st.executorStepsSinceReview = 0
+                st.updatedAt = Date.now()
+                rt.plannerSelfExecuting = false
+                rt.contractPendingSpinAdjudicate = {
+                  steps: rt.contractStepsWithoutProgress,
+                  taskId: rt.contract?.taskId || null,
+                  generation: rt.contract?.generation || 1,
+                }
+                this.store.scheduleSave()
+              } else {
+                rt.contractSpinPauseRequired = true
+              }
+            }
+          }
+          rt.contractStepHadProgress = false
+          this._recordObservation(sessionId, effective, {
+            kind: 'contract_spin_step',
+            step: stepNum,
+            before: prevCount,
+            after: rt.contractStepsWithoutProgress,
+            paused: false,
+            spinState: evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress }).state,
+            taskId: rt.contract?.taskId || null,
+            contractRev: rt.contract?.contractRev || null,
+            workRev: rt.contract?.workRev ?? null,
+          })
+        }
+      }
+    }
     if (rt.scheduledReviewAfterStep !== event.data?.step) return
 
     const reviewKind = rt.scheduledReviewKind || 'scheduled_checkpoint'
@@ -2582,6 +2938,10 @@ export class OrchestratorController {
     return state.phase === 'executing'
   }
 
+  getAdmittedOrchestratorTools(agent) {
+    return [CONTRACT_TOOL, HANDOFF_TOOL, HANDBACK_TOOL].filter((name) => this.isToolAdmitted(name, agent))
+  }
+
   isToolAdmitted(toolName, agent) {
     if (!agent || !agent.id || this.isSubagentSession(agent)) return false
     if (toolName !== HANDOFF_TOOL && toolName !== HANDBACK_TOOL && toolName !== CONTRACT_TOOL) return false
@@ -2682,6 +3042,7 @@ export class OrchestratorController {
         }
       }
       if (matched.length > 0) {
+        if (!rt.contractLongCheckStartedAt) rt.contractLongCheckStartedAt = Date.now()
         rt.contractCheckCallMap.set(callId, {
           matched,
           pipedDisplay,
@@ -2698,12 +3059,41 @@ export class OrchestratorController {
       rt.contract.workRev += 1
       tracker.invalidateAfterChecks('owner_write')
       rt.contractLastVerifiedDigests = null
-      rt.contractStepsWithoutProgress = 0
       const modPaths = extractModifiedFilePaths(name, rawArgs).map((fp) => normalizeFilePath(fp, rt.workspaceRoot)).filter(Boolean)
+      for (const np of modPaths) rt.readFilesInTurn.delete(np)
+      if (callId) {
+        if (rt.contractPendingWriteCalls.size >= 200) {
+          const oldest = rt.contractPendingWriteCalls.keys().next().value
+          if (oldest) rt.contractPendingWriteCalls.delete(oldest)
+        }
+        rt.contractPendingWriteCalls.set(callId, {
+          paths: modPaths,
+          preDigests: rt.workspaceRoot && modPaths.length > 0 ? this._syncReadDigests(rt.workspaceRoot, modPaths) : null,
+          taskId: rt.contract.taskId,
+          generation: rt.contract.generation || 1,
+        })
+      }
       for (const it of tracker.items.values()) {
         if (it.deliverAt && modPaths.includes(it.deliverAt)) {
           it.deliverAtSatisfied = true
         }
+      }
+    } else if (callId && /^(?:read|view|get)/i.test(name)) {
+      const parsedRead = typeof rawArgs === 'string'
+        ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
+        : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
+      const fp = parsedRead?.file_path || parsedRead?.filePath || parsedRead?.path || parsedRead?.TargetFile || parsedRead?.AbsolutePath || ''
+      const norm = typeof fp === 'string' && fp.trim() ? normalizeFilePath(fp.trim(), rt.workspaceRoot) : ''
+      if (norm) {
+        if (rt.contractPendingExecReadCalls.size >= 200) {
+          const oldest = rt.contractPendingExecReadCalls.keys().next().value
+          if (oldest) rt.contractPendingExecReadCalls.delete(oldest)
+        }
+        rt.contractPendingExecReadCalls.set(callId, {
+          path: norm,
+          taskId: rt.contract.taskId,
+          generation: rt.contract.generation || 1,
+        })
       }
     }
   }
@@ -2712,9 +3102,13 @@ export class OrchestratorController {
     if (!rt?.contractTracker || !rt?.contract) return { activeContract: false, belongsToActiveTask: true }
     const ownerEntry = callId ? rt.contractCallOwners?.get(callId) : null
     const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
+    const pendingWrite = callId ? rt.contractPendingWriteCalls.get(callId) : null
+    const pendingExecRead = callId ? rt.contractPendingExecReadCalls.get(callId) : null
     if (callId) {
       rt.contractCallOwners?.delete(callId)
       rt.contractCheckCallMap.delete(callId)
+      rt.contractPendingWriteCalls.delete(callId)
+      rt.contractPendingExecReadCalls.delete(callId)
     }
     const activeTaskId = rt.contract.taskId
     const activeGen = Number(rt.contract.generation || 1)
@@ -2725,7 +3119,25 @@ export class OrchestratorController {
     if (!belongsToActiveTask) return { activeContract: true, belongsToActiveTask: false }
 
     const tracker = rt.contractTracker
-    if (structured?.sandboxDenied) {
+    const eventErrMsg = String(
+      event?.data?.error?.message
+      || (typeof event?.data?.error === 'string' ? event.data.error : '')
+      || '',
+    )
+    const eventText = String(event?.data?.message?.content?.[0]?.text || '')
+    const hasExplicitCheckEnvBlock = Boolean(
+      mapped
+      && (structured?.envBlocked
+        || structured?.sandboxDenied
+        || ((!structured || typeof structured.exitCode !== 'number')
+          && (isErr || event?.data?.isError || Boolean(event?.data?.error))
+          && (event?.data?.error?.code === 'SANDBOX_UNAVAILABLE'
+            || event?.data?.error?.code === 'SANDBOX_DENIED'
+            || event?.data?.error?.code === 'SPAWN_FAILED'
+            || /\b(?:no sandbox backend is usable|sandbox-exec:\s*sandbox_apply|sandbox-local:)\b/i.test(`${eventErrMsg}\n${eventText}`)))),
+    )
+
+    if (!mapped && structured?.sandboxDenied) {
       rt.contractPermissionDenied = true
     }
     const rawMsg = String(
@@ -2738,10 +3150,30 @@ export class OrchestratorController {
     if (isErr || repairCode) {
       if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
         rt.contractMissingCreds = true
-      } else if (/\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
+      } else if (!hasExplicitCheckEnvBlock && /\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
         rt.contractPermissionDenied = true
       } else if (/\b(?:429|rate limit|etimedout|econnreset|503)\b/i.test(rawMsg)) {
         rt.contractTransientInfraError = true
+      }
+    }
+
+    if (pendingWrite && !isErr && !repairCode && !structured?.isError && !structured?.sandboxDenied && !structured?.envBlocked) {
+      if (rt.workspaceRoot && pendingWrite.paths.length > 0 && pendingWrite.preDigests) {
+        const postDigests = this._syncReadDigests(rt.workspaceRoot, pendingWrite.paths)
+        if (!digestsEqual(pendingWrite.preDigests, postDigests)) {
+          rt.contractStepHadProgress = true
+        }
+      } else {
+        rt.contractStepHadProgress = true
+      }
+    }
+    if (pendingExecRead && !isErr && !repairCode && !structured?.isError && !structured?.sandboxDenied && !structured?.envBlocked) {
+      const diskDigest = rt.workspaceRoot ? this._syncReadDigests(rt.workspaceRoot, [pendingExecRead.path])[pendingExecRead.path] : null
+      const contentBasis = diskDigest || eventText || structured?.contentText || structured?.stdout || ''
+      const readDigest = createHash('sha256').update(String(contentBasis)).digest('hex')
+      if (rt.contractSeenReadDigests.get(pendingExecRead.path) !== readDigest) {
+        rt.contractSeenReadDigests.set(pendingExecRead.path, readDigest)
+        rt.contractStepHadProgress = true
       }
     }
 
@@ -2753,9 +3185,20 @@ export class OrchestratorController {
     const combinedIsError = Boolean(isErr || structured?.isError || event?.data?.isError)
     const resultPayload = {
       isError: combinedIsError,
+      error: event?.data?.error || null,
       output: structured
-        ? { ...structured, stdout: stdoutText, isError: combinedIsError }
-        : { exitCode: isErr ? 1 : null, stdout: stdoutText, isError: combinedIsError },
+        ? {
+            ...structured,
+            stdout: stdoutText,
+            isError: combinedIsError,
+            ...(hasExplicitCheckEnvBlock ? { envBlocked: true } : {}),
+          }
+        : {
+            exitCode: isErr ? 1 : null,
+            stdout: stdoutText,
+            isError: combinedIsError,
+            ...(hasExplicitCheckEnvBlock ? { envBlocked: true, execCategory: 'env_sandbox_unavailable' } : {}),
+          },
     }
     const artifactDigest = event?.data?.artifactDigest || structured?.artifactDigest || null
     const outputDigest = structured
@@ -2779,6 +3222,21 @@ export class OrchestratorController {
         cwd: structured?.cwd || null,
         workspaceRoot: rt.workspaceRoot || '',
       })
+      if (res && !res.ignored) {
+        const eff = this.store.getEffective(rt.contract.sessionId || event?.sessionId || '')
+        this._recordObservation(rt.contract.sessionId || event?.sessionId || '', eff, {
+          kind: 'contract_check_result',
+          checkId: entry.checkId,
+          status: res.status || null,
+          reason: res.reason || null,
+          execCategory: res.execCategory || null,
+          envBlocked: Boolean(res.envBlocked),
+          exitCode: structured?.exitCode ?? null,
+          taskId: rt.contract.taskId,
+          contractRev: rt.contract.contractRev,
+          workRev: rt.contract.workRev,
+        })
+      }
       if (
         res && !res.ignored && !res.stale && !repairCode
         && (res.status === EVIDENCE_STATUS.PASSED || res.status === EVIDENCE_STATUS.FAILED)
@@ -2800,7 +3258,19 @@ export class OrchestratorController {
           }
         }
       }
-      if (res?.status === EVIDENCE_STATUS.PASSED) anyPassed = true
+      if (res?.status === EVIDENCE_STATUS.PASSED) {
+        anyPassed = true
+        rt.contractStepHadProgress = true
+      } else if (res?.status === EVIDENCE_STATUS.FAILED && !res.envBlocked) {
+        const failSig = `${rt.contract.workRev}:${res.reason || ''}:${outputDigest || ''}`
+        if (rt.contractSeenFailedChecks.get(entry.checkId) !== failSig) {
+          rt.contractSeenFailedChecks.set(entry.checkId, failSig)
+          rt.contractStepHadProgress = true
+        }
+      }
+    }
+    if ((tracker.pendingCalls?.size || 0) === 0) {
+      rt.contractLongCheckStartedAt = null
     }
     if (anyPassed && rt.workspaceRoot) {
       rt.contractLastVerifiedDigests = this._syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [])
@@ -2965,6 +3435,8 @@ export class OrchestratorController {
       approvalInvalid: rt.contractApprovalInvalid,
       permissionDenied: rt.contractPermissionDenied,
       missingCredentials: rt.contractMissingCreds,
+      envBlocked: (summary.envBlockedCheckIds?.length || 0) > 0 || Boolean(summary.regressionEnvBlocked),
+      regressionEnvBlocked: Boolean(summary.regressionEnvBlocked),
       transientInfraError: rt.contractTransientInfraError,
       outOfBounds: oobFiles.length > 0,
       suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
@@ -3539,6 +4011,7 @@ export class OrchestratorController {
           }
         }
         await this._persistContractState(sessionId, rt)
+        rt.contractStepHadProgress = true
       }
       const alreadyList = res.alreadyBoundIds || []
       const bindSummary = res.boundIds.length > 0 && alreadyList.length > 0
@@ -3567,6 +4040,7 @@ export class OrchestratorController {
       })
       if (!res.ok) return { ok: false, action: 'review', error: res.error }
       rt.contractLatestReview = res.reviewRecord
+      rt.contractStepHadProgress = true
       if (res.reviewRecord.verdict === 'changes_requested') {
         rt.hadReviewReworkInTurn = true
       }
@@ -3704,6 +4178,25 @@ export class OrchestratorController {
       replanIf: val.contract.replanIf,
     })
     const owner = ownerDecision.owner
+    rt.lastOwnerDecision = {
+      owner,
+      reasonCodes: [...ownerDecision.reasonCodes],
+      turnSeq: rt.userTurnSeq || 0,
+      taskId: val.contract.taskId,
+      contractRev: val.contract.contractRev,
+      ts: Date.now(),
+    }
+    this._recordObservation(sessionId, effective, {
+      kind: 'contract_owner_decision',
+      owner,
+      reasonCodes: ownerDecision.reasonCodes,
+      writeTargetsCount: val.contract.writeTargets.length,
+      readFilesCount: rt.readFilesInTurn.size,
+      inspectedDirsCount: rt.inspectedDirsInTurn.size,
+      turnSeq: rt.userTurnSeq || 0,
+      taskId: val.contract.taskId,
+      contractRev: val.contract.contractRev,
+    })
     const targetRoute = owner === 'self' ? effective.planner : effective.executor
     const avail = validateRouteAvailable(this.llm, targetRoute)
     if (!avail.ok) {
@@ -3805,6 +4298,17 @@ export class OrchestratorController {
     rt.contractWave = 0
     rt.contractSubmitRetries = 0
     rt.contractStepsWithoutProgress = 0
+    rt.contractSpinNudgedAt = 0
+    rt.contractSpinEscalated = false
+    rt.contractSpinStepSettled = null
+    rt.contractStepHadProgress = false
+    rt.contractPendingSpinAction = null
+    rt.contractPendingSpinAdjudicate = null
+    rt.contractSpinPauseRequired = false
+    rt.contractLongCheckStartedAt = null
+    rt.contractSeenFailedChecks?.clear()
+    rt.contractPendingWriteCalls?.clear()
+    rt.contractPendingExecReadCalls?.clear()
     if (isSameTask) {
       rt.contractAdjudicationDone = Boolean(rt.contractAdjudicationDone || pendingAdjudicateId)
       const baseQuotas = settledAdjRecord?.remainingActions || persistedLedger?.remainingActions || rt.contractQuotas

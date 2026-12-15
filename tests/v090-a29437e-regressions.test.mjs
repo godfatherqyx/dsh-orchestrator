@@ -309,6 +309,7 @@ test('v0.9.0-fix #2 & #3: lateoff pauses without deducting; approve works for in
       hApp.claim('Check order')
       if (ownerKind === 'self') {
         hApp.emitHost('session/event', hApp.agent.session, { type: 'tool/call', data: { callId: 'r1', name: 'read_file', arguments: JSON.stringify({ filePath: join(dApp, 'tree/entry.txt') }) } })
+        hApp.emitHost('session/event', hApp.agent.session, { type: 'tool/result', data: { callId: 'r1', isError: false } })
       }
       const res = await hApp.getTool(CONTRACT_TOOL_NAME).execute({
         action: 'submit',

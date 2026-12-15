@@ -93,16 +93,23 @@ export function decide(snapshot = {}) {
     }
   }
 
-  // Priority 3: Transient infra failure vs missing env/credentials
-  if (snapshot.missingCredentials || snapshot.missingDependency) {
+  // Priority 3: Transient infra failure vs missing env/credentials/env_blocked
+  const envBlockedChecks = checks.filter((c) => Boolean(c.envBlocked))
+  const hasEnvBlocked = Boolean(snapshot.envBlocked || envBlockedChecks.length > 0 || snapshot.regressionEnvBlocked)
+  if (snapshot.missingCredentials || snapshot.missingDependency || hasEnvBlocked) {
     const reasons = []
     if (snapshot.missingCredentials) reasons.push('missing_credentials')
     if (snapshot.missingDependency) reasons.push('missing_dependency')
+    if (hasEnvBlocked) reasons.push('env_blocked')
+    const blockedIds = [
+      ...envBlockedChecks.map((c) => c.id),
+      ...(snapshot.regressionEnvBlocked ? ['__repo_regression__'] : []),
+    ]
     return {
       action: 'pause_env',
       actor: 'user',
       reasonCodes: reasons,
-      evidenceIds: [],
+      evidenceIds: [...new Set(blockedIds)],
       summary: `Blocked by environment/credentials (${reasons.join(', ')}); cannot be resolved by Planner.`,
     }
   }
@@ -150,15 +157,16 @@ export function decide(snapshot = {}) {
 
   const failedChecks = checks.filter((c) => c.status === EVIDENCE_STATUS.FAILED)
   const missingOrStaleChecks = checks.filter(
-    (c) => (c.status === EVIDENCE_STATUS.MISSING || c.status === EVIDENCE_STATUS.STALE || c.status === EVIDENCE_STATUS.UNKNOWN) && c.command,
+    (c) => !c.envBlocked && (c.status === EVIDENCE_STATUS.MISSING || c.status === EVIDENCE_STATUS.STALE || c.status === EVIDENCE_STATUS.UNKNOWN) && c.command,
   )
   const unboundMissingChecks = checks.filter(
     (c) => (c.status === EVIDENCE_STATUS.MISSING || c.status === EVIDENCE_STATUS.UNKNOWN) && !c.command,
   )
   const regressionFailed = snapshot.regressionStatus === EVIDENCE_STATUS.FAILED
-  const regressionMissingOrStale = (snapshot.regressionStatus === EVIDENCE_STATUS.MISSING
-    || snapshot.regressionStatus === EVIDENCE_STATUS.STALE
-    || snapshot.regressionStatus === EVIDENCE_STATUS.UNKNOWN)
+  const regressionMissingOrStale = !snapshot.regressionEnvBlocked
+    && (snapshot.regressionStatus === EVIDENCE_STATUS.MISSING
+      || snapshot.regressionStatus === EVIDENCE_STATUS.STALE
+      || snapshot.regressionStatus === EVIDENCE_STATUS.UNKNOWN)
     && Boolean(snapshot.hasRegressionCommand)
 
   // Priority 5: Confirmed implementation failure with untried fix & quota

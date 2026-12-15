@@ -108,36 +108,64 @@ export function assessCheckOutputHealth(result) {
   const out = (result?.value && typeof result.value === 'object')
     ? result.value
     : ((result?.output && typeof result.output === 'object') ? result.output : {})
-  if (out.missingOutput) return { trusted: false, reason: 'missing_tool_output' }
-  if (out.sandbox?.denied || out.sandboxDenied) return { trusted: false, reason: 'sandbox_denied' }
-  if (out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number')) {
-    return { trusted: false, reason: 'background_execution' }
+  const errorCode = result?.error?.code || out.errorCode || out.code || null
+  if (out.sandbox?.denied || out.sandboxDenied) {
+    return { trusted: false, envBlocked: true, execCategory: 'sandbox_denied', exitCode: null, reason: 'sandbox_denied' }
   }
-  if (out.timedOut) return { trusted: false, reason: 'timed_out' }
-  if (out.aborted || out.signal != null) return { trusted: false, reason: 'aborted_or_signaled' }
-  if (out.truncated || out.stdout?.truncated || out.stderr?.truncated) return { trusted: false, reason: 'output_truncated' }
-  if (result?.isError || out.isError) {
+  if (out.envBlocked || out.execCategory === 'env_sandbox_unavailable' || out.execCategory === 'spawn_failed') {
     return {
       trusted: false,
+      envBlocked: true,
+      execCategory: out.execCategory || 'env_sandbox_unavailable',
+      exitCode: null,
+      reason: out.envBlockedReason || out.execCategory || 'env_blocked',
+    }
+  }
+  if (out.policyBlocked || out.execCategory === 'policy_blocked' || errorCode === 'TOOL_GUARD_DENIED') {
+    return { trusted: false, envBlocked: false, execCategory: 'policy_blocked', exitCode: null, reason: 'policy_blocked' }
+  }
+  if (out.background || out.async || out.kind === 'background' || out.kind === 'promoted' || (out.jobId && typeof out.exitCode !== 'number')) {
+    return { trusted: false, envBlocked: false, execCategory: 'background_running', exitCode: null, reason: 'background_execution' }
+  }
+  if (out.timedOut) return { trusted: false, envBlocked: false, execCategory: 'timed_out', exitCode: null, reason: 'timed_out' }
+  if (out.aborted || out.signal != null) return { trusted: false, envBlocked: false, execCategory: 'aborted_or_signaled', exitCode: null, reason: 'aborted_or_signaled' }
+  if (out.missingOutput) return { trusted: false, envBlocked: false, execCategory: 'missing_output', exitCode: null, reason: 'missing_tool_output' }
+  if (out.truncated || out.stdout?.truncated || out.stderr?.truncated) {
+    return {
+      trusted: false,
+      envBlocked: false,
+      execCategory: 'output_truncated',
       exitCode: typeof out.exitCode === 'number' ? out.exitCode : null,
+      reason: 'output_truncated',
+    }
+  }
+  if (result?.isError || out.isError) {
+    const hasCode = typeof out.exitCode === 'number'
+    return {
+      trusted: false,
+      envBlocked: false,
+      execCategory: hasCode ? (out.exitCode === 0 ? 'exit_zero_error' : 'exit_nonzero') : 'outcome_unknown',
+      exitCode: hasCode ? out.exitCode : null,
       reason: 'result_is_error',
     }
   }
-  if (out.emptyTestSuite) return { trusted: false, reason: 'empty_test_suite' }
-  if (out.allTestsSkipped) return { trusted: false, reason: 'all_tests_skipped' }
-  if (typeof out.exitCode !== 'number') return { trusted: false, reason: 'missing_exit_code' }
+  if (out.emptyTestSuite) return { trusted: false, envBlocked: false, execCategory: 'empty_test_suite', exitCode: null, reason: 'empty_test_suite' }
+  if (out.allTestsSkipped) return { trusted: false, envBlocked: false, execCategory: 'all_tests_skipped', exitCode: null, reason: 'all_tests_skipped' }
+  if (typeof out.exitCode !== 'number') return { trusted: false, envBlocked: false, execCategory: 'outcome_unknown', exitCode: null, reason: 'missing_exit_code' }
 
   const outStdout = typeof out.stdout === 'string' ? out.stdout : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
   const outStderr = typeof out.stderr === 'string' ? out.stderr : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
   const text = `${outStdout}\n${outStderr}\n${String(result?.stdout || result?.message?.content?.[0]?.text || '')}`
   if (/\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(text)) {
-    return { trusted: false, reason: 'empty_test_suite' }
+    return { trusted: false, envBlocked: false, execCategory: 'empty_test_suite', exitCode: null, reason: 'empty_test_suite' }
   }
   if (/^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(text)) {
-    return { trusted: false, reason: 'all_tests_skipped' }
+    return { trusted: false, envBlocked: false, execCategory: 'all_tests_skipped', exitCode: null, reason: 'all_tests_skipped' }
   }
   return {
     trusted: out.exitCode === 0,
+    envBlocked: false,
+    execCategory: out.exitCode === 0 ? 'exit_zero' : 'exit_nonzero',
     exitCode: out.exitCode,
     reason: out.exitCode === 0 ? 'exit_zero_clean' : `exit_${out.exitCode}`,
   }
@@ -188,6 +216,8 @@ export class EvidenceTracker {
         workRev: 0,
         callKey: null,
         reason: null,
+        execCategory: null,
+        envBlocked: false,
         outputDigest: null,
         artifactDigest: null,
       })
@@ -209,6 +239,8 @@ export class EvidenceTracker {
           matchedSubcommands: [],
           status: EVIDENCE_STATUS.MISSING,
           workRev: 0,
+          execCategory: null,
+          envBlocked: false,
         }
       : null
   }
@@ -276,17 +308,23 @@ export class EvidenceTracker {
     if (repairCode === 'TOOL_NOT_STARTED') {
       target.status = EVIDENCE_STATUS.MISSING
       target.reason = 'tool_not_started'
-      return { ignored: false, checkId: pending.checkId, status: target.status }
+      target.execCategory = 'tool_not_started'
+      target.envBlocked = false
+      return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
     }
     if (repairCode === 'TOOL_OUTCOME_UNKNOWN') {
       target.status = EVIDENCE_STATUS.UNKNOWN
       target.reason = 'tool_outcome_unknown'
-      return { ignored: false, checkId: pending.checkId, status: target.status }
+      target.execCategory = 'outcome_unknown'
+      target.envBlocked = false
+      return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
     }
     if (pipedDisplay) {
       target.status = EVIDENCE_STATUS.UNKNOWN
       target.reason = 'piped_display_obscured_exit'
-      return { ignored: false, checkId: pending.checkId, status: target.status }
+      target.execCategory = 'piped_display'
+      target.envBlocked = false
+      return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
     }
 
     const health = assessCheckOutputHealth(result)
@@ -306,7 +344,16 @@ export class EvidenceTracker {
         target.status = EVIDENCE_STATUS.UNKNOWN
       }
       target.reason = health.reason
-      return { ignored: false, checkId: pending.checkId, status: target.status, reason: health.reason }
+      target.execCategory = health.execCategory || null
+      target.envBlocked = Boolean(health.envBlocked)
+      return {
+        ignored: false,
+        checkId: pending.checkId,
+        status: target.status,
+        reason: health.reason,
+        execCategory: target.execCategory,
+        envBlocked: target.envBlocked,
+      }
     }
 
     const reqSubs = Array.isArray(target.requiredSubcommands) ? target.requiredSubcommands : []
@@ -373,8 +420,10 @@ export class EvidenceTracker {
     target.status = EVIDENCE_STATUS.PASSED
     target.workRev = currentWorkRev
     target.reason = 'verified'
+    target.execCategory = 'exit_zero'
+    target.envBlocked = false
     if (effectiveDigest) target.outputDigest = effectiveDigest
-    return { ignored: false, checkId: pending.checkId, status: target.status }
+    return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
   }
 
   /**
@@ -388,6 +437,7 @@ export class EvidenceTracker {
       c.matchedSubcommands = []
       c.subcommandDigests = {}
       c.outputDigest = null
+      c.envBlocked = false
       if (c.status === EVIDENCE_STATUS.PASSED || c.status === EVIDENCE_STATUS.PENDING) {
         c.status = EVIDENCE_STATUS.STALE
         c.reason = reason
@@ -396,6 +446,7 @@ export class EvidenceTracker {
     }
     if (this.regression) {
       this.regression.matchedSubcommands = []
+      this.regression.envBlocked = false
       if (this.regression.status === EVIDENCE_STATUS.PASSED || this.regression.status === EVIDENCE_STATUS.PENDING) {
         this.regression.status = EVIDENCE_STATUS.STALE
         this.regression.reason = reason
@@ -415,10 +466,6 @@ export class EvidenceTracker {
   summarize() {
     const itemStates = []
     for (const it of this.items.values()) {
-      if (it.judgment) {
-        itemStates.push({ id: it.id, status: 'judgment_pending' })
-        continue
-      }
       const statuses = it.checks.map((cid) => this.checks.get(cid)?.status || EVIDENCE_STATUS.MISSING)
       let agg = EVIDENCE_STATUS.PASSED
       if (statuses.includes(EVIDENCE_STATUS.FAILED)) agg = EVIDENCE_STATUS.FAILED
@@ -427,14 +474,21 @@ export class EvidenceTracker {
       else if (statuses.includes(EVIDENCE_STATUS.PENDING)) agg = EVIDENCE_STATUS.PENDING
       else if (statuses.includes(EVIDENCE_STATUS.MISSING)) agg = EVIDENCE_STATUS.MISSING
       else if (!it.deliverAtSatisfied) agg = EVIDENCE_STATUS.MISSING
+      if (it.judgment) {
+        itemStates.push({ id: it.id, status: agg === EVIDENCE_STATUS.PASSED ? 'judgment_pending' : agg })
+        continue
+      }
       itemStates.push({ id: it.id, status: agg })
     }
     const verifiedCount = itemStates.filter((i) => i.status === EVIDENCE_STATUS.PASSED).length
+    const envBlockedCheckIds = [...this.checks.values()].filter((c) => c.envBlocked).map((c) => c.id)
     return {
       totalItems: itemStates.length,
       verifiedCount,
       itemStates,
       regressionStatus: this.regression ? this.regression.status : 'none',
+      regressionEnvBlocked: Boolean(this.regression?.envBlocked),
+      envBlockedCheckIds,
       inFlightCount: this.pendingCalls.size,
       userEditConflict: this.userEditConflict,
     }

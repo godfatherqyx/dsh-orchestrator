@@ -180,7 +180,15 @@ export function validateContractSubmit(args, { userText = '', existingContract =
     const quote = typeof it.quote === 'string' ? it.quote.trim() : ''
     const expect = typeof it.expect === 'string' ? it.expect.trim() : ''
     const deliverAt = typeof it.deliverAt === 'string' ? normRelPath(it.deliverAt) : ''
-    const judgment = Boolean(it.judgment)
+    const hasJudgment = it.judgment !== undefined
+    if (hasJudgment && typeof it.judgment !== 'boolean') {
+      errors.push({
+        field: `items[${i}].judgment`,
+        code: 'INVALID_TYPE',
+        message: `item "${id || i}" judgment must be a boolean (true or false), got ${typeof it.judgment}. Example: { id: "${id || 'it-1'}", quote: "...", expect: "...", checks: ["chk-1"] } or { id: "${id || 'it-1'}", quote: "...", expect: "...", judgment: true }.`,
+      })
+    }
+    const judgment = it.judgment === true
     const itemChecks = Array.isArray(it.checks) ? it.checks.map((cid) => String(cid || '').trim()).filter(Boolean) : []
 
     if (!id) errors.push({ field: `items[${i}].id`, code: 'MISSING', message: 'item id is required.' })
@@ -196,7 +204,7 @@ export function validateContractSubmit(args, { userText = '', existingContract =
       }
     }
     if (!expect) errors.push({ field: `items[${i}].expect`, code: 'MISSING', message: 'item expect is required.' })
-    if (!judgment && itemChecks.length === 0) {
+    if (!judgment && itemChecks.length === 0 && (!hasJudgment || typeof it.judgment === 'boolean')) {
       errors.push({ field: `items[${i}].checks`, code: 'MISSING', message: `item "${id || i}" needs at least one check id or judgment: true.` })
     }
     for (const cid of itemChecks) {
