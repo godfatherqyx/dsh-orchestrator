@@ -7,7 +7,8 @@ import { join } from 'node:path'
 import { handleOrchestratorCommand } from '../src/commands.js'
 import { ContractStore } from '../src/contract-store.js'
 import { exportTelemetryReport } from '../src/export.js'
-import { createSessionUsdReader, wireOrchestratorHost } from '../src/host-wiring.js'
+import { buildToolDefinitions, createSessionUsdReader, wireOrchestratorHost } from '../src/host-wiring.js'
+import { buildContractProtocolSection } from '../src/protocol.js'
 import { createOrchestratorRemote } from '../src/remote.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { OrchestratorStore } from '../src/storage.js'
@@ -524,6 +525,22 @@ test('Contract UX: idempotent same-command bind succeeds without resetting evide
     }, { agent: h2.agent })
     assert.equal(shortBind.ok, true)
     assert.match(shortBind.summary, /Bound check\(s\): chk-u/)
+
+    // 3. Protocol section & tool schema clearly state items[].checks vs judgment: true rule.
+    const contractPrompt = buildContractProtocolSection({
+      effective: {
+        enabled: true,
+        enforceReadOnlyInPlan: true,
+        planner: { provider: 'p', model: 'm1' },
+        executor: { provider: 'p', model: 'm2' },
+      },
+    })
+    assert.match(contractPrompt, /EVERY item MUST set either non-empty `checks: \[id\]` or `judgment: true`/)
+    assert.ok(contractPrompt.length < 1600, `contractPrompt length=${contractPrompt.length}`)
+
+    const { contractToolDef } = buildToolDefinitions({ controller: h2.controller })
+    assert.match(contractToolDef.parameters.items.description, /checks: \[checkId\]/i)
+    assert.match(contractToolDef.parameters.items.description, /judgment: true/i)
   } finally {
     await h1?.store?.flush?.()
     await h1?.telemetry?.flush?.()

@@ -1226,7 +1226,7 @@ export function buildContractProtocolSection({ effective }) {
     '',
     '### Planning (Define What & Invariants — Do NOT pick mode)',
     `- Call \`${CONTRACT_TOOL_NAME}({ action: "submit", plan, writeTargets, findings, items, checks, verifyCommand?, replanIf?, review? })\`.`,
-    '- Ground every `item.quote` in user text (<=8 items, <=12 delta findings). Specify `before` checks if baseline must precede edits.',
+    '- Ground every `item.quote` in user text (<=8 items, <=12 findings); EVERY item MUST set either non-empty `checks: [id]` or `judgment: true`. Specify `before` checks if baseline must precede edits.',
     effective.enforceReadOnlyInPlan
       ? '- **Guard**: Edits & mutating shell blocked in Planning; controller decides `self` vs `inline`.'
       : '- Controller decides `self` vs `inline` on submit.',

@@ -231,12 +231,12 @@ export function buildToolDefinitions({ controller }) {
       items: {
         type: 'array',
         items: { type: 'object', additionalProperties: true },
-        description: 'Grounded requirement items [{id, quote, expect, checks?, judgment?, deliverAt?}] (max 8, submit).',
+        description: 'Grounded requirement items [{id, quote, expect, checks?, judgment?, deliverAt?}] (max 8, submit). Every item MUST include either non-empty checks: [checkId] (matching checks[].id) OR judgment: true (e.g. {id:"it-1", quote:"...", expect:"...", checks:["chk-1"]} or {id:"it-2", quote:"...", expect:"...", judgment:true}).',
       },
       checks: {
         type: 'array',
         items: { type: 'object', additionalProperties: true },
-        description: 'Verification checks [{id, when, command?, cwd?, artifact?, compareTo?, assertions?}] (submit).',
+        description: 'Verification checks [{id, when, command?, cwd?, artifact?, compareTo?, assertions?}] (submit; IDs referenced by items[].checks).',
       },
       verifyCommand: { type: 'string', description: 'Repo regression command (submit).' },
       replanIf: { type: 'array', items: { type: 'string' }, description: 'Escalation triggers (submit).' },

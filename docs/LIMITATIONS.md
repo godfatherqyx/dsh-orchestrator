@@ -46,6 +46,13 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 - Built-in anti-thrashing thresholds (`45`-step Inline efficiency checkpoints, Isolated Worker `25`/`40`-step pacing/wrap-up nudges and `50`-step per-wave hard ceiling with up to `3` `resumeWorkerId` waves, `>=8×` single-file micro-edit alerts, and `5` planning nudges escalating at step `15`) are internal safety defaults designed to prevent runaway loops; legitimate long Isolated tasks interrupted at `50` steps can be continued cleanly via `resumeWorkerId` after Planner review.
 - Per-session budgets (`sessionBudgetUsd`, `sessionBudgetPlannerSteps`) act as **soft** mid-turn guardrails (set via `/orchestrator budget` CLI or Control Center, viewed via `/orchestrator status`, and surfacing 80% warning / 100% alert indicators in UI without hard-killing an active turn mid-edit); under `contractMode: "on"`, `sessionBudgetUsd > 0` is additionally checked fail-closed in exact decimal fixed-point (`10^-12 USD`) prior to `orchestrator_contract submit` dispatch.
 
+## Contract mode (`contractMode`)
+
+- `contractMode` defaults to `"off"`. `"record"` captures shadow contract snapshots without changing legacy handoff/handback routing; `"on"` routes eligible `self` / `inline` turns through `orchestrator_contract` (`submit` / `bind` / `review`) while remaining an opt-in workflow guardrail, not an OS sandbox or security boundary.
+- Automated verification depends on the host shell tool actually executing bound check commands and returning structured exit codes. If the host environment blocks shell execution (for example, a sandbox backend failure), checks remain unobserved and the decision engine fails closed (`paused` / `unverified`) rather than marking the task verified.
+- `writeTargets` enforcement is an in-process contract boundary (`out_of_bounds` freezes and escalates instead of accepting unverified scope drift), not an OS filesystem isolation lock.
+- Isolated workers (`mode: "isolated"`), direct mode, and explicit `/orchestrator off` remain on their documented legacy paths (see [CONFIG.md](CONFIG.md)).
+
 ## Compatibility
 
 - Requires DSH `>=0.2.2-rc.2 <0.4.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
