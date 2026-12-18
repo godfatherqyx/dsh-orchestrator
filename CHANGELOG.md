@@ -2,6 +2,15 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 0.9.1 (local candidate, unreleased)
+
+- **Foreground checks**: Plan eligible single `npm test` Jest coverage checks before binding. Protect pre-existing reports, preserve coverage thresholds, and distinguish refused dispatch from a test failure. A blank check is not permission to execute a later command.
+- **Command permission**: Stop if a supported Jest plan requires flags the user explicitly forbade. A refused or expired plan does not authorize falling back to the original command or another shell invocation in that task.
+- **Delivery**: Check artifact type, freshness, coverage evidence and unexpected files including Git-ignored output. A successful process cannot by itself verify the task. See the [scope and rollback notes](docs/UPGRADE-0.9.1.zh.md). The default remains `off`.
+
+- **Controlled escalation & slim contract protocol**: Added `action: "escalate"` with pre-OOB/in-flight/active-writer guards and conservative revision carry-over (`carryOverOnRevision`); slimmed `orchestrator_contract` via role-scoped `tools.include`, controller-bound identity/revision checks, and compact `submit` (`plan / targets / verify / replanIf`).
+- **Verification split & ledger hardening**: Split verification into `machine / reviewer / human` (`verifyBy`), fixed O8/O10 spin/late-check edge cases, rejected unreferenced `after` checks while enforcing `unverifiedAfterChecks` in `decide()` Priority 8, bound input digests per check, and blocked `escalate` on unresolved `TOOL_OUTCOME_UNKNOWN` or `background_running` side effects.
+
 ## 0.9.0
 
 - **Contract & Evidence Verification (`contractMode: off | record | on`, default `off`)**:

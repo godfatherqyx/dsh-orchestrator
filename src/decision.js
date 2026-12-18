@@ -6,6 +6,7 @@ export const DEFAULT_CONTRACT_QUOTAS = Object.freeze({
   adjudicate: 1,
   postAdjudicateFix: 1,
   infraRecover: 1,
+  escalate: 2,
   maxReviewRounds: 2,
 })
 
@@ -136,12 +137,16 @@ export function decide(snapshot = {}) {
   // Priority 4: Out-of-bounds writes, suspicious test weakening, requirement conflict, touched user edits
   if (
     snapshot.outOfBounds
+    || (snapshot.artifactVerdict && snapshot.artifactVerdict.state !== 'satisfied')
     || snapshot.suspiciousTestWeakening
     || snapshot.requirementConflict
     || snapshot.touchedUserEdits
   ) {
     const reasons = []
     if (snapshot.outOfBounds) reasons.push('out_of_bounds')
+    if (snapshot.artifactVerdict && snapshot.artifactVerdict.state !== 'satisfied') {
+      reasons.push(snapshot.artifactVerdict.state === 'violated' ? 'artifact_violation' : 'artifact_evidence_unknown')
+    }
     if (snapshot.suspiciousTestWeakening) reasons.push('suspicious_test_weakening')
     if (snapshot.requirementConflict) reasons.push('requirement_conflict')
     if (snapshot.touchedUserEdits) reasons.push('touched_user_edits')
@@ -173,6 +178,13 @@ export function decide(snapshot = {}) {
   if (failedChecks.length > 0 || regressionFailed) {
     const failIds = failedChecks.map((c) => c.id)
     if (regressionFailed) failIds.push('__repo_regression__')
+    if (snapshot.singleUsePlanConsumed) {
+      return {
+        action: 'settle_partial', actor: 'user', evidenceIds: failIds,
+        reasonCodes: ['confirmed_check_failure', 'new_execution_plan_required'],
+        summary: 'The approved check ran and failed. Re-plan before attempting another execution.',
+      }
+    }
     const retryGroupKey = snapshot.retryGroupKey || `fail:${failIds.join('+')}:${snapshot.inputsHash || '0'}`
     const alreadyTried = dedupedFailures.has(retryGroupKey)
 
@@ -230,11 +242,14 @@ export function decide(snapshot = {}) {
     }
   }
 
-  // Priority 8: Unverifiable / missing credentials / judgment item / quota exhausted -> honest partial settlement
+  // Priority 8: Unverifiable / missing credentials / judgment item / unverified after-checks / quota exhausted -> honest partial settlement
+  const reviewPendingItems = itemStates.filter((it) => it.status === 'review_pending')
   const judgmentItems = itemStates.filter((it) => it.status === 'judgment_pending')
-  const unverifiedItems = itemStates.filter((it) => it.status !== EVIDENCE_STATUS.PASSED)
+  const unverifiedItems = itemStates.filter((it) => it.status !== EVIDENCE_STATUS.PASSED && it.status !== 'review_pending')
+  const unverifiedAfterChecks = checks.filter((c) => c.when !== 'before' && c.status !== EVIDENCE_STATUS.PASSED)
   if (
     unverifiedItems.length > 0
+    || unverifiedAfterChecks.length > 0
     || unboundMissingChecks.length > 0
     || regressionFailed
     || regressionMissingOrStale
@@ -242,6 +257,7 @@ export function decide(snapshot = {}) {
   ) {
     const ids = [
       ...unverifiedItems.map((i) => i.id),
+      ...unverifiedAfterChecks.map((c) => c.id),
       ...unboundMissingChecks.map((c) => c.id),
     ]
     return {
@@ -253,12 +269,13 @@ export function decide(snapshot = {}) {
     }
   }
 
-  // Priority 9: Evidence complete, but Final Review required (always / required / user requested / unresolved hard risk)
+  // Priority 9: Evidence complete, but Final Review required (always / required / user requested / unresolved hard risk / reviewer-verified items)
   const reviewRequired = Boolean(
     snapshot.userRequestedReview
     || snapshot.finalReviewPolicy === 'always'
     || snapshot.contractReviewHint === 'required'
-    || risks.length > 0,
+    || risks.length > 0
+    || reviewPendingItems.length > 0,
   )
   const reviewApprovedForCurrentRev = Boolean(
     snapshot.latestReview
@@ -267,13 +284,18 @@ export function decide(snapshot = {}) {
     && snapshot.latestReview.contractRev === snapshot.contractRev,
   )
   if (reviewRequired && !reviewApprovedForCurrentRev) {
-    if (snapshot.finalReviewPolicy === 'off' && snapshot.userRequestedReview) {
+    if (snapshot.finalReviewPolicy === 'off' && (snapshot.userRequestedReview || reviewPendingItems.length > 0)) {
+      const reasons = []
+      if (snapshot.userRequestedReview) reasons.push('final_review_off_conflicts_with_user_request')
+      if (reviewPendingItems.length > 0) reasons.push('final_review_off_conflicts_with_reviewer_item')
       return {
         action: 'pause',
         actor: 'user',
-        reasonCodes: ['final_review_off_conflicts_with_user_request'],
-        evidenceIds: [],
-        summary: 'finalReview is off but user requested review; confirm before proceeding.',
+        reasonCodes: reasons,
+        evidenceIds: reviewPendingItems.map((i) => i.id),
+        summary: snapshot.userRequestedReview
+          ? 'finalReview is off but user requested review; confirm before proceeding.'
+          : 'finalReview is off but contract has verifyBy: "reviewer" item(s); confirm or enable review before proceeding.',
       }
     }
     if (snapshot.dedicatedReviewerConfigured && !snapshot.dedicatedReviewerAvailable && !snapshot.preAuthorizedReviewerFallback) {
@@ -294,11 +316,15 @@ export function decide(snapshot = {}) {
         summary: 'Review round cap reached without approval; settling partial.',
       }
     }
+    const finalReviewReasons = []
+    if (risks.length > 0) finalReviewReasons.push('unresolved_hard_risk')
+    if (reviewPendingItems.length > 0) finalReviewReasons.push('reviewer_item_verification')
+    if (finalReviewReasons.length === 0) finalReviewReasons.push('review_required')
     return {
       action: 'final_review',
       actor: snapshot.dedicatedReviewerConfigured ? 'reviewer' : 'planner',
-      reasonCodes: [risks.length > 0 ? 'unresolved_hard_risk' : 'review_required'],
-      evidenceIds: risks.map((r) => r.id),
+      reasonCodes: finalReviewReasons,
+      evidenceIds: [...new Set([...risks.map((r) => r.id), ...reviewPendingItems.map((i) => i.id)])],
       summary: 'Evidence complete; entering read-only Final Review.',
     }
   }

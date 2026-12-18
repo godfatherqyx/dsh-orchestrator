@@ -143,6 +143,7 @@ export function createDefaultSessionState(now = Date.now()) {
     updatedAt: now,
     history: [],
     activeWorkers: [],
+    unconfirmedColdRestartWorkers: [],
   }
 }
 
@@ -178,6 +179,9 @@ function normalizeSession(raw) {
   }
   if (Array.isArray(raw.activeWorkers)) {
     base.activeWorkers = raw.activeWorkers.map(normalizePersistedWorker).filter(Boolean).slice(0, 10)
+  }
+  if (Array.isArray(raw.unconfirmedColdRestartWorkers)) {
+    base.unconfirmedColdRestartWorkers = raw.unconfirmedColdRestartWorkers.map(normalizePersistedWorker).filter(Boolean).slice(0, 10)
   }
   return base
 }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -8,6 +8,7 @@ import { applyContractBind, applyContractReview, resolveContractOwner, validateC
 import { ContractStore } from '../src/contract-store.js'
 import { decide, evaluateContractRisks, evaluateContractSpin } from '../src/decision.js'
 import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker } from '../src/evidence.js'
+import { outsideLink } from './helpers/outside-link.mjs'
 
 test('P0-3 Contract validation, owner selection, bind, and review revision checks', () => {
   const bad = validateContractSubmit({
@@ -62,7 +63,7 @@ test('P0-3 Contract validation, owner selection, bind, and review revision check
   assert.equal(revOk.ok, true)
 })
 
-test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wrong artifact, secret/symlink skip', async () => {
+test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wrong artifact, secret/symlink skip', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-ev-'))
   try {
     await mkdir(join(dir, 'src'), { recursive: true })
@@ -70,12 +71,13 @@ test('P0-3 EvidenceTracker & safe digests: equal-length tamper, empty suite, wro
     await writeFile(join(dir, '.env'), 'SECRET=top\n', 'utf8')
     const outsideDir = await mkdtemp(join(tmpdir(), 'dsh-outside-'))
     await writeFile(join(outsideDir, 'leak.txt'), 'secret\n', 'utf8')
-    await symlink(join(outsideDir, 'leak.txt'), join(dir, 'src/escape.txt'))
+    await outsideLink(t, join(outsideDir, 'leak.txt'), join(dir, 'src/escape.txt'))
 
     const d1 = await computeSafeInputDigests(dir, ['src/a.js', '.env', 'src/escape.txt'])
     assert.equal(d1.ok, false)
     assert.deepEqual(d1.skippedSecrets, ['.env'])
-    assert.ok(d1.unconfirmedReasons.some((r) => r.startsWith('symlink_escape:')))
+    assert.ok(d1.unconfirmedReasons.includes('symlink_escape:src/escape.txt'))
+    assert.equal(Object.hasOwn(d1.digests, 'src/escape.txt'), false)
     assert.ok(d1.digests['src/a.js'])
 
     // Equal-length silent edit must change digest

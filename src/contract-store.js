@@ -82,6 +82,10 @@ export class ContractStore {
       verificationStatus: record.verificationStatus || 'pending',
       items: Array.isArray(record.items) ? record.items : [],
       checks: Array.isArray(record.checks) ? record.checks : [],
+      ...(record.artifactVerdict ? { artifactVerdict: record.artifactVerdict } : {}),
+      latestReview: record.latestReview !== undefined
+        ? (record.latestReview || null)
+        : (existing && existing.taskId === record.taskId && (existing.generation || 1) === (record.generation || 1) ? (existing.latestReview ?? null) : null),
       riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
       remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
       dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
@@ -192,6 +196,7 @@ export class ContractStore {
       verificationStatus,
       items: Array.isArray(current.items) ? current.items : [],
       checks: Array.isArray(current.checks) ? current.checks : [],
+      latestReview: current.latestReview ?? null,
       riskIds: [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'interrupted_restart'])],
       remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
       dedupedFailures: Array.isArray(current.dedupedFailures) ? current.dedupedFailures : [],
