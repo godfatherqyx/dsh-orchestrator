@@ -190,8 +190,12 @@ export class EvidenceTracker {
           command: contract.verifyCommand,
           requiredSubcommands: extractVerifySubcommands(contract.verifyCommand),
           matchedSubcommands: [],
+          subcommandDigests: {},
+          subcommandInputDigests: {},
           status: EVIDENCE_STATUS.MISSING,
           workRev: 0,
+          outputDigest: null,
+          artifactDigest: null,
         }
       : null
     if (contract) this.initFromContract(contract)
@@ -208,6 +212,7 @@ export class EvidenceTracker {
         requiredSubcommands: c.command ? extractVerifySubcommands(c.command) : [],
         matchedSubcommands: [],
         subcommandDigests: {},
+        subcommandInputDigests: {},
         cwd: c.cwd || null,
         artifact: c.artifact || null,
         compareTo: c.compareTo || null,
@@ -223,10 +228,12 @@ export class EvidenceTracker {
       })
     }
     for (const it of contract.items || []) {
+      const verifyBy = it.verifyBy || (it.judgment ? 'human' : 'machine')
       this.items.set(it.id, {
         id: it.id,
         checks: [...(it.checks || [])],
-        judgment: Boolean(it.judgment),
+        verifyBy,
+        judgment: verifyBy === 'human',
         deliverAt: it.deliverAt || null,
         deliverAtSatisfied: !it.deliverAt,
       })
@@ -237,10 +244,14 @@ export class EvidenceTracker {
           command: contract.verifyCommand,
           requiredSubcommands: extractVerifySubcommands(contract.verifyCommand),
           matchedSubcommands: [],
+          subcommandDigests: {},
+          subcommandInputDigests: {},
           status: EVIDENCE_STATUS.MISSING,
           workRev: 0,
           execCategory: null,
           envBlocked: false,
+          outputDigest: null,
+          artifactDigest: null,
         }
       : null
   }
@@ -264,7 +275,7 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, inputDigests = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
     const pending = this.pendingCalls.get(callKey)
@@ -301,6 +312,22 @@ export class EvidenceTracker {
     }
 
     if (pending.workRev !== currentWorkRev && target.when !== 'before') {
+      const hasNewerSettled = (
+        (target.status === EVIDENCE_STATUS.PASSED || target.status === EVIDENCE_STATUS.FAILED)
+        && target.workRev === currentWorkRev
+      )
+      const hasNewerPending = (
+        target.status === EVIDENCE_STATUS.PENDING
+        && [...this.pendingCalls.values()].some((p) => p.checkId === pending.checkId && p.workRev === currentWorkRev)
+      )
+      if (hasNewerSettled || hasNewerPending) {
+        return {
+          ignored: true,
+          stale: true,
+          reason: hasNewerSettled ? 'late_result_ignored_for_newer_rev' : 'late_result_ignored_for_active_newer_call',
+          checkId: pending.checkId,
+        }
+      }
       target.status = EVIDENCE_STATUS.STALE
       target.reason = 'late_result_from_older_work_rev'
       return { ignored: false, stale: true, checkId: pending.checkId }
@@ -320,6 +347,16 @@ export class EvidenceTracker {
       return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
     }
     if (pipedDisplay) {
+      if (Array.isArray(target.matchedSubcommands) && Array.isArray(matchedSubs) && matchedSubs.length > 0) {
+        const unconfirmedSet = new Set(matchedSubs)
+        target.matchedSubcommands = target.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
+        if (target.subcommandDigests) {
+          for (const s of unconfirmedSet) delete target.subcommandDigests[s]
+        }
+        if (target.subcommandInputDigests) {
+          for (const s of unconfirmedSet) delete target.subcommandInputDigests[s]
+        }
+      }
       target.status = EVIDENCE_STATUS.UNKNOWN
       target.reason = 'piped_display_obscured_exit'
       target.execCategory = 'piped_display'
@@ -335,11 +372,15 @@ export class EvidenceTracker {
         if (target.subcommandDigests) {
           for (const s of failedSet) delete target.subcommandDigests[s]
         }
+        if (target.subcommandInputDigests) {
+          for (const s of failedSet) delete target.subcommandInputDigests[s]
+        }
       }
       if (health.reason === 'result_is_error' && health.exitCode === 0) {
         target.status = EVIDENCE_STATUS.UNKNOWN
       } else if (typeof health.exitCode === 'number' && health.exitCode !== 0) {
         target.status = EVIDENCE_STATUS.FAILED
+        target.workRev = currentWorkRev
       } else {
         target.status = EVIDENCE_STATUS.UNKNOWN
       }
@@ -361,13 +402,36 @@ export class EvidenceTracker {
     if (reqSubs.length > 0) {
       if (!Array.isArray(target.matchedSubcommands)) target.matchedSubcommands = []
       if (!target.subcommandDigests || typeof target.subcommandDigests !== 'object') target.subcommandDigests = {}
+      if (!target.subcommandInputDigests || typeof target.subcommandInputDigests !== 'object') target.subcommandInputDigests = {}
       const incoming = Array.isArray(matchedSubs) && matchedSubs.length > 0 ? matchedSubs : reqSubs
+      if (inputDigests && typeof inputDigests === 'object') {
+        for (const [, prevDig] of Object.entries(target.subcommandInputDigests)) {
+          if (prevDig && !digestsEqual(prevDig, inputDigests)) {
+            target.matchedSubcommands = []
+            target.subcommandDigests = {}
+            target.subcommandInputDigests = {}
+            this.userEditConflict = true
+            target.status = EVIDENCE_STATUS.STALE
+            target.reason = 'external_input_drift_between_subcommands'
+            return {
+              ignored: false,
+              checkId: pending.checkId,
+              status: target.status,
+              reason: target.reason,
+              inputDrift: true,
+            }
+          }
+        }
+      }
       for (const s of incoming) {
         if (!target.matchedSubcommands.includes(s)) target.matchedSubcommands.push(s)
         if (outputDigest) {
           target.subcommandDigests[s] = incoming.length === 1
             ? outputDigest
             : `combined:${incoming.join('&&')}:${outputDigest}`
+        }
+        if (inputDigests && typeof inputDigests === 'object') {
+          target.subcommandInputDigests[s] = inputDigests
         }
       }
       const allCovered = reqSubs.every((s) => target.matchedSubcommands.includes(s))
@@ -397,6 +461,7 @@ export class EvidenceTracker {
       }
       if (base.outputDigest !== effectiveDigest) {
         target.status = EVIDENCE_STATUS.FAILED
+        target.workRev = currentWorkRev
         target.reason = 'compare_to_output_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
@@ -411,6 +476,7 @@ export class EvidenceTracker {
       const expectedArt = this.artifactDigests.get(target.artifact)
       if (expectedArt && expectedArt !== artifactDigest) {
         target.status = EVIDENCE_STATUS.FAILED
+        target.workRev = currentWorkRev
         target.reason = 'artifact_digest_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status }
       }
@@ -436,6 +502,7 @@ export class EvidenceTracker {
       if (c.when === 'before') continue
       c.matchedSubcommands = []
       c.subcommandDigests = {}
+      c.subcommandInputDigests = {}
       c.outputDigest = null
       c.envBlocked = false
       if (c.status === EVIDENCE_STATUS.PASSED || c.status === EVIDENCE_STATUS.PENDING) {
@@ -446,6 +513,9 @@ export class EvidenceTracker {
     }
     if (this.regression) {
       this.regression.matchedSubcommands = []
+      this.regression.subcommandDigests = {}
+      this.regression.subcommandInputDigests = {}
+      this.regression.outputDigest = null
       this.regression.envBlocked = false
       if (this.regression.status === EVIDENCE_STATUS.PASSED || this.regression.status === EVIDENCE_STATUS.PENDING) {
         this.regression.status = EVIDENCE_STATUS.STALE
@@ -463,7 +533,134 @@ export class EvidenceTracker {
     return false
   }
 
-  summarize() {
+  /**
+   * Carry over verified evidence conservatively when Planner revises an active task.
+   * Immutable `before` baselines are preserved when unchanged; `after` checks are only preserved
+   * when targets, verified digests, item definitions, check definitions, and workRev all match.
+   */
+  carryOverOnRevision(prevTracker, {
+    nextContract = null,
+    targetsChanged = true,
+    verifiedDigestsMatch = false,
+    verifiedCheckIds = null,
+    changedItemCheckIds = new Set(),
+  } = {}) {
+    if (!prevTracker) return { preservedChecks: [], invalidatedChecks: [] }
+    for (const [k, v] of prevTracker.artifactDigests?.entries?.() || []) {
+      this.artifactDigests.set(k, v)
+    }
+    this.userEditConflict = Boolean(prevTracker.userEditConflict)
+
+    const sameCheckDef = (a, b) => (
+      (a?.when || 'after') === (b?.when || 'after')
+      && (a?.command || null) === (b?.command || null)
+      && (a?.cwd || null) === (b?.cwd || null)
+      && (a?.artifact || null) === (b?.artifact || null)
+      && (a?.compareTo || null) === (b?.compareTo || null)
+      && JSON.stringify(a?.assertions || []) === JSON.stringify(b?.assertions || [])
+    )
+
+    const preservedChecks = []
+    const invalidatedChecks = []
+    const currentWorkRev = nextContract?.workRev || 0
+
+    for (const [cid, nextChk] of this.checks.entries()) {
+      const prevChk = prevTracker.checks?.get?.(cid)
+      if (!prevChk || prevChk.status !== EVIDENCE_STATUS.PASSED) continue
+
+      const defMatches = sameCheckDef(prevChk, nextChk)
+      if (nextChk.when === 'before' && defMatches) {
+        nextChk.status = EVIDENCE_STATUS.PASSED
+        nextChk.workRev = prevChk.workRev
+        nextChk.reason = prevChk.reason || 'verified'
+        nextChk.execCategory = prevChk.execCategory || 'exit_zero'
+        nextChk.envBlocked = Boolean(prevChk.envBlocked)
+        nextChk.outputDigest = prevChk.outputDigest || null
+        nextChk.artifactDigest = prevChk.artifactDigest || null
+        nextChk.matchedSubcommands = Array.isArray(prevChk.matchedSubcommands) ? [...prevChk.matchedSubcommands] : []
+        nextChk.subcommandDigests = prevChk.subcommandDigests ? { ...prevChk.subcommandDigests } : {}
+        nextChk.subcommandInputDigests = prevChk.subcommandInputDigests ? { ...prevChk.subcommandInputDigests } : {}
+        preservedChecks.push(cid)
+        continue
+      }
+
+      const checkDigestMatches = verifiedCheckIds instanceof Set
+        ? verifiedCheckIds.has(cid)
+        : verifiedDigestsMatch
+      const canPreserveAfter = (
+        nextChk.when !== 'before'
+        && defMatches
+        && prevChk.workRev === currentWorkRev
+        && !targetsChanged
+        && checkDigestMatches
+        && !changedItemCheckIds.has(cid)
+      )
+      if (canPreserveAfter) {
+        nextChk.status = EVIDENCE_STATUS.PASSED
+        nextChk.workRev = prevChk.workRev
+        nextChk.reason = prevChk.reason || 'verified'
+        nextChk.execCategory = prevChk.execCategory || 'exit_zero'
+        nextChk.envBlocked = Boolean(prevChk.envBlocked)
+        nextChk.outputDigest = prevChk.outputDigest || null
+        nextChk.artifactDigest = prevChk.artifactDigest || null
+        nextChk.matchedSubcommands = Array.isArray(prevChk.matchedSubcommands) ? [...prevChk.matchedSubcommands] : []
+        nextChk.subcommandDigests = prevChk.subcommandDigests ? { ...prevChk.subcommandDigests } : {}
+        nextChk.subcommandInputDigests = prevChk.subcommandInputDigests ? { ...prevChk.subcommandInputDigests } : {}
+        preservedChecks.push(cid)
+      } else {
+        nextChk.status = EVIDENCE_STATUS.STALE
+        nextChk.reason = 'contract_revised'
+        invalidatedChecks.push(cid)
+      }
+    }
+
+    let invalidatedRegression = false
+    if (this.regression && prevTracker.regression?.status === EVIDENCE_STATUS.PASSED) {
+      const regDigestMatches = verifiedCheckIds instanceof Set
+        ? verifiedCheckIds.has('__repo_regression__')
+        : verifiedDigestsMatch
+      const sameReg = this.regression.command === prevTracker.regression.command
+        && prevTracker.regression.workRev === currentWorkRev
+        && !targetsChanged
+        && regDigestMatches
+      if (sameReg) {
+        this.regression.status = EVIDENCE_STATUS.PASSED
+        this.regression.workRev = prevTracker.regression.workRev
+        this.regression.reason = prevTracker.regression.reason || 'verified'
+        this.regression.execCategory = prevTracker.regression.execCategory || 'exit_zero'
+        this.regression.outputDigest = prevTracker.regression.outputDigest || null
+        this.regression.matchedSubcommands = Array.isArray(prevTracker.regression.matchedSubcommands)
+          ? [...prevTracker.regression.matchedSubcommands]
+          : []
+        this.regression.subcommandInputDigests = prevTracker.regression.subcommandInputDigests
+          ? { ...prevTracker.regression.subcommandInputDigests }
+          : {}
+      } else {
+        this.regression.status = EVIDENCE_STATUS.STALE
+        this.regression.reason = 'contract_revised'
+        invalidatedRegression = true
+      }
+    }
+
+    for (const [itId, nextIt] of this.items.entries()) {
+      const prevIt = prevTracker.items?.get?.(itId)
+      if (nextIt.deliverAt && prevIt?.deliverAt === nextIt.deliverAt && prevIt.deliverAtSatisfied) {
+        nextIt.deliverAtSatisfied = true
+      }
+    }
+
+    return { preservedChecks, invalidatedChecks, invalidatedRegression }
+  }
+
+  summarize({ latestReview = null, contractRev = null, workRev = null } = {}) {
+    const reviewApprovedForRev = Boolean(
+      latestReview
+      && latestReview.verdict === 'approved'
+      && typeof contractRev === 'number'
+      && typeof workRev === 'number'
+      && latestReview.contractRev === contractRev
+      && latestReview.workRev === workRev,
+    )
     const itemStates = []
     for (const it of this.items.values()) {
       const statuses = it.checks.map((cid) => this.checks.get(cid)?.status || EVIDENCE_STATUS.MISSING)
@@ -474,17 +671,32 @@ export class EvidenceTracker {
       else if (statuses.includes(EVIDENCE_STATUS.PENDING)) agg = EVIDENCE_STATUS.PENDING
       else if (statuses.includes(EVIDENCE_STATUS.MISSING)) agg = EVIDENCE_STATUS.MISSING
       else if (!it.deliverAtSatisfied) agg = EVIDENCE_STATUS.MISSING
-      if (it.judgment) {
-        itemStates.push({ id: it.id, status: agg === EVIDENCE_STATUS.PASSED ? 'judgment_pending' : agg })
+      const verifyBy = it.verifyBy || (it.judgment ? 'human' : 'machine')
+      if (verifyBy === 'human') {
+        itemStates.push({ id: it.id, verifyBy: 'human', status: agg === EVIDENCE_STATUS.PASSED ? 'judgment_pending' : agg })
         continue
       }
-      itemStates.push({ id: it.id, status: agg })
+      if (verifyBy === 'reviewer') {
+        if (agg !== EVIDENCE_STATUS.PASSED) {
+          itemStates.push({ id: it.id, verifyBy: 'reviewer', status: agg })
+        } else if (reviewApprovedForRev) {
+          itemStates.push({ id: it.id, verifyBy: 'reviewer', status: EVIDENCE_STATUS.PASSED, verifiedBy: 'reviewer' })
+        } else {
+          itemStates.push({ id: it.id, verifyBy: 'reviewer', status: 'review_pending' })
+        }
+        continue
+      }
+      itemStates.push({ id: it.id, verifyBy: 'machine', status: agg })
     }
     const verifiedCount = itemStates.filter((i) => i.status === EVIDENCE_STATUS.PASSED).length
+    const reviewerPendingCount = itemStates.filter((i) => i.status === 'review_pending').length
+    const humanPendingCount = itemStates.filter((i) => i.status === 'judgment_pending').length
     const envBlockedCheckIds = [...this.checks.values()].filter((c) => c.envBlocked).map((c) => c.id)
     return {
       totalItems: itemStates.length,
       verifiedCount,
+      reviewerPendingCount,
+      humanPendingCount,
       itemStates,
       regressionStatus: this.regression ? this.regression.status : 'none',
       regressionEnvBlocked: Boolean(this.regression?.envBlocked),

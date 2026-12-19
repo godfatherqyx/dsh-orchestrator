@@ -6,6 +6,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { trimShellSpaces } from './protocol.js'
 import { normalizeFilePath, pathsMatchOrNest } from './workers.js'
 
 /**
@@ -305,7 +306,7 @@ export function resolveExecutionMode({
  * Classify `verifyCommand` into `none`, `executable` shell command, or natural-language `criteria`.
  */
 export function classifyVerifyCommand(raw) {
-  const s = typeof raw === 'string' ? raw.trim() : ''
+  const s = typeof raw === 'string' ? trimShellSpaces(raw) : ''
   if (!s) return { kind: 'none', command: '' }
 
   const hasCjk = /[\u4e00-\u9fff]/.test(s)

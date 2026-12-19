@@ -1,11 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { createHash, randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { dirname, join, resolve } from 'node:path'
+import { ArtifactIsolationManager, detectRequestedArtifacts } from './artifact-isolation.js'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
-import { applyContractBind, applyContractReview, CONTRACT_TOOL, evaluateContractEligibility, formatContractSubmitGuidance, resolveContractOwner, validateContractSubmit } from './contract.js'
-import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
-import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
-import { estimateSwitchColdCost, getLongContextTierThreshold, parseUsdToPico } from './pricing.js'
+import { CONTRACT_TOOL } from './contract.js'
+import { ContractRuntime, createContractRuntimeFields, resetContractRuntimeFields } from './contract-runtime.js'
+import { EVIDENCE_STATUS } from './evidence.js'
+import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
   buildCleanSlateBrief,
@@ -38,6 +39,7 @@ import {
   firstHeading,
   matchVerifyCommand,
   SHELL_TOOLS,
+  trimShellSpaces,
 } from './protocol.js'
 import {
   buildIsolatedReworkPrompt,
@@ -90,6 +92,66 @@ export class OrchestratorController {
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
     this._verifyHintCache = new Map()
+    this.artifactIsolation = new ArtifactIsolationManager()
+    this.contractRuntime = new ContractRuntime(this)
+  }
+
+  prepareBashExecutionIsolation(exec, ctx) {
+    const agent = exec?.agent || null
+    const agentId = agent?.id || ''
+    const parentId = agent ? this.resolveParentSessionId(agent) : null
+    const rootSessionId = parentId || agentId
+    if (!rootSessionId) {
+      return { isolated: false, reason: 'no_session', workspaceRoot: '', requested: { coverage: false, cache: false, any: false }, targetNormSet: new Set() }
+    }
+    const effective = this.store.getEffective(rootSessionId)
+    if (!effective?.enabled) {
+      return { isolated: false, reason: 'orchestrator_disabled', workspaceRoot: '', requested: { coverage: false, cache: false, any: false }, targetNormSet: new Set() }
+    }
+    if ((effective.contractMode || 'off') !== 'on') {
+      return { isolated: false, reason: 'contract_mode_inactive', workspaceRoot: '', requested: { coverage: false, cache: false, any: false }, targetNormSet: new Set() }
+    }
+    const rt = this.runtime.get(rootSessionId) || null
+    const rootAgent = this._agents.get(rootSessionId) || agent
+    const workspaceRoot = rt?.workspaceRoot || rootAgent?.cwd || agent?.cwd || ''
+    const rawWorkdir = exec?.arguments?.workdir || exec?.arguments?.cwd || exec?.arguments?.workingDirectory || ''
+    const effectiveWorkdir = rawWorkdir
+      ? resolve(workspaceRoot || '.', String(rawWorkdir).trim())
+      : workspaceRoot
+    const requested = detectRequestedArtifacts({
+      userText: rt?.lastUserText || '',
+      summary: rt?.contract?.summary || '',
+      plan: rt?.contract?.plan || '',
+      writeTargets: rt?.contract?.writeTargets || [],
+      items: rt?.contract?.items || [],
+    })
+    const targetNormSet = new Set(
+      (rt?.contract?.writeTargets || [])
+        .map((t) => normalizeFilePath(t, workspaceRoot))
+        .filter(Boolean),
+    )
+    let sandboxMode = null
+    try {
+      sandboxMode = ctx?.sandboxPolicy?.resolve?.(exec)?.mode || null
+    } catch {
+      sandboxMode = null
+    }
+    const isRemoteHost = exec?.host !== undefined && exec?.host !== null
+    const plan = this.artifactIsolation.prepareBashIsolation({
+      sessionId: rootSessionId,
+      command: exec?.arguments?.command,
+      workdir: effectiveWorkdir,
+      workspaceRoot,
+      requested,
+      sandboxMode,
+      isRemoteHost,
+    })
+    return {
+      ...plan,
+      workspaceRoot: effectiveWorkdir || workspaceRoot,
+      requested,
+      targetNormSet,
+    }
   }
 
   _recordObservation(sessionId, effective, event) {
@@ -223,39 +285,10 @@ export class OrchestratorController {
         inspectedDirsInTurn: new Set(),
         lastOwnerDecision: null,
         lastUserText: '',
-        contract: null,
-        contractTracker: null,
-        contractBaselineDigests: {},
-        contractLastVerifiedDigests: null,
-        contractSubmitRetries: 0,
-        contractWave: 0,
-        contractStepsWithoutProgress: 0,
-        contractSpinNudgedAt: 0,
-        contractSpinEscalated: false,
-        contractSpinStepSettled: null,
-        contractStepHadProgress: false,
-        contractPendingSpinAction: null,
-        contractPendingSpinAdjudicate: null,
-        contractSpinPauseRequired: false,
-        contractLongCheckStartedAt: null,
-        contractSeenReadDigests: new Map(),
-        contractSeenFailedChecks: new Map(),
-        contractPendingWriteCalls: new Map(),
-        contractPendingExecReadCalls: new Map(),
-        contractAdjudicationDone: false,
-        contractLatestReview: null,
-        contractMissingCreds: false,
-        contractPermissionDenied: false,
-        contractTransientInfraError: false,
-        contractCancelled: false,
-        contractApprovalInvalid: false,
-        contractUserRequestedReview: false,
-        contractQuotas: { ...DEFAULT_CONTRACT_QUOTAS },
-        contractDedupedFailures: [],
-        contractPendingActionId: null,
-        contractPendingAction: null,
-        contractCheckCallMap: new Map(),
-        contractCallOwners: new Map(),
+        // Session-local, survives phase resets. Only a new user task or a
+        // durably confirmed replacement plan can end a planning refusal.
+        checkPlanGate: null,
+        ...createContractRuntimeFields(),
         // Monotonic per-session user-turn counter. An approval obtained before a
         // new user turn must not be applied afterwards.
         userTurnSeq: 0,
@@ -358,39 +391,7 @@ export class OrchestratorController {
     rt.pendingReadsInTurn?.clear()
     rt.inspectedDirsInTurn?.clear()
     rt.lastOwnerDecision = null
-    rt.contract = null
-    rt.contractTracker = null
-    rt.contractBaselineDigests = {}
-    rt.contractLastVerifiedDigests = null
-    rt.contractSubmitRetries = 0
-    rt.contractWave = 0
-    rt.contractStepsWithoutProgress = 0
-    rt.contractSpinNudgedAt = 0
-    rt.contractSpinEscalated = false
-    rt.contractSpinStepSettled = null
-    rt.contractStepHadProgress = false
-    rt.contractPendingSpinAction = null
-    rt.contractPendingSpinAdjudicate = null
-    rt.contractSpinPauseRequired = false
-    rt.contractLongCheckStartedAt = null
-    rt.contractSeenReadDigests?.clear()
-    rt.contractSeenFailedChecks?.clear()
-    rt.contractPendingWriteCalls?.clear()
-    rt.contractPendingExecReadCalls?.clear()
-    rt.contractAdjudicationDone = false
-    rt.contractLatestReview = null
-    rt.contractMissingCreds = false
-    rt.contractPermissionDenied = false
-    rt.contractTransientInfraError = false
-    rt.contractCancelled = false
-    rt.contractApprovalInvalid = false
-    rt.contractUserRequestedReview = false
-    rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
-    rt.contractDedupedFailures = []
-    rt.contractPendingActionId = null
-    rt.contractPendingAction = null
-    rt.contractCheckCallMap?.clear()
-    rt.contractCallOwners?.clear()
+    resetContractRuntimeFields(rt)
     this._resetDirectRuntime(rt)
   }
 
@@ -647,6 +648,7 @@ export class OrchestratorController {
   reconcileColdRestart() {
     let reconciled = 0
     const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    const unconfirmedWorkerSessions = new Set()
     for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
       if (!state) continue
       const ledger = this.contracts?.loadSessionSync?.(sessionId)
@@ -671,10 +673,21 @@ export class OrchestratorController {
         }
       }
 
-      if (Array.isArray(state.activeWorkers) && state.activeWorkers.length > 0) {
+      const prevActive = Array.isArray(state.activeWorkers) ? state.activeWorkers : []
+      const prevUnconfirmed = Array.isArray(state.unconfirmedColdRestartWorkers) ? state.unconfirmedColdRestartWorkers : []
+      const workersToCheck = []
+      const seenWorkerIds = new Set()
+      for (const pw of [...prevActive, ...prevUnconfirmed]) {
+        if (!pw?.workerId || seenWorkerIds.has(pw.workerId)) continue
+        seenWorkerIds.add(pw.workerId)
+        workersToCheck.push(pw)
+      }
+      if (workersToCheck.length > 0) {
         const remainingActive = []
-        for (const pw of state.activeWorkers) {
+        const nextUnconfirmed = []
+        for (const pw of workersToCheck) {
           let hostStatus = null
+          let queryThrew = false
           try {
             if (subagents && typeof subagents.getStatus === 'function') {
               hostStatus = subagents.getStatus(pw.workerId)
@@ -684,8 +697,27 @@ export class OrchestratorController {
             }
           } catch {
             hostStatus = null
+            queryThrew = true
           }
           const isAlive = Boolean(hostStatus && (hostStatus.status === 'running' || hostStatus.running === true || hostStatus.active === true))
+          const isConfirmedStopped = Boolean(
+            !queryThrew
+            && hostStatus
+            && !isAlive
+            && hostStatus.status !== 'unknown'
+            && (hostStatus.status === 'stopped'
+              || hostStatus.status === 'completed'
+              || hostStatus.status === 'failed'
+              || hostStatus.status === 'cancelled'
+              || hostStatus.status === 'exited'
+              || hostStatus.status === 'interrupted'
+              || hostStatus.running === false
+              || hostStatus.active === false),
+          )
+          if (!isAlive && !isConfirmedStopped) {
+            unconfirmedWorkerSessions.add(sessionId)
+            nextUnconfirmed.push(pw)
+          }
           if (isAlive) {
             this.workers.restorePersisted(sessionId, pw, 'running')
             remainingActive.push(pw)
@@ -695,7 +727,7 @@ export class OrchestratorController {
               toModel: '(planner)',
               summary: `Reattached running Worker ${pw.workerId.slice(0, 12)}: ${pw.summary || 'isolated task'}`,
             })
-          } else {
+          } else if (prevActive.some((a) => a?.workerId === pw.workerId)) {
             this.workers.restorePersisted(sessionId, pw, 'interrupted_restart')
             this.store.pushHistory(sessionId, {
               type: 'cold_restart',
@@ -707,6 +739,7 @@ export class OrchestratorController {
           reconciled += 1
         }
         state.activeWorkers = remainingActive
+        state.unconfirmedColdRestartWorkers = nextUnconfirmed
         state.updatedAt = Date.now()
       }
 
@@ -733,6 +766,23 @@ export class OrchestratorController {
       })
       this.clearRuntime(sessionId)
       reconciled += 1
+    }
+    for (const [sessionId] of Object.entries(this.store.data.sessions || {})) {
+      const ledger = this.contracts?.loadSessionSync?.(sessionId)
+      if (ledger && (ledger.pendingActionId || ledger.workStatus === 'paused' || ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
+        const rt = this._runtimeFor(sessionId)
+        rt.coldRestartPendingInfo = {
+          taskId: ledger.taskId || null,
+          generation: Number(ledger.generation || 1),
+          actionId: ledger.pendingActionId || null,
+          verificationStatus: ledger.verificationStatus || 'unverified',
+          pendingCheckIds: (Array.isArray(ledger.checks) ? ledger.checks : [])
+            .filter((c) => c && c.when !== 'before' && c.status !== 'passed')
+            .map((c) => c.id),
+          unconfirmedWorkerStop: unconfirmedWorkerSessions.has(sessionId),
+          noticePending: true,
+        }
+      }
     }
     if (reconciled > 0) this.store.scheduleSave()
     return reconciled
@@ -1102,6 +1152,10 @@ export class OrchestratorController {
     }
     const existingState = this.store.getSession(agent.id)
     const isExecutorResume = Boolean(existingState?.phase === 'executing' && turnRt.awaitingExecutorResume)
+    if (!isExecutorResume && turnRt.checkPlanGate) {
+      turnRt.checkPlanGate = null
+      if (!capturedUserText) turnRt.lastUserText = ''
+    }
     if (capturedUserText) {
       if (isExecutorResume) {
         if (capturedUserReview) {
@@ -1157,42 +1211,7 @@ export class OrchestratorController {
     const prevExecutorRoute = rt.activeExecutorRoute || effective.executor
     let interruptSnapshot = null
     if (wasExecuting || wasReviewing || wasSelfExecuting) {
-      const prevSummary = rt.contractTracker ? rt.contractTracker.summarize() : null
-      const prevChecks = rt.contractTracker
-        ? [...rt.contractTracker.checks.values()].map((c) => ({
-            id: c.id,
-            status: c.status,
-            reason: c.reason || null,
-            execCategory: c.execCategory || null,
-          }))
-        : []
-      const modFiles = [...new Set([...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])])]
-      interruptSnapshot = Object.freeze({
-        contract: rt.contract ? {
-          taskId: rt.contract.taskId,
-          generation: rt.contract.generation || 1,
-          contractRev: rt.contract.contractRev,
-          workRev: rt.contract.workRev,
-          owner: rt.contract.owner,
-          summary: rt.contract.summary || state.activePlanSummary || '',
-        } : null,
-        modifiedFiles: modFiles,
-        verification: rt.verifyEvidence ? { ...rt.verifyEvidence } : null,
-        checks: prevChecks,
-        regressionStatus: prevSummary?.regressionStatus || null,
-        pendingActionId: rt.contractPendingActionId || null,
-        inFlightCalls: (prevSummary?.inFlightCount || 0) + (rt.verifyPendingCalls?.size || 0),
-        newUserInput: capturedUserText ? capturedUserText.slice(0, 240) : '',
-      })
-      if (rt.contract && rt.contractTracker && this.contracts) {
-        void this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: prevSummary?.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: ['user_interrupt'],
-          ...(rt.contractPendingActionId ? { pendingActionId: rt.contractPendingActionId } : {}),
-          outcome: 'user_interrupt',
-        }).catch(() => {})
-      }
+      interruptSnapshot = this.contractRuntime.captureInterruptSnapshot(sessionId, state, rt, capturedUserText)
     }
     this._resetPhaseRuntime(rt)
     if (capturedUserText) {
@@ -1240,84 +1259,12 @@ export class OrchestratorController {
     const rt = this._runtimeFor(sessionId)
 
     if (rt.contractSpinPauseRequired && rt.contract && rt.contractTracker) {
-      rt.contractSpinPauseRequired = false
-      if (!signal?.aborted && !rt.contractCancelled) {
-        const sum = rt.contractTracker.summarize()
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: ['spin_escalated'],
-          outcome: 'pause',
-        })
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        rt.plannerSelfExecuting = false
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-      }
-      return { kind: 'reject', reason: 'contract_spin_paused' }
+      return this.contractRuntime.handlePreStepPause(agent, sessionId, effective, state, rt, signal)
     }
 
     if (state.phase === 'planning') {
       if (rt.contractPendingSpinAdjudicate && rt.contract && rt.contractTracker) {
-        const adjInfo = rt.contractPendingSpinAdjudicate
-        rt.contractPendingSpinAdjudicate = null
-        if (signal?.aborted || rt.contractCancelled || adjInfo.taskId !== rt.contract.taskId || adjInfo.generation !== (rt.contract.generation || 1)) {
-          return { kind: 'reject', reason: 'cancelled' }
-        }
-        const sum = rt.contractTracker.summarize()
-        let pendingActionId = null
-        if (this.contracts) {
-          const actionId = `${rt.contract.taskId}:g${rt.contract.generation}:w${rt.contractWave}:planner_adjudicate:spin${adjInfo.steps}`
-          const beg = await this.contracts.beginAction(sessionId, actionId, 'adjudicate')
-          if (!beg?.ok) {
-            await this._persistContractState(sessionId, rt, {
-              workStatus: 'paused',
-              verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
-              riskIds: ['spin_escalated', beg?.error || 'ledger_begin_failed'],
-              outcome: 'pause',
-            }).catch(() => false)
-            this._finalizeTurn(state, rt)
-            state.phase = 'planning'
-            state.executorStepsSinceReview = 0
-            rt.plannerSelfExecuting = false
-            state.updatedAt = Date.now()
-            this.store.scheduleSave()
-            return { kind: 'reject', reason: 'contract_spin_paused' }
-          }
-          pendingActionId = actionId
-          rt.contractPendingActionId = actionId
-          rt.contractPendingAction = {
-            actionId,
-            action: 'planner_adjudicate',
-            evidenceIds: [],
-            wave: rt.contractWave,
-            observedCheckIds: new Set(),
-            observedMatchingResult: false,
-          }
-          if (beg.record?.remainingActions) {
-            rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...beg.record.remainingActions }
-          }
-        } else {
-          rt.contractQuotas.adjudicate = Math.max(0, (rt.contractQuotas.adjudicate ?? 1) - 1)
-        }
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'waiting',
-          verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: ['spin_escalated'],
-          ...(pendingActionId ? { pendingActionId } : {}),
-        })
-        rt.contractAdjudicationDone = true
-        rt.hadContractLocalFixInTurn = true
-        rt.contractStepsWithoutProgress = 0
-        rt.contractSpinNudgedAt = 0
-        rt.contractSpinEscalated = false
-        const spinNotice = this._freezeContractNotice(
-          `[orchestrator: contract adjudicate] Escalated after ${adjInfo.steps} consecutive steps without verified progress (spin_escalated). Review workspace state and re-submit a revised plan or conclude.`,
-        )
-        return { ...decision, messages: [...decision.messages, spinNotice] }
+        return this.contractRuntime.handlePreStepAdjudicate(sessionId, state, rt, decision, signal)
       }
       if (rt.pendingReview !== null) {
         const review = rt.pendingReview
@@ -1354,12 +1301,8 @@ export class OrchestratorController {
       if (rt.plannerSelfExecuting) {
         rt.plannerSelfSteps += 1
         const selfMessages = []
-        if (rt.contractPendingSpinAction === 'nudge' && !signal?.aborted && !rt.contractCancelled) {
-          rt.contractPendingSpinAction = null
-          selfMessages.push(this._freezeContractNotice(
-            `[orchestrator: contract anti-spin] ${rt.contractStepsWithoutProgress} consecutive steps without verified progress. Avoid repeating unchanged reads or failed calls; make a concrete edit, run bound check(s), or conclude.`,
-          ))
-        }
+        const selfNudge = this.contractRuntime.consumeSpinNudge(rt, signal)
+        if (selfNudge) selfMessages.push(selfNudge)
         const overFiles = this.plannerSelfMaxFiles > 0 && rt.plannerSelfModifiedFiles.size > this.plannerSelfMaxFiles
         const overSteps = this.plannerSelfMaxSteps > 0 && rt.plannerSelfSteps > this.plannerSelfMaxSteps
         if (!rt.plannerSelfScopeWarned && (overFiles || overSteps)) {
@@ -1412,6 +1355,11 @@ export class OrchestratorController {
           executor: formatRoute(effective.executor),
         })
         return { ...decision, messages: [...decision.messages, msg] }
+      }
+      if ((effective.contractMode || 'off') === 'on' && rt.coldRestartPendingInfo?.noticePending && !signal?.aborted) {
+        rt.coldRestartPendingInfo.noticePending = false
+        const crMsg = this.contractRuntime.buildColdRestartNotice(rt.coldRestartPendingInfo)
+        return { ...decision, messages: [...decision.messages, crMsg] }
       }
       return decision
     }
@@ -1499,11 +1447,9 @@ export class OrchestratorController {
         thrashEdits: inlineEff.hottestFile.edits,
       }))
     }
-    if (rt.contractPendingSpinAction === 'nudge' && !signal?.aborted && !rt.contractCancelled && this.isContractExecutionActive(sessionId)) {
-      rt.contractPendingSpinAction = null
-      extraMessages.push(this._freezeContractNotice(
-        `[orchestrator: contract anti-spin] ${rt.contractStepsWithoutProgress} consecutive steps without verified progress. Avoid repeating unchanged reads or failed calls; make a concrete edit, run bound check(s), or conclude.`,
-      ))
+    if (this.isContractExecutionActive(sessionId)) {
+      const execNudge = this.contractRuntime.consumeSpinNudge(rt, signal)
+      if (execNudge) extraMessages.push(execNudge)
     }
     if (extraMessages.length > 0) {
       return { ...decision, messages: [...decision.messages, ...extraMessages] }
@@ -1695,6 +1641,9 @@ export class OrchestratorController {
           }
         }
       }
+      if (name === CONTRACT_TOOL && callId) {
+        this.contractRuntime.bindContractToolCall(sessionId, rt, callId)
+      }
       if (name === 'ask_user_question' && (!state || state.phase === 'planning')) {
         rt.askQuestionCallId = callId || null
       } else if ((!state || state.phase === 'planning') && rt.plannerSelfExecuting) {
@@ -1765,32 +1714,7 @@ export class OrchestratorController {
       const state = this.store.getSession(sessionId)
       const reasonKind = event.data?.reason?.kind
       if (reasonKind === 'aborted' || reasonKind === 'cancelled' || reasonKind === 'interrupted') {
-        rt.contractCancelled = true
-        rt.pendingIdleCompact = null
-        rt.scheduledReviewAfterStep = null
-        rt.contractPendingSpinAction = null
-        rt.contractPendingSpinAdjudicate = null
-        rt.contractSpinPauseRequired = false
-        if (rt.contract && rt.contractTracker) {
-          const sum = rt.contractTracker.summarize()
-          void this._persistContractState(sessionId, rt, {
-            workStatus: 'paused',
-            verificationStatus: sum.verifiedCount > 0 ? 'partial' : 'unverified',
-            riskIds: ['cancelled'],
-            ...(rt.contractPendingActionId ? { pendingActionId: rt.contractPendingActionId } : {}),
-            outcome: 'pause',
-          }).catch(() => {})
-          if (state) {
-            this._finalizeTurn(state, rt)
-            state.phase = 'planning'
-            state.executorStepsSinceReview = 0
-            rt.plannerSelfExecuting = false
-            state.updatedAt = Date.now()
-            const liveAgent = this._agents.get(sessionId)
-            if (liveAgent) this._trySelectModel(liveAgent, effective.planner)
-            this.store.scheduleSave()
-          }
-        }
+        this.contractRuntime.handleTurnCancelled(sessionId, effective, state, rt)
         return
       }
       if (event.data?.reason?.kind === 'error') {
@@ -1880,6 +1804,10 @@ export class OrchestratorController {
         }
       }
       const contractTrack = this._trackContractToolResult(rt, callId, event, structured, repairCode, isErr)
+      if (contractTrack?.notExecuted) {
+        rt.verifyPendingCalls.delete(callId)
+        return
+      }
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
         const pending = rt.verifyPendingCalls.get(callId)
@@ -1904,25 +1832,30 @@ export class OrchestratorController {
           }
         } else {
           if (!Array.isArray(ev.matchedSubcommands)) ev.matchedSubcommands = []
-          for (const s of subs) {
-            if (!ev.matchedSubcommands.includes(s)) ev.matchedSubcommands.push(s)
-          }
-          const reqSubs = Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : []
-          const allCovered = reqSubs.length === 0 || reqSubs.every((r) => ev.matchedSubcommands.includes(r))
-          if (allCovered) {
-            const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
-            ev.status = cleanExitZero ? 'passed' : 'unconfirmed'
+          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+          if (!cleanExitZero) {
+            const unconfirmedSet = new Set(subs)
+            ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
+            ev.status = 'unconfirmed'
             ev.callId = null
-            if (ev.status === 'passed') {
+          } else {
+            for (const s of subs) {
+              if (!ev.matchedSubcommands.includes(s)) ev.matchedSubcommands.push(s)
+            }
+            const reqSubs = Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : []
+            const allCovered = reqSubs.length === 0 || reqSubs.every((r) => ev.matchedSubcommands.includes(r))
+            if (allCovered) {
+              ev.status = 'passed'
+              ev.callId = null
               this._recordObservation(sessionId, effective, {
                 kind: 'phase_timing',
                 milestone: 'valid_check_passed',
                 billedInput: rt.lastBilledInput || 0,
               })
+            } else if (rt.verifyPendingCalls.size === 0) {
+              ev.status = 'not-observed'
+              ev.callId = null
             }
-          } else if (rt.verifyPendingCalls.size === 0) {
-            ev.status = 'not-observed'
-            ev.callId = null
           }
         }
       } else if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
@@ -2068,76 +2001,7 @@ export class OrchestratorController {
 
     if (event.type !== 'step/end') return
     if (this.isContractExecutionActive(sessionId) && !rt.contractCancelled) {
-      const stepNum = event.data?.step ?? null
-      if (stepNum === null || rt.contractSpinStepSettled !== stepNum) {
-        rt.contractSpinStepSettled = stepNum
-        const hasPendingChecks = (rt.contractTracker?.pendingCalls?.size || 0) > 0
-        const longCheckElapsed = rt.contractLongCheckStartedAt ? (Date.now() - rt.contractLongCheckStartedAt) : 0
-        const waitingOnLongCheck = hasPendingChecks && longCheckElapsed < this.contractLongCheckPauseMaxMs
-        const prevCount = rt.contractStepsWithoutProgress || 0
-        if (waitingOnLongCheck) {
-          this._recordObservation(sessionId, effective, {
-            kind: 'contract_spin_step',
-            step: stepNum,
-            before: prevCount,
-            after: prevCount,
-            paused: true,
-            pauseReason: 'waiting_on_long_check',
-            taskId: rt.contract?.taskId || null,
-            contractRev: rt.contract?.contractRev || null,
-            workRev: rt.contract?.workRev ?? null,
-          })
-        } else {
-          if (rt.contractStepHadProgress) {
-            rt.contractStepsWithoutProgress = 0
-            rt.contractSpinNudgedAt = 0
-            rt.contractSpinEscalated = false
-            rt.contractPendingSpinAction = null
-            rt.contractSpinPauseRequired = false
-          } else {
-            rt.contractStepsWithoutProgress = prevCount + 1
-            const spin = evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress, waitingOnLongCheck: false })
-            if (spin.state === 'nudge' && rt.contractSpinNudgedAt === 0) {
-              rt.contractSpinNudgedAt = rt.contractStepsWithoutProgress
-              rt.contractPendingSpinAction = 'nudge'
-            } else if (spin.state === 'escalate') {
-              rt.contractSpinEscalated = true
-              const canAdj = !hasPendingChecks
-                && !rt.contractPendingActionId
-                && (rt.contractQuotas?.adjudicate ?? 0) > 0
-                && validateRouteAvailable(this.llm, effective.planner).ok
-              const liveAgent = this._agents.get(sessionId)
-              if (canAdj && (!liveAgent || this._trySelectModel(liveAgent, effective.planner).ok)) {
-                const st = this.store.ensureSession(sessionId)
-                st.phase = 'planning'
-                st.executorStepsSinceReview = 0
-                st.updatedAt = Date.now()
-                rt.plannerSelfExecuting = false
-                rt.contractPendingSpinAdjudicate = {
-                  steps: rt.contractStepsWithoutProgress,
-                  taskId: rt.contract?.taskId || null,
-                  generation: rt.contract?.generation || 1,
-                }
-                this.store.scheduleSave()
-              } else {
-                rt.contractSpinPauseRequired = true
-              }
-            }
-          }
-          rt.contractStepHadProgress = false
-          this._recordObservation(sessionId, effective, {
-            kind: 'contract_spin_step',
-            step: stepNum,
-            before: prevCount,
-            after: rt.contractStepsWithoutProgress,
-            paused: false,
-            spinState: evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress }).state,
-            taskId: rt.contract?.taskId || null,
-            contractRev: rt.contract?.contractRev || null,
-            workRev: rt.contract?.workRev ?? null,
-          })
-        }
-      }
+      this.contractRuntime.onStepEnd(sessionId, effective, rt, event.data?.step ?? null)
     }
     if (rt.scheduledReviewAfterStep !== event.data?.step) return
 
@@ -2330,10 +2194,14 @@ export class OrchestratorController {
     rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
     rt.contract = null
+    rt.checkDispatch = null
     rt.contractTracker = null
     rt.contractLastVerifiedDigests = null
     rt.contractPendingActionId = null
     rt.contractPendingAction = null
+    rt.contractWriteLocked = false
+    rt.contractEscalation = null
+    rt.contractAwaitingReview = false
     rt.contractCheckCallMap?.clear()
     rt.contractCallOwners?.clear()
   }
@@ -2859,6 +2727,20 @@ export class OrchestratorController {
     }
     const sessionId = agent.id
     const effective = this.store.getEffective(sessionId)
+    const rt = this.runtime.get(sessionId)
+    const contract = rt?.contract
+    const gate = rt?.checkPlanGate
+    if (gate && effective.enabled && effective.contractMode === 'on' && effective.executionMode === 'auto' &&
+        SHELL_TOOLS.has(execution.name) && (!gate.plan || gate.plan !== contract?.executionPlan)) {
+      return { reason: 'No test command authorized. Stop and obtain a confirmed, bound test plan before using the shell.',
+        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } }
+    }
+    if (contract?.awaitingCheckPlan && SHELL_TOOLS.has(execution.name)) {
+      return { reason: 'No test command authorized. Bind the final check plan before running the shell.',
+        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } }
+    }
+    const planned = contract?.executionPlan && SHELL_TOOLS.has(execution.name)
+    if (planned && !this.isReady(effective)) return { reason: 'Execution plan is no longer active; re-plan.' }
     if (!this.isReady(effective)) {
       return isContractTool
         ? { reason: `Tool "${CONTRACT_TOOL}" is only available when Orchestrator is enabled and configured.` }
@@ -2868,7 +2750,9 @@ export class OrchestratorController {
       return { reason: `Tool "${CONTRACT_TOOL}" is only available when contractMode is "on" on an eligible active session.` }
     }
     const state = this.store.ensureSession(sessionId)
-    const rt = this.runtime.get(sessionId)
+    if (isContractTool && execution?.callId && rt) {
+      this.contractRuntime.bindContractToolCall(sessionId, rt, execution.callId)
+    }
     if (state.phase === 'executing' && ['spawn_agent', 'agent', 'invoke_subagent'].includes(execution.name) && rt) {
       rt.spawnedSubagentInExec = true
     }
@@ -2890,11 +2774,12 @@ export class OrchestratorController {
         }
       }
     }
-    return checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
+    const denial = checkToolGuard(execution.name, state, effective, activeReviewKind, toolArgs, toolMeta, {
       plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting),
       verifyCommand: rt?.verifyEvidence?.command || '',
       contractActive: this.isContractPathActive(sessionId),
       contractExecutionActive: this.isContractExecutionActive(sessionId),
+      contractWriteLocked: Boolean(rt?.contractWriteLocked),
       contractBeforeChecksPending,
       contractBeforeCheckAllowed,
       activeWorkerCount,
@@ -2907,39 +2792,24 @@ export class OrchestratorController {
         })
       },
     })
+    if (denial || !planned) return denial
+    return this.contractRuntime.guardPlannedCheck(execution, rt, effective)
   }
 
   isContractPathActive(sessionId) {
-    const effective = this.store.getEffective(sessionId)
-    if ((effective?.contractMode || 'off') !== 'on') return false
-    if (!this.isReady(effective)) return false
-    if ((effective?.executionMode || 'auto') !== 'auto') return false
-    const state = this.store.getSession(sessionId)
-    if (state?.phase === 'direct') return false
-    const rt = this.runtime.get(sessionId)
-    if (rt?.contractTracker) return true
-    const elig = evaluateContractEligibility({
-      effective,
-      state,
-      rt,
-      hostCapabilities: this.getHostCapabilities(),
-      activeWorkerCount: this.workers.countRunning(sessionId),
-      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
-    })
-    return elig.eligible
+    return this.contractRuntime.isContractPathActive(sessionId)
   }
 
   isContractExecutionActive(sessionId) {
-    const rt = this.runtime.get(sessionId)
-    if (!rt?.contract || !rt?.contractTracker) return false
-    const state = this.store.getSession(sessionId)
-    if (!state) return false
-    if (rt.contract.owner === 'self') return Boolean(rt.plannerSelfExecuting && state.phase === 'planning')
-    return state.phase === 'executing'
+    return this.contractRuntime.isContractExecutionActive(sessionId)
   }
 
   getAdmittedOrchestratorTools(agent) {
     return [CONTRACT_TOOL, HANDOFF_TOOL, HANDBACK_TOOL].filter((name) => this.isToolAdmitted(name, agent))
+  }
+
+  getContractToolRole(agent) {
+    return this.contractRuntime.getContractToolRole(agent)
   }
 
   isToolAdmitted(toolName, agent) {
@@ -2957,1444 +2827,43 @@ export class OrchestratorController {
   }
 
   _freezeContractNotice(text, summary = '') {
-    const cleanSummary = String(summary || text || 'Orchestrator contract notice').trim().slice(0, 140)
-    return Object.freeze({
-      id: randomUUID(),
-      role: 'user',
-      content: Object.freeze([Object.freeze({ type: 'text', text })]),
-      source: Object.freeze({ kind: 'dsh-orchestrator', form: 'notice', summary: cleanSummary }),
-    })
+    return this.contractRuntime.freezeContractNotice(text, summary)
   }
 
   _syncReadDigests(workspaceRoot, relPaths = []) {
-    if (!workspaceRoot || !existsSync(workspaceRoot)) return {}
-    const out = {}
-    for (const fp of relPaths) {
-      const s = String(fp || '').trim().replace(/\\/g, '/')
-      if (!s || isSensitivePath(s) || s.includes('..')) continue
-      try {
-        const abs = join(workspaceRoot, s)
-        out[s] = existsSync(abs) ? createHash('sha256').update(readFileSync(abs)).digest('hex') : 'ENOENT'
-      } catch {
-        // leave uncaptured; async computeSafeInputDigests handles unconfirmed
-      }
-    }
-    return out
+    return this.contractRuntime.syncReadDigests(workspaceRoot, relPaths)
   }
 
   _trackContractToolCall(sessionId, rt, callId, name, rawArgs) {
-    if (!rt?.contractTracker || !rt?.contract) return
-    if (callId) {
-      if (!rt.contractCallOwners) rt.contractCallOwners = new Map()
-      rt.contractCallOwners.set(callId, {
-        taskId: rt.contract.taskId,
-        generation: rt.contract.generation || 1,
-      })
-    }
-    const tracker = rt.contractTracker
-    const cmd = SHELL_TOOLS.has(name) ? extractShellCommand(rawArgs) : null
-    if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string') {
-      const parsedArgs = typeof rawArgs === 'string'
-        ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
-        : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
-      const callWorkdir = typeof (parsedArgs?.workdir || parsedArgs?.cwd || parsedArgs?.workingDirectory) === 'string'
-        ? String(parsedArgs.workdir || parsedArgs.cwd || parsedArgs.workingDirectory).trim()
-        : ''
-      const matched = []
-      let pipedDisplay = false
-      const beforePending = tracker.hasPendingBeforeChecks()
-      for (const chk of tracker.checks.values()) {
-        if (!chk.command) continue
-        if (chk.when === 'before' && chk.status === EVIDENCE_STATUS.PASSED) continue
-        if (chk.when === 'after' && beforePending) continue
-        if (chk.cwd && callWorkdir) {
-          const expectedDir = resolve(rt.workspaceRoot || '.', chk.cwd)
-          const actualDir = resolve(rt.workspaceRoot || '.', callWorkdir)
-          if (actualDir !== expectedDir) continue
-        }
-        const vm = matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command))
-        if (vm.matched) {
-          matched.push({ checkId: chk.id, matchedSubs: vm.matchedSubs || [] })
-          if (vm.pipedDisplay) pipedDisplay = true
-          tracker.recordCallStart({
-            sessionId,
-            generation: rt.contract.generation,
-            wave: rt.contractWave || 0,
-            callId,
-            checkId: chk.id,
-            workRev: rt.contract.workRev,
-          })
-        }
-      }
-      if (tracker.regression?.command && !beforePending) {
-        const vm = matchVerifyCommand(cmd, tracker.regression.command, extractVerifySubcommands(tracker.regression.command))
-        if (vm.matched) {
-          matched.push({ checkId: '__repo_regression__', matchedSubs: vm.matchedSubs || [] })
-          if (vm.pipedDisplay) pipedDisplay = true
-          tracker.recordCallStart({
-            sessionId,
-            generation: rt.contract.generation,
-            wave: rt.contractWave || 0,
-            callId,
-            checkId: '__repo_regression__',
-            workRev: rt.contract.workRev,
-          })
-        }
-      }
-      if (matched.length > 0) {
-        if (!rt.contractLongCheckStartedAt) rt.contractLongCheckStartedAt = Date.now()
-        rt.contractCheckCallMap.set(callId, {
-          matched,
-          pipedDisplay,
-          workRev: rt.contract.workRev,
-          wave: rt.contractWave || 0,
-          taskId: rt.contract.taskId,
-          generation: rt.contract.generation || 1,
-        })
-        return
-      }
-    }
-    const isMut = MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)
-    if (isMut) {
-      rt.contract.workRev += 1
-      tracker.invalidateAfterChecks('owner_write')
-      rt.contractLastVerifiedDigests = null
-      const modPaths = extractModifiedFilePaths(name, rawArgs).map((fp) => normalizeFilePath(fp, rt.workspaceRoot)).filter(Boolean)
-      for (const np of modPaths) rt.readFilesInTurn.delete(np)
-      if (callId) {
-        if (rt.contractPendingWriteCalls.size >= 200) {
-          const oldest = rt.contractPendingWriteCalls.keys().next().value
-          if (oldest) rt.contractPendingWriteCalls.delete(oldest)
-        }
-        rt.contractPendingWriteCalls.set(callId, {
-          paths: modPaths,
-          preDigests: rt.workspaceRoot && modPaths.length > 0 ? this._syncReadDigests(rt.workspaceRoot, modPaths) : null,
-          taskId: rt.contract.taskId,
-          generation: rt.contract.generation || 1,
-        })
-      }
-      for (const it of tracker.items.values()) {
-        if (it.deliverAt && modPaths.includes(it.deliverAt)) {
-          it.deliverAtSatisfied = true
-        }
-      }
-    } else if (callId && /^(?:read|view|get)/i.test(name)) {
-      const parsedRead = typeof rawArgs === 'string'
-        ? (() => { try { return JSON.parse(rawArgs) } catch { return null } })()
-        : (rawArgs && typeof rawArgs === 'object' ? rawArgs : null)
-      const fp = parsedRead?.file_path || parsedRead?.filePath || parsedRead?.path || parsedRead?.TargetFile || parsedRead?.AbsolutePath || ''
-      const norm = typeof fp === 'string' && fp.trim() ? normalizeFilePath(fp.trim(), rt.workspaceRoot) : ''
-      if (norm) {
-        if (rt.contractPendingExecReadCalls.size >= 200) {
-          const oldest = rt.contractPendingExecReadCalls.keys().next().value
-          if (oldest) rt.contractPendingExecReadCalls.delete(oldest)
-        }
-        rt.contractPendingExecReadCalls.set(callId, {
-          path: norm,
-          taskId: rt.contract.taskId,
-          generation: rt.contract.generation || 1,
-        })
-      }
-    }
+    return this.contractRuntime.trackToolCall(sessionId, rt, callId, name, rawArgs)
   }
 
   _trackContractToolResult(rt, callId, event, structured, repairCode, isErr) {
-    if (!rt?.contractTracker || !rt?.contract) return { activeContract: false, belongsToActiveTask: true }
-    const ownerEntry = callId ? rt.contractCallOwners?.get(callId) : null
-    const mapped = callId ? rt.contractCheckCallMap.get(callId) : null
-    const pendingWrite = callId ? rt.contractPendingWriteCalls.get(callId) : null
-    const pendingExecRead = callId ? rt.contractPendingExecReadCalls.get(callId) : null
-    if (callId) {
-      rt.contractCallOwners?.delete(callId)
-      rt.contractCheckCallMap.delete(callId)
-      rt.contractPendingWriteCalls.delete(callId)
-      rt.contractPendingExecReadCalls.delete(callId)
-    }
-    const activeTaskId = rt.contract.taskId
-    const activeGen = Number(rt.contract.generation || 1)
-    const belongsToActiveTask = Boolean(
-      (ownerEntry && ownerEntry.taskId === activeTaskId && Number(ownerEntry.generation || 1) === activeGen)
-      || (mapped && (!mapped.taskId || (mapped.taskId === activeTaskId && Number(mapped.generation || 1) === activeGen))),
-    )
-    if (!belongsToActiveTask) return { activeContract: true, belongsToActiveTask: false }
-
-    const tracker = rt.contractTracker
-    const eventErrMsg = String(
-      event?.data?.error?.message
-      || (typeof event?.data?.error === 'string' ? event.data.error : '')
-      || '',
-    )
-    const eventText = String(event?.data?.message?.content?.[0]?.text || '')
-    const hasExplicitCheckEnvBlock = Boolean(
-      mapped
-      && (structured?.envBlocked
-        || structured?.sandboxDenied
-        || ((!structured || typeof structured.exitCode !== 'number')
-          && (isErr || event?.data?.isError || Boolean(event?.data?.error))
-          && (event?.data?.error?.code === 'SANDBOX_UNAVAILABLE'
-            || event?.data?.error?.code === 'SANDBOX_DENIED'
-            || event?.data?.error?.code === 'SPAWN_FAILED'
-            || /\b(?:no sandbox backend is usable|sandbox-exec:\s*sandbox_apply|sandbox-local:)\b/i.test(`${eventErrMsg}\n${eventText}`)))),
-    )
-
-    if (!mapped && structured?.sandboxDenied) {
-      rt.contractPermissionDenied = true
-    }
-    const rawMsg = String(
-      event?.data?.error?.message
-      || event?.data?.error
-      || event?.data?.message?.content?.[0]?.text
-      || event?.data?.result?.error
-      || `${structured?.stdout || ''}\n${structured?.stderr || ''}\n${structured?.contentText || ''}`,
-    )
-    if (isErr || repairCode) {
-      if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
-        rt.contractMissingCreds = true
-      } else if (!hasExplicitCheckEnvBlock && /\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
-        rt.contractPermissionDenied = true
-      } else if (/\b(?:429|rate limit|etimedout|econnreset|503)\b/i.test(rawMsg)) {
-        rt.contractTransientInfraError = true
-      }
-    }
-
-    if (pendingWrite && !isErr && !repairCode && !structured?.isError && !structured?.sandboxDenied && !structured?.envBlocked) {
-      if (rt.workspaceRoot && pendingWrite.paths.length > 0 && pendingWrite.preDigests) {
-        const postDigests = this._syncReadDigests(rt.workspaceRoot, pendingWrite.paths)
-        if (!digestsEqual(pendingWrite.preDigests, postDigests)) {
-          rt.contractStepHadProgress = true
-        }
-      } else {
-        rt.contractStepHadProgress = true
-      }
-    }
-    if (pendingExecRead && !isErr && !repairCode && !structured?.isError && !structured?.sandboxDenied && !structured?.envBlocked) {
-      const diskDigest = rt.workspaceRoot ? this._syncReadDigests(rt.workspaceRoot, [pendingExecRead.path])[pendingExecRead.path] : null
-      const contentBasis = diskDigest || eventText || structured?.contentText || structured?.stdout || ''
-      const readDigest = createHash('sha256').update(String(contentBasis)).digest('hex')
-      if (rt.contractSeenReadDigests.get(pendingExecRead.path) !== readDigest) {
-        rt.contractSeenReadDigests.set(pendingExecRead.path, readDigest)
-        rt.contractStepHadProgress = true
-      }
-    }
-
-    if (!mapped) return { activeContract: true, belongsToActiveTask: true }
-    const evOut = event?.data?.output?.stdout
-    const stdoutText = structured
-      ? (structured.missingOutput ? '' : (structured.stdout || ''))
-      : (typeof evOut === 'string' ? evOut : (typeof evOut?.text === 'string' ? evOut.text : ''))
-    const combinedIsError = Boolean(isErr || structured?.isError || event?.data?.isError)
-    const resultPayload = {
-      isError: combinedIsError,
-      error: event?.data?.error || null,
-      output: structured
-        ? {
-            ...structured,
-            stdout: stdoutText,
-            isError: combinedIsError,
-            ...(hasExplicitCheckEnvBlock ? { envBlocked: true } : {}),
-          }
-        : {
-            exitCode: isErr ? 1 : null,
-            stdout: stdoutText,
-            isError: combinedIsError,
-            ...(hasExplicitCheckEnvBlock ? { envBlocked: true, execCategory: 'env_sandbox_unavailable' } : {}),
-          },
-    }
-    const artifactDigest = event?.data?.artifactDigest || structured?.artifactDigest || null
-    const outputDigest = structured
-      ? (structured.missingOutput ? null : (structured.outputDigest || null))
-      : (stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null)
-    let anyPassed = false
-    for (const entry of (mapped.matched || [])) {
-      const res = tracker.recordCallResult({
-        sessionId: rt.contract.sessionId || event?.sessionId || '',
-        generation: rt.contract.generation,
-        wave: rt.contractWave || 0,
-        callId,
-        checkId: entry.checkId,
-        matchedSubs: entry.matchedSubs,
-        result: resultPayload,
-        pipedDisplay: mapped.pipedDisplay,
-        currentWorkRev: rt.contract.workRev,
-        repairCode,
-        artifactDigest,
-        outputDigest,
-        cwd: structured?.cwd || null,
-        workspaceRoot: rt.workspaceRoot || '',
-      })
-      if (res && !res.ignored) {
-        const eff = this.store.getEffective(rt.contract.sessionId || event?.sessionId || '')
-        this._recordObservation(rt.contract.sessionId || event?.sessionId || '', eff, {
-          kind: 'contract_check_result',
-          checkId: entry.checkId,
-          status: res.status || null,
-          reason: res.reason || null,
-          execCategory: res.execCategory || null,
-          envBlocked: Boolean(res.envBlocked),
-          exitCode: structured?.exitCode ?? null,
-          taskId: rt.contract.taskId,
-          contractRev: rt.contract.contractRev,
-          workRev: rt.contract.workRev,
-        })
-      }
-      if (
-        res && !res.ignored && !res.stale && !repairCode
-        && (res.status === EVIDENCE_STATUS.PASSED || res.status === EVIDENCE_STATUS.FAILED)
-        && rt.contractPendingAction
-        && mapped.wave === rt.contractPendingAction.wave
-      ) {
-        const targetIds = rt.contractPendingAction.evidenceIds || []
-        if (targetIds.length === 0 || targetIds.includes(entry.checkId)) {
-          if (!rt.contractPendingAction.observedCheckIds) {
-            rt.contractPendingAction.observedCheckIds = new Set()
-          }
-          rt.contractPendingAction.observedCheckIds.add(entry.checkId)
-          if (
-            targetIds.length === 0
-            || res.status === EVIDENCE_STATUS.FAILED
-            || targetIds.every((cid) => rt.contractPendingAction.observedCheckIds.has(cid))
-          ) {
-            rt.contractPendingAction.observedMatchingResult = true
-          }
-        }
-      }
-      if (res?.status === EVIDENCE_STATUS.PASSED) {
-        anyPassed = true
-        rt.contractStepHadProgress = true
-      } else if (res?.status === EVIDENCE_STATUS.FAILED && !res.envBlocked) {
-        const failSig = `${rt.contract.workRev}:${res.reason || ''}:${outputDigest || ''}`
-        if (rt.contractSeenFailedChecks.get(entry.checkId) !== failSig) {
-          rt.contractSeenFailedChecks.set(entry.checkId, failSig)
-          rt.contractStepHadProgress = true
-        }
-      }
-    }
-    if ((tracker.pendingCalls?.size || 0) === 0) {
-      rt.contractLongCheckStartedAt = null
-    }
-    if (anyPassed && rt.workspaceRoot) {
-      rt.contractLastVerifiedDigests = this._syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [])
-    }
-    return { activeContract: true, belongsToActiveTask: true }
+    return this.contractRuntime.trackToolResult(rt, callId, event, structured, repairCode, isErr)
   }
 
-  async _persistContractState(sessionId, rt, extra = {}) {
-    if (!this.contracts || !rt?.contract || !rt?.contractTracker) return true
-    const summary = rt.contractTracker.summarize()
-    return this.contracts.saveSession(sessionId, {
-      taskId: rt.contract.taskId,
-      generation: rt.contract.generation,
-      contractRev: rt.contract.contractRev,
-      workRev: rt.contract.workRev,
-      owner: rt.contract.owner,
-      workStatus: extra.workStatus || 'running',
-      verificationStatus: extra.verificationStatus || (summary.verifiedCount === summary.totalItems ? 'verified' : 'partial'),
-      items: summary.itemStates,
-      checks: [...rt.contractTracker.checks.values()].map((c) => ({ id: c.id, status: c.status, when: c.when, command: c.command })),
-      riskIds: extra.riskIds || [],
-      remainingActions: rt.contractQuotas,
-      dedupedFailures: rt.contractDedupedFailures,
-      ...(extra.pendingActionId !== undefined ? { pendingActionId: extra.pendingActionId } : {}),
-      outcome: extra.outcome || null,
-    })
+  _persistContractState(sessionId, rt, extra = {}) {
+    return this.contractRuntime.persistState(sessionId, rt, extra)
   }
 
-  async _runContractTurnStopping(agent, effective, state, rt, signal = null) {
-    const sessionId = agent.id
-    const tracker = rt.contractTracker
-    const contract = rt.contract
-    if (!tracker || !contract) return false
-    if (signal?.aborted) rt.contractCancelled = true
-
-    // Check external/equal-length tampering if checks passed cleanly and owner did not write since
-    if (!rt.contractCancelled && rt.workspaceRoot && rt.contractLastVerifiedDigests && (contract.writeTargets || []).length > 0) {
-      const current = await computeSafeInputDigests(rt.workspaceRoot, contract.writeTargets)
-      if (signal?.aborted) {
-        rt.contractCancelled = true
-      } else if (!current.ok) {
-        tracker.invalidateAfterChecks('input_unconfirmed')
-      } else if (!digestsEqual(rt.contractLastVerifiedDigests, current.digests)) {
-        tracker.invalidateAfterChecks('external_file_modified')
-        tracker.userEditConflict = true
-      }
-    }
-
-    const summary = tracker.summarize()
-    const ledger = this.contracts ? await this.contracts.readCommitted(sessionId) : null
-    const pendingMeta = rt.contractPendingAction
-    const activePendingId = rt.contractPendingActionId
-      || (ledger && ledger.taskId === contract.taskId && ledger.generation === contract.generation ? ledger.pendingActionId : null)
-    if (activePendingId) {
-      if (summary.inFlightCount > 0) {
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: ['pending_action_in_flight'],
-          pendingActionId: activePendingId,
-          outcome: 'pause',
-        })
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-        return false
-      }
-      const hasMatchingResult = Boolean(
-        pendingMeta
-        && pendingMeta.actionId === activePendingId
-        && pendingMeta.observedMatchingResult === true,
-      )
-      if (!hasMatchingResult) {
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: ['pending_action_unconfirmed'],
-          pendingActionId: activePendingId,
-          outcome: 'pause',
-        })
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-        return false
-      }
-      if (this.contracts) {
-        const settled = await this.contracts.settleAction(sessionId, activePendingId)
-        if (!settled?.ok) {
-          await this._persistContractState(sessionId, rt, {
-            workStatus: 'paused',
-            verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-            riskIds: ['pending_action_settle_failed', settled?.error || 'settle_failed'],
-            pendingActionId: activePendingId,
-            outcome: 'pause',
-          })
-          this._finalizeTurn(state, rt)
-          state.phase = 'planning'
-          state.executorStepsSinceReview = 0
-          state.updatedAt = Date.now()
-          this._trySelectModel(agent, effective.planner)
-          this.store.scheduleSave()
-          return false
-        }
-        rt.contractPendingActionId = null
-        rt.contractPendingAction = null
-        if (settled.record?.remainingActions) {
-          rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...settled.record.remainingActions }
-        }
-        if (Array.isArray(settled.record?.dedupedFailures)) {
-          rt.contractDedupedFailures = [...settled.record.dedupedFailures]
-        }
-      } else {
-        rt.contractPendingActionId = null
-        rt.contractPendingAction = null
-      }
-    }
-
-    if ((effective.contractMode || 'off') !== 'on') {
-      await this._persistContractState(sessionId, rt, {
-        workStatus: 'paused',
-        verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-        riskIds: ['contract_mode_disabled'],
-        outcome: 'pause',
-      })
-      this._finalizeTurn(state, rt)
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
-      state.updatedAt = Date.now()
-      this._trySelectModel(agent, effective.planner)
-      this.store.scheduleSave()
-      return false
-    }
-
-    const modFiles = [...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || [])]
-    const cov = analyzePlanCoverage(contract.writeTargets, modFiles, rt.workspaceRoot)
-    const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
-    const testAudit = detectTouchedTestFiles(modFiles, contract.writeTargets, rt.workspaceRoot)
-    const risksEval = evaluateContractRisks({
-      outOfBounds: oobFiles.length > 0,
-      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
-      userEditConflict: tracker.userEditConflict,
-    })
-    const spin = evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress || 0 })
-
-    const reviewerRoute = effective.reviewer || null
-    const reviewerAvail = reviewerRoute ? validateRouteAvailable(this.llm, reviewerRoute) : { ok: false }
-    const snapshot = {
-      owner: contract.owner,
-      checks: [...tracker.checks.values()],
-      itemStates: summary.itemStates,
-      regressionStatus: summary.regressionStatus,
-      hasRegressionCommand: Boolean(tracker.regression?.command),
-      inFlightCalls: summary.inFlightCount,
-      userEditConflict: tracker.userEditConflict,
-      cancelled: rt.contractCancelled,
-      approvalInvalid: rt.contractApprovalInvalid,
-      permissionDenied: rt.contractPermissionDenied,
-      missingCredentials: rt.contractMissingCreds,
-      envBlocked: (summary.envBlockedCheckIds?.length || 0) > 0 || Boolean(summary.regressionEnvBlocked),
-      regressionEnvBlocked: Boolean(summary.regressionEnvBlocked),
-      transientInfraError: rt.contractTransientInfraError,
-      outOfBounds: oobFiles.length > 0,
-      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
-      unresolvedRisks: risksEval.unresolved,
-      remainingActions: rt.contractQuotas,
-      dedupedFailures: rt.contractDedupedFailures,
-      adjudicationDone: rt.contractAdjudicationDone,
-      spinEscalated: spin.state === 'escalate',
-      latestReview: rt.contractLatestReview,
-      workRev: contract.workRev,
-      contractRev: contract.contractRev,
-      finalReviewPolicy: effective.finalReview,
-      contractReviewHint: contract.reviewHint,
-      userRequestedReview: Boolean(rt.contractUserRequestedReview || contract.userRequestedReview),
-      dedicatedReviewerConfigured: Boolean(reviewerRoute),
-      dedicatedReviewerAvailable: Boolean(reviewerRoute && reviewerAvail.ok),
-      reviewRoundsUsed: rt.reviewRoundsInTurn || 0,
-      existingReviewCap: this.maxFinalReviewRounds,
-    }
-
-    const decision = decide(snapshot)
-    this._recordObservation(sessionId, effective, {
-      kind: 'contract_decision',
-      action: decision.action,
-      actor: decision.actor,
-      reasonCodes: decision.reasonCodes,
-      evidenceIds: decision.evidenceIds,
-    })
-
-    const infraTargetIds = decision.action === 'infra_recover'
-      ? [
-          ...[...tracker.checks.values()]
-            .filter((c) => c.command && c.status !== EVIDENCE_STATUS.PASSED)
-            .map((c) => c.id),
-          ...(tracker.regression?.command && summary.regressionStatus !== EVIDENCE_STATUS.PASSED ? ['__repo_regression__'] : []),
-        ]
-      : []
-    const isExecutionAction = (
-      decision.action === 'executor_supplement_checks'
-      || decision.action === 'executor_local_fix'
-      || decision.action === 'infra_recover'
-    )
-    const isSteerableAction = (
-      decision.action === 'executor_supplement_checks'
-      || decision.action === 'executor_local_fix'
-      || decision.action === 'planner_adjudicate'
-      || (decision.action === 'infra_recover' && infraTargetIds.length > 0)
-    )
-    if (decision.deductKey && (!isSteerableAction || typeof agent.steer !== 'function')) {
-      await this._persistContractState(sessionId, rt, {
-        workStatus: 'paused',
-        verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-        riskIds: [...decision.reasonCodes, 'action_not_dispatchable'],
-        outcome: 'pause',
-      })
-      this._finalizeTurn(state, rt)
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
-      state.updatedAt = Date.now()
-      this._trySelectModel(agent, effective.planner)
-      this.store.scheduleSave()
-      return false
-    }
-    if (decision.deductKey && isExecutionAction) {
-      const execAuth = this._canDispatchContractExecutionAction(agent, effective, state, rt, contract)
-      if (!execAuth.ok) {
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: [...decision.reasonCodes, execAuth.reason],
-          outcome: 'pause',
-        })
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-        return false
-      }
-    }
-
-    const targetEvidenceIds = decision.action === 'infra_recover' ? infraTargetIds : [...(decision.evidenceIds || [])]
-    const preDispatch = {
-      contractRef: rt.contract,
-      taskId: contract.taskId,
-      generation: contract.generation || 1,
-      configGen: rt.configGen || 0,
-      turnSeq: rt.userTurnSeq || 0,
-      remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...rt.contractQuotas },
-      dedupedFailures: [...rt.contractDedupedFailures],
-    }
-    const isDispatchStillValid = () => {
-      if (signal?.aborted) return false
-      if (rt.contract !== preDispatch.contractRef) return false
-      if ((rt.configGen || 0) !== preDispatch.configGen) return false
-      if ((rt.userTurnSeq || 0) !== preDispatch.turnSeq) return false
-      const curEff = this.store.getEffective(sessionId)
-      const curSt = this.store.getSession(sessionId)
-      if (!curSt || !this.isReady(curEff) || (curEff.contractMode || 'off') !== 'on') return false
-      if (isExecutionAction) {
-        return this._canDispatchContractExecutionAction(agent, curEff, curSt, rt, contract).ok
-      }
-      if (decision.action === 'planner_adjudicate') {
-        return curSt.phase === 'executing' || Boolean(rt.plannerSelfExecuting)
-      }
-      return true
-    }
-    const rollbackPreemptedDispatch = async (actionIdToAbort, { reason = 'handback_preempted', preempted = true } = {}) => {
-      if (this.contracts && actionIdToAbort) {
-        const aborted = await this.contracts.abortUnstartedAction(sessionId, {
-          taskId: preDispatch.taskId,
-          generation: preDispatch.generation,
-          actionId: actionIdToAbort,
-          remainingActions: preDispatch.remainingActions,
-          dedupedFailures: preDispatch.dedupedFailures,
-          reason,
-        })
-        if (!aborted?.ok) {
-          const committed = await this.contracts.readCommitted(sessionId).catch(() => this.contracts.getCached(sessionId))
-          if (committed) {
-            rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(committed.remainingActions || {}) }
-            rt.contractDedupedFailures = Array.isArray(committed.dedupedFailures) ? [...committed.dedupedFailures] : []
-            rt.contractPendingActionId = committed.pendingActionId || null
-            if (!committed.pendingActionId || rt.contractPendingAction?.actionId !== committed.pendingActionId) {
-              rt.contractPendingAction = null
-            }
-          }
-          this.store.pushHistory(sessionId, {
-            type: 'contract_abort_failed',
-            summary: `Failed to roll back unstarted contract action ${actionIdToAbort}; run /orchestrator contract reconcile`,
-            reason: aborted?.error || 'abort_failed',
-          })
-          if (!preempted) {
-            this._finalizeTurn(state, rt)
-            state.phase = 'planning'
-            state.executorStepsSinceReview = 0
-            rt.plannerSelfExecuting = false
-            state.updatedAt = Date.now()
-            this._trySelectModel(agent, effective.planner)
-          }
-          this.store.scheduleSave()
-          return false
-        }
-      }
-      if (actionIdToAbort && rt.contractPendingActionId === actionIdToAbort) {
-        rt.contractPendingActionId = null
-        rt.contractPendingAction = null
-      }
-      rt.contractQuotas = { ...preDispatch.remainingActions }
-      rt.contractDedupedFailures = [...preDispatch.dedupedFailures]
-      if (!preempted) {
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        rt.plannerSelfExecuting = false
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-      }
-      return false
-    }
-
-    const commitAndCheckDispatch = async (patch, prevWave = null) => {
-      let persisted = false
-      let persistErr = null
-      try {
-        const saved = await this._persistContractState(sessionId, rt, patch)
-        persisted = saved !== false
-      } catch (err) {
-        persistErr = err
-        persisted = false
-      }
-      const stillValid = isDispatchStillValid()
-      if (!stillValid || !persisted) {
-        if (prevWave !== null) rt.contractWave = prevWave
-        const preempted = !stillValid
-        const reason = preempted
-          ? (persistErr ? 'handback_preempted_after_persist_failed' : 'handback_preempted')
-          : 'dispatch_persist_failed'
-        return {
-          ok: false,
-          result: await rollbackPreemptedDispatch(pendingActionId, { reason, preempted }),
-        }
-      }
-      return { ok: true }
-    }
-
-    let pendingActionId = null
-    if (this.contracts && decision.deductKey) {
-      const actionId = `${contract.taskId}:g${contract.generation}:w${rt.contractWave}:${decision.action}`
-      const beg = await this.contracts.beginAction(sessionId, actionId, decision.deductKey, decision.retryGroupKey)
-      if (!beg.ok) {
-        const cached = this.contracts.getCached(sessionId)
-        if (cached?.remainingActions) {
-          rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...cached.remainingActions }
-        }
-        if (Array.isArray(cached?.dedupedFailures)) {
-          rt.contractDedupedFailures = [...cached.dedupedFailures]
-        }
-        await this._persistContractState(sessionId, rt, {
-          workStatus: 'paused',
-          verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-          riskIds: [...decision.reasonCodes, beg.error || 'ledger_begin_failed'],
-          outcome: 'pause',
-        }).catch(() => false)
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this._trySelectModel(agent, effective.planner)
-        this.store.scheduleSave()
-        return false
-      }
-      if (!isDispatchStillValid()) {
-        return rollbackPreemptedDispatch(actionId, { reason: 'handback_preempted', preempted: true })
-      }
-      if (beg.record?.remainingActions) {
-        rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...beg.record.remainingActions }
-      }
-      if (Array.isArray(beg.record?.dedupedFailures)) {
-        rt.contractDedupedFailures = [...beg.record.dedupedFailures]
-      }
-      rt.contractPendingActionId = actionId
-      rt.contractPendingAction = {
-        actionId,
-        action: decision.action,
-        evidenceIds: targetEvidenceIds,
-        wave: rt.contractWave + 1,
-        observedCheckIds: new Set(),
-        observedMatchingResult: false,
-      }
-      pendingActionId = actionId
-    } else if (decision.deductKey) {
-      if (Object.hasOwn(rt.contractQuotas, decision.deductKey)) {
-        rt.contractQuotas[decision.deductKey] = Math.max(0, rt.contractQuotas[decision.deductKey] - 1)
-      }
-      if (decision.retryGroupKey && !rt.contractDedupedFailures.includes(decision.retryGroupKey)) {
-        rt.contractDedupedFailures.push(decision.retryGroupKey)
-      }
-    }
-
-    if (decision.action === 'infra_recover') {
-      const prevWave = rt.contractWave
-      rt.contractWave += 1
-      const targetChecks = [...tracker.checks.values()].filter((c) => targetEvidenceIds.includes(c.id))
-      if (targetEvidenceIds.includes('__repo_regression__') && tracker.regression) {
-        targetChecks.push(tracker.regression)
-      }
-      const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
-      const committed = await commitAndCheckDispatch(
-        { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) },
-        prevWave,
-      )
-      if (!committed.ok) return committed.result
-      rt.contractTransientInfraError = false
-      agent.steer(this._freezeContractNotice(`[orchestrator: contract infra_recover] Retry check(s) after transient infrastructure error (keep same owner=${contract.owner}):\n${cmdLines}`))
-      return true
-    }
-
-    if (decision.action === 'executor_supplement_checks' || decision.action === 'executor_local_fix') {
-      const prevWave = rt.contractWave
-      rt.contractWave += 1
-      const targetChecks = [...tracker.checks.values()].filter((c) => decision.evidenceIds.includes(c.id))
-      if (decision.evidenceIds.includes('__repo_regression__') && tracker.regression) {
-        targetChecks.push(tracker.regression)
-      }
-      const cmdLines = targetChecks.map((c) => `- ${c.id}: \`${c.command || '(bind first)'}\``).join('\n')
-      const verb = decision.action === 'executor_supplement_checks' ? 'Supplement missing/stale verification check(s)' : 'Fix failing check(s) and re-run'
-      const committed = await commitAndCheckDispatch(
-        { workStatus: 'running', verificationStatus: 'pending', ...(pendingActionId ? { pendingActionId } : {}) },
-        prevWave,
-      )
-      if (!committed.ok) return committed.result
-      if (decision.action === 'executor_local_fix') {
-        rt.hadContractLocalFixInTurn = true
-      }
-      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract ${decision.action}] ${verb} (keep same owner=${contract.owner}, do NOT handback unless blocked):\n${cmdLines}`))
-      return true
-    }
-
-    if (decision.action === 'planner_adjudicate') {
-      const committed = await commitAndCheckDispatch(
-        { workStatus: 'waiting', verificationStatus: 'failed', ...(pendingActionId ? { pendingActionId } : {}) },
-        null,
-      )
-      if (!committed.ok) return committed.result
-      rt.hadContractLocalFixInTurn = true
-      this._trySelectModel(agent, effective.planner)
-      state.phase = 'planning'
-      rt.plannerSelfExecuting = false
-      rt.contractAdjudicationDone = true
-      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract adjudicate] Persistent failure on (${decision.evidenceIds.join(', ')}). Provide a targeted technical ruling and re-submit or instruct the Executor.`))
-      return true
-    }
-
-    if (decision.action === 'final_review') {
-      const useDedicated = Boolean(reviewerRoute && reviewerAvail.ok)
-      const targetRoute = useDedicated ? reviewerRoute : effective.planner
-      this._trySelectModel(agent, targetRoute)
-      state.phase = useDedicated ? 'reviewing' : 'planning'
-      rt.plannerSelfExecuting = false
-      rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
-      await this._persistContractState(sessionId, rt, { workStatus: 'reviewing', verificationStatus: 'pending_review' })
-      agent.steer?.(this._freezeContractNotice(`[orchestrator: contract final_review] Verified ${summary.verifiedCount}/${summary.totalItems}. Read-only review required for taskId=${contract.taskId}, contractRev=${contract.contractRev}, workRev=${contract.workRev}. Call ${CONTRACT_TOOL}({ action: "review", ... }).`))
-      return true
-    }
-
-    if (decision.action === 'deliver_done') {
-      await this._persistContractState(sessionId, rt, {
-        workStatus: 'done',
-        verificationStatus: 'verified',
-        outcome: 'verified',
-      })
-      rt.contractOutcomeInTurn = 'verified'
-      this._finalizeTurn(state, rt)
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
-      state.updatedAt = Date.now()
-      this._trySelectModel(agent, effective.planner)
-      this.store.scheduleSave()
-      return false
-    }
-
-    // pause / pause_env / pause_awaiting_reviewer / settle_partial / freeze_and_escalate / wait_or_block
-    await this._persistContractState(sessionId, rt, {
-      workStatus: 'paused',
-      verificationStatus: summary.verifiedCount > 0 ? 'partial' : 'unverified',
-      riskIds: decision.reasonCodes,
-      outcome: decision.action,
-    })
-    this._finalizeTurn(state, rt)
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
-    state.updatedAt = Date.now()
-    this._trySelectModel(agent, effective.planner)
-    this.store.scheduleSave()
-    return false
+  _runContractTurnStopping(agent, effective, state, rt, signal = null) {
+    return this.contractRuntime.runTurnStopping(agent, effective, state, rt, signal)
   }
 
   _canDispatchContractExecutionAction(agent, effective, state, rt, contract) {
-    const curModel = typeof agent?.model?.current === 'function'
-      ? agent.model.current()
-      : (agent?.model?.provider && agent?.model?.model ? agent.model : null)
-    if (contract.owner === 'inline') {
-      if (state.phase !== 'executing' || rt.plannerSelfExecuting) {
-        return { ok: false, reason: 'owner_role_mismatch' }
-      }
-      const expected = rt.activeExecutorRoute || effective.executor
-      if (!expected || !validateRouteAvailable(this.llm, expected).ok) {
-        return { ok: false, reason: 'owner_route_unavailable' }
-      }
-      if (curModel?.provider && curModel?.model && (curModel.provider !== expected.provider || curModel.model !== expected.model)) {
-        return { ok: false, reason: 'owner_model_mismatch' }
-      }
-      return { ok: true }
-    }
-    if (contract.owner === 'self') {
-      if (state.phase !== 'planning' || !rt.plannerSelfExecuting) {
-        return { ok: false, reason: 'owner_write_authority_mismatch' }
-      }
-      const expected = effective.planner
-      if (!expected || !validateRouteAvailable(this.llm, expected).ok) {
-        return { ok: false, reason: 'owner_route_unavailable' }
-      }
-      if (curModel?.provider && curModel?.model && (curModel.provider !== expected.provider || curModel.model !== expected.model)) {
-        return { ok: false, reason: 'owner_model_mismatch' }
-      }
-      return { ok: true }
-    }
-    return { ok: false, reason: 'owner_role_mismatch' }
+    return this.contractRuntime.canDispatchExecutionAction(agent, effective, state, rt, contract)
   }
 
-  async inspectContractReconcile(sessionId, { agent = null } = {}) {
-    const ledger = this.contracts ? await this.contracts.readCommitted(sessionId) : null
-    const readOnlyProtected = Boolean(this.contracts?.isReadOnlyProtected(sessionId) || ledger?._newerVersion)
-    const rt = this.runtime.get(sessionId)
-    const state = this.store.getSession(sessionId)
-    const liveAgent = agent || this._agents.get(sessionId)
-    const inFlightCalls = (rt?.contractTracker?.summarize?.().inFlightCount || 0) + (rt?.verifyPendingCalls?.size || 0)
-    const runningWorkers = this.workers.countRunning(sessionId)
-    const agentStatus = liveAgent?.status || null
-    const agentBusy = Boolean(agentStatus && agentStatus !== 'idle')
-    const sameTaskExecuting = Boolean(
-      rt?.contract
-      && ledger
-      && rt.contract.taskId === ledger.taskId
-      && Number(rt.contract.generation || 1) === Number(ledger.generation || 1)
-      && (state?.phase === 'executing' || rt.plannerSelfExecuting),
-    )
-    const writerStopped = !agentBusy && runningWorkers === 0 && !sameTaskExecuting
-    const hasMatchingTerminalEvidence = Boolean(
-      ledger?.pendingActionId
-      && inFlightCalls === 0
-      && rt?.contractPendingAction
-      && rt.contractPendingAction.actionId === ledger.pendingActionId
-      && rt.contractPendingAction.observedMatchingResult === true,
-    )
-    const sideEffects = {
-      workRev: ledger?.workRev || 0,
-      modifiedFiles: [...new Set([...(rt?.modifiedFiles || []), ...(rt?.plannerSelfModifiedFiles || [])])],
-      checks: (ledger?.checks || []).map((c) => ({ id: c.id, status: c.status, when: c.when })),
-    }
-    return {
-      ok: true,
-      readOnlyProtected,
-      ledger,
-      hasPending: Boolean(ledger?.pendingActionId),
-      inFlightCalls,
-      runningWorkers,
-      agentStatus,
-      writerStopped,
-      hasMatchingTerminalEvidence,
-      sideEffects,
-    }
+  inspectContractReconcile(sessionId, opts = {}) {
+    return this.contractRuntime.inspectReconcile(sessionId, opts)
   }
 
-  async reconcileContractPendingAction(sessionId, { mode, taskId, generation, actionId, agent = null, reason = 'user_abandoned' } = {}) {
-    if (mode !== 'settle' && mode !== 'abandon') {
-      return { ok: false, error: `Unsupported reconcile mode "${String(mode)}".` }
-    }
-    const info = await this.inspectContractReconcile(sessionId, { agent })
-    if (info.readOnlyProtected) {
-      return { ok: false, error: 'Contract ledger is read-only protected; refusing reconcile.' }
-    }
-    const ledger = info.ledger
-    if (!ledger) {
-      return { ok: false, error: 'No contract ledger exists for this session.' }
-    }
-    const settledList = Array.isArray(ledger.settledActions) ? ledger.settledActions : []
-    const hasExactSettled = settledList.some(
-      (r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation),
-    )
-    const hasAnySettledForAction = settledList.some((r) => r && r.actionId === actionId)
-    const legacySettledMatch = !hasAnySettledForAction
-      && Array.isArray(ledger.settledActionIds)
-      && ledger.settledActionIds.includes(actionId)
-      && ledger.taskId === taskId
-      && Number(ledger.generation || 1) === Number(generation)
-    const alreadySettled = hasExactSettled || legacySettledMatch
-    const settledIdentityMismatch = !alreadySettled && (
-      hasAnySettledForAction
-      || (Array.isArray(ledger.settledActionIds) && ledger.settledActionIds.includes(actionId))
-    )
-    const alreadyAbandoned = Array.isArray(ledger.reconciledActions)
-      && ledger.reconciledActions.some((r) => r && r.actionId === actionId && r.taskId === taskId && Number(r.generation || 1) === Number(generation) && r.resolution === 'abandoned_unverified')
-    if (ledger.pendingActionId !== actionId) {
-      if (mode === 'settle' && alreadySettled) {
-        return { ok: true, idempotent: true, mode, record: ledger }
-      }
-      if (mode === 'settle' && settledIdentityMismatch) {
-        return { ok: false, error: 'Reconcile target mismatch (taskId/generation does not match settled action identity).' }
-      }
-      if (mode === 'abandon' && alreadyAbandoned) {
-        return { ok: true, idempotent: true, mode, record: ledger }
-      }
-      if (mode === 'settle' && alreadyAbandoned) {
-        return {
-          ok: false,
-          error: `Conflict: action ${actionId} was already abandoned as unverified (workStatus=${ledger.workStatus}, outcome=${ledger.outcome || 'abandoned'}); cannot settle.`,
-        }
-      }
-      if (mode === 'abandon' && alreadySettled) {
-        return {
-          ok: false,
-          error: `Conflict: action ${actionId} was already settled; cannot abandon.`,
-        }
-      }
-    }
-    if (!ledger.pendingActionId) {
-      return { ok: false, error: 'No unresolved pending contract action to reconcile.' }
-    }
-    if (
-      ledger.taskId !== taskId
-      || Number(ledger.generation || 1) !== Number(generation)
-      || ledger.pendingActionId !== actionId
-    ) {
-      return { ok: false, error: 'Reconcile target mismatch (session/taskId/generation/pendingActionId does not match current ledger).' }
-    }
-    if (info.inFlightCalls > 0) {
-      return { ok: false, error: 'Cannot reconcile while tool calls are still in flight.' }
-    }
-    if (!info.writerStopped) {
-      return { ok: false, error: 'Cannot reconcile until active execution/writer is confirmed stopped.' }
-    }
-
-    const rt = this._runtimeFor(sessionId)
-    if (mode === 'settle') {
-      if (!info.hasMatchingTerminalEvidence) {
-        return { ok: false, error: 'No matching terminal evidence for pending action; cannot settle (use --abandon after verifying side effects).' }
-      }
-      const res = await this.contracts.settleAction(sessionId, actionId, {}, { taskId, generation })
-      if (!res?.ok) return { ok: false, error: res?.error || 'settle_failed' }
-      if (rt.contractPendingActionId === actionId) {
-        rt.contractPendingActionId = null
-        rt.contractPendingAction = null
-      }
-      if (res.record?.remainingActions) {
-        rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...res.record.remainingActions }
-      }
-      if (Array.isArray(res.record?.dedupedFailures)) {
-        rt.contractDedupedFailures = [...res.record.dedupedFailures]
-      }
-      this.store.pushHistory(sessionId, {
-        type: 'contract_reconcile_settle',
-        summary: `Reconciled & settled ${actionId}`,
-      })
-      this.store.scheduleSave()
-      return { ok: true, idempotent: Boolean(res.idempotent), mode: 'settle', record: res.record }
-    }
-
-    const res = await this.contracts.reconcileAbandonPendingAction(sessionId, { taskId, generation, actionId, reason })
-    if (!res?.ok) return { ok: false, error: res?.error || 'reconcile_persist_failed' }
-    if (!res.idempotent && rt.contract?.taskId === taskId && Number(rt.contract?.generation || 1) === Number(generation)) {
-      rt.contract = null
-      rt.contractTracker = null
-      rt.contractPendingActionId = null
-      rt.contractPendingAction = null
-      rt.contractLastVerifiedDigests = null
-      rt.contractCheckCallMap?.clear()
-      rt.contractCallOwners?.clear()
-      rt.plannerSelfExecuting = false
-    } else if (!res.idempotent && rt.contractPendingActionId === actionId) {
-      rt.contractPendingActionId = null
-      rt.contractPendingAction = null
-    }
-    this.store.pushHistory(sessionId, {
-      type: 'contract_reconcile_abandon',
-      summary: `Abandoned pending action ${actionId} (unverified)`,
-    })
-    this.store.scheduleSave()
-    return { ok: true, idempotent: Boolean(res.idempotent), mode: 'abandon', record: res.record }
+  reconcileContractPendingAction(sessionId, opts = {}) {
+    return this.contractRuntime.reconcilePendingAction(sessionId, opts)
   }
 
-  async executeContract(args, exec) {
-    const agent = exec?.agent
-    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : ''
-    if (!agent?.id || this.isSubagentSession(agent)) {
-      return { ok: false, action: action || 'unknown', error: `${CONTRACT_TOOL} requires an active non-subagent session.` }
-    }
-    const sessionId = agent.id
-    const effective = this.store.getEffective(sessionId)
-    if (!this.isReady(effective)) {
-      return { ok: false, action: action || 'unknown', error: 'DSH Orchestrator is not enabled or Planner/Executor models are not configured.' }
-    }
-    if ((effective.contractMode || 'off') !== 'on') {
-      return { ok: false, action: action || 'unknown', error: `${CONTRACT_TOOL} is disabled while contractMode is "${effective.contractMode || 'off'}".` }
-    }
-    const state = this.store.ensureSession(sessionId)
-    const rt = this._runtimeFor(sessionId)
-
-    if (action === 'bind') {
-      const callerRole = state.phase === 'executing' ? 'executor' : (rt.plannerSelfExecuting ? 'planner_self' : state.phase)
-      const res = applyContractBind(rt.contract, args, {
-        callerRole,
-        taskId: args?.taskId,
-        contractRev: args?.contractRev,
-      })
-      if (!res.ok) return { ok: false, action: 'bind', error: res.error }
-      if (res.boundIds.length > 0) {
-        rt.contract = { ...rt.contract, checks: res.contract.checks }
-        for (const cid of res.boundIds) {
-          const updated = res.contract.checks.find((c) => c.id === cid)
-          const existing = rt.contractTracker?.checks.get(cid)
-          if (existing && updated) {
-            existing.command = updated.command
-            existing.requiredSubcommands = updated.command ? extractVerifySubcommands(updated.command) : []
-            existing.matchedSubcommands = []
-            existing.cwd = updated.cwd
-            existing.artifact = updated.artifact
-            existing.assertions = updated.assertions
-          }
-        }
-        await this._persistContractState(sessionId, rt)
-        rt.contractStepHadProgress = true
-      }
-      const alreadyList = res.alreadyBoundIds || []
-      const bindSummary = res.boundIds.length > 0 && alreadyList.length > 0
-        ? `Bound check(s): ${res.boundIds.join(', ')} (already bound: ${alreadyList.join(', ')})`
-        : res.boundIds.length > 0
-          ? `Bound check(s): ${res.boundIds.join(', ')}`
-          : `Check(s) already bound: ${alreadyList.join(', ')} (no bind needed — run the bound check command(s) and conclude directly)`
-      return {
-        ok: true,
-        action: 'bind',
-        taskId: rt.contract.taskId,
-        contractRev: rt.contract.contractRev,
-        workRev: rt.contract.workRev,
-        owner: rt.contract.owner,
-        summary: bindSummary,
-      }
-    }
-
-    if (action === 'review') {
-      const callerRole = state.phase === 'reviewing' ? 'reviewer' : ((state.phase === 'planning' && !rt.plannerSelfExecuting) ? 'planner' : state.phase)
-      const res = applyContractReview(rt.contract, args, {
-        callerRole,
-        taskId: args?.taskId,
-        contractRev: args?.contractRev,
-        workRev: args?.workRev,
-      })
-      if (!res.ok) return { ok: false, action: 'review', error: res.error }
-      rt.contractLatestReview = res.reviewRecord
-      rt.contractStepHadProgress = true
-      if (res.reviewRecord.verdict === 'changes_requested') {
-        rt.hadReviewReworkInTurn = true
-      }
-      await this._persistContractState(sessionId, rt)
-      return {
-        ok: true,
-        action: 'review',
-        taskId: rt.contract.taskId,
-        contractRev: rt.contract.contractRev,
-        workRev: rt.contract.workRev,
-        summary: `Review ${res.reviewRecord.verdict}`,
-      }
-    }
-
-    if (action !== 'submit') {
-      return { ok: false, action: action || 'unknown', error: `Unsupported contract action "${action}".` }
-    }
-
-    if (state.phase !== 'planning' && state.phase !== 'reviewing') {
-      return { ok: false, action: 'submit', error: `submit is only allowed in Planning or Reviewing phase (current: ${state.phase}).` }
-    }
-
-    const elig = evaluateContractEligibility({
-      effective,
-      state,
-      rt,
-      hostCapabilities: this.getHostCapabilities(),
-      activeWorkerCount: this.workers.countRunning(sessionId),
-      autoIsolatedContextTokens: this.autoIsolatedContextTokens,
-    })
-    if (!elig.eligible) {
-      return { ok: false, action: 'submit', error: `Contract submit rejected (ineligible: ${elig.reasons.join(', ')}).` }
-    }
-
-    const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
-    const submitToken = {
-      state,
-      phase: state.phase,
-      turnSeq: rt.userTurnSeq || 0,
-      configGen: rt.configGen || 0,
-      requireUserApproval: Boolean(effective.requireUserApproval),
-      plannerKey: routeKey(effective.planner),
-      executorKey: routeKey(effective.executor),
-    }
-    const validateSubmitContext = (targetOwner = null) => {
-      const curEffective = this.store.getEffective(sessionId)
-      const curState = this.store.getSession(sessionId)
-      if (
-        exec?.signal?.aborted
-        || !this.isReady(curEffective)
-        || (curEffective.contractMode || 'off') !== 'on'
-        || (curEffective.executionMode || 'auto') !== 'auto'
-        || Boolean(curEffective.requireUserApproval) !== submitToken.requireUserApproval
-        || !curState
-        || curState !== submitToken.state
-        || curState.phase !== submitToken.phase
-        || (rt.userTurnSeq || 0) !== submitToken.turnSeq
-        || (rt.configGen || 0) !== submitToken.configGen
-        || routeKey(curEffective.planner) !== submitToken.plannerKey
-        || routeKey(curEffective.executor) !== submitToken.executorKey
-      ) {
-        return { ok: false }
-      }
-      if (targetOwner !== null) {
-        const routeToCheck = targetOwner === 'self' ? curEffective.planner : curEffective.executor
-        if (!validateRouteAvailable(this.llm, routeToCheck).ok) {
-          return { ok: false }
-        }
-      }
-      return { ok: true, effective: curEffective, state: curState }
-    }
-
-    const persistedLedger = this.contracts ? await this.contracts.readCommitted(sessionId) : null
-    if (!validateSubmitContext().ok) {
-      if (effective.requireUserApproval) rt.contractApprovalInvalid = true
-      return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
-    }
-    if (persistedLedger?._newerVersion || this.contracts?.isReadOnlyProtected(sessionId)) {
-      return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
-    }
-    let pendingAdjudicateId = null
-    if (persistedLedger?.pendingActionId) {
-      if (
-        rt.contractPendingAction
-        && rt.contractPendingAction.action === 'planner_adjudicate'
-        && rt.contractPendingAction.actionId === persistedLedger.pendingActionId
-        && this.contracts
-      ) {
-        pendingAdjudicateId = persistedLedger.pendingActionId
-      } else {
-        return { ok: false, action: 'submit', error: `Unresolved pending contract action (${persistedLedger.pendingActionId}); settle or reconcile before new dispatch.` }
-      }
-    }
-
-    const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract })
-    if (!val.ok) {
-      rt.contractSubmitRetries = (rt.contractSubmitRetries || 0) + 1
-      const hasOverLimit = val.errors.some((e) => e.code === 'OVER_LIMIT')
-      return {
-        ok: false,
-        action: 'submit',
-        error: hasOverLimit || rt.contractSubmitRetries > 1
-          ? `Contract submit rejected: ${val.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`
-          : `Contract missing/invalid fields (1 correction allowed): ${val.errors.map((e) => `${e.field}: ${e.message}`).join('; ')}`,
-      }
-    }
-
-    const rawBudget = effective.sessionBudgetUsd
-    if (rawBudget !== undefined && rawBudget !== null && rawBudget !== 0) {
-      const capPico = parseUsdToPico(rawBudget)
-      if (capPico === null) {
-        return { ok: false, action: 'submit', error: 'USD budget cap reached or model pricing unknown; paid dispatch paused.' }
-      }
-      if (capPico > 0n) {
-        let spendPico = null
-        if (typeof this.getSessionUsd?.readExact === 'function') {
-          const exact = this.getSessionUsd.readExact(sessionId)
-          if (exact?.ok && typeof exact.usdPico === 'bigint') spendPico = exact.usdPico
-        } else if (typeof this.getSessionUsd === 'function') {
-          const spend = this.getSessionUsd(sessionId)
-          spendPico = parseUsdToPico(spend)
-        }
-        if (spendPico === null || spendPico >= capPico) {
-          return { ok: false, action: 'submit', error: 'USD budget cap reached or model pricing unknown; paid dispatch paused.' }
-        }
-      }
-    }
-
-    const ownerDecision = resolveContractOwner({
-      writeTargets: val.contract.writeTargets,
-      readFiles: rt.readFilesInTurn,
-      inspectedDirs: rt.inspectedDirsInTurn,
-      items: val.contract.items,
-      checks: val.contract.checks,
-      replanIf: val.contract.replanIf,
-    })
-    const owner = ownerDecision.owner
-    rt.lastOwnerDecision = {
-      owner,
-      reasonCodes: [...ownerDecision.reasonCodes],
-      turnSeq: rt.userTurnSeq || 0,
-      taskId: val.contract.taskId,
-      contractRev: val.contract.contractRev,
-      ts: Date.now(),
-    }
-    this._recordObservation(sessionId, effective, {
-      kind: 'contract_owner_decision',
-      owner,
-      reasonCodes: ownerDecision.reasonCodes,
-      writeTargetsCount: val.contract.writeTargets.length,
-      readFilesCount: rt.readFilesInTurn.size,
-      inspectedDirsCount: rt.inspectedDirsInTurn.size,
-      turnSeq: rt.userTurnSeq || 0,
-      taskId: val.contract.taskId,
-      contractRev: val.contract.contractRev,
-    })
-    const targetRoute = owner === 'self' ? effective.planner : effective.executor
-    const avail = validateRouteAvailable(this.llm, targetRoute)
-    if (!avail.ok) {
-      return { ok: false, action: 'submit', error: `Cannot assign ${owner} (${avail.error}).` }
-    }
-
-    this._captureWorkspaceRoot(sessionId, agent)
-
-    if (effective.requireUserApproval) {
-      const userQuestions = this.getUserQuestions()
-      if (!userQuestions || typeof userQuestions.ask !== 'function') {
-        return { ok: false, action: 'submit', error: 'Plan approval is enabled but no user-question provider is available.' }
-      }
-      let answer
-      try {
-        answer = await userQuestions.ask({
-          questions: [{
-            id: REVIEW_QUESTION_ID,
-            header: 'Orchestrator Contract Approval',
-            question: `Approve ${owner} (${formatRoute(targetRoute)}) for ${val.contract.summary}?`,
-            detail: `Targets: ${val.contract.writeTargets.join(', ') || '(none)'}\nChecks: ${val.contract.checks.map((c) => `${c.id}(${c.when})`).join(', ')}`,
-            options: [
-              { label: APPROVE_LABEL, description: `Approve ${owner} execution.` },
-              { label: KEEP_PLANNING_LABEL, description: 'Stay in Planning and revise.' },
-            ],
-          }],
-          agent,
-          signal: exec?.signal,
-        })
-      } catch (err) {
-        if (err && err.code === 'ASK_CANCELLED') {
-          rt.contractCancelled = true
-          exec?.concludeTurn?.()
-          return { ok: false, action: 'submit', error: 'Cancelled by user' }
-        }
-        return { ok: false, action: 'submit', error: err instanceof Error ? err.message : String(err) }
-      }
-      const items = (answer?.answers || []).filter((a) => a.id === REVIEW_QUESTION_ID)
-      const item = items.length === 1 ? items[0] : undefined
-      if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
-        return { ok: false, action: 'submit', error: 'User chose to keep planning.' }
-      }
-      if (!validateSubmitContext(owner).ok) {
-        rt.contractApprovalInvalid = true
-        return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
-      }
-    }
-
-    if (!pendingAdjudicateId && this.contracts) {
-      const freshLedger = await this.contracts.readCommitted(sessionId)
-      if (freshLedger?._newerVersion || this.contracts.isReadOnlyProtected(sessionId)) {
-        return { ok: false, action: 'submit', error: 'Contract ledger is read-only protected; refusing new dispatch.' }
-      }
-      if (freshLedger?.pendingActionId) {
-        return { ok: false, action: 'submit', error: `Unresolved pending contract action (${freshLedger.pendingActionId}); settle or reconcile before new dispatch.` }
-      }
-    }
-
-    const baselineDigests = rt.workspaceRoot
-      ? (await computeSafeInputDigests(rt.workspaceRoot, val.contract.writeTargets)).digests
-      : {}
-
-    let latestCtx = validateSubmitContext(owner)
-    if (!latestCtx.ok) {
-      if (effective.requireUserApproval) rt.contractApprovalInvalid = true
-      return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
-    }
-
-    let settledAdjRecord = null
-    if (pendingAdjudicateId && this.contracts) {
-      const settledAdj = await this.contracts.settleAction(sessionId, pendingAdjudicateId)
-      if (!settledAdj?.ok) {
-        return { ok: false, action: 'submit', error: `Failed to settle adjudication action (${settledAdj?.error || 'settle_failed'}).` }
-      }
-      settledAdjRecord = settledAdj.record || null
-      rt.contractPendingActionId = null
-      rt.contractPendingAction = null
-      latestCtx = validateSubmitContext(owner)
-      if (!latestCtx.ok) {
-        if (effective.requireUserApproval) rt.contractApprovalInvalid = true
-        return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
-      }
-    }
-
-    const activeEffective = latestCtx.effective
-    if (owner !== 'self') {
-      const selRes = this._trySelectModel(agent, activeEffective.executor)
-      if (!selRes.ok) {
-        return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
-      }
-    }
-
-    const prevContract = rt.contract
-    const isSameTask = Boolean(prevContract && prevContract.taskId === val.contract.taskId)
-    const contract = { ...val.contract, owner, sessionId, userRequestedReview: Boolean(rt.contractUserRequestedReview) }
-    const tracker = new EvidenceTracker(contract)
-    rt.contract = contract
-    rt.contractTracker = tracker
-    rt.contractWave = 0
-    rt.contractSubmitRetries = 0
-    rt.contractStepsWithoutProgress = 0
-    rt.contractSpinNudgedAt = 0
-    rt.contractSpinEscalated = false
-    rt.contractSpinStepSettled = null
-    rt.contractStepHadProgress = false
-    rt.contractPendingSpinAction = null
-    rt.contractPendingSpinAdjudicate = null
-    rt.contractSpinPauseRequired = false
-    rt.contractLongCheckStartedAt = null
-    rt.contractSeenFailedChecks?.clear()
-    rt.contractPendingWriteCalls?.clear()
-    rt.contractPendingExecReadCalls?.clear()
-    if (isSameTask) {
-      rt.contractAdjudicationDone = Boolean(rt.contractAdjudicationDone || pendingAdjudicateId)
-      const baseQuotas = settledAdjRecord?.remainingActions || persistedLedger?.remainingActions || rt.contractQuotas
-      rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS, ...(baseQuotas || {}) }
-      const baseDedup = settledAdjRecord?.dedupedFailures || persistedLedger?.dedupedFailures || rt.contractDedupedFailures
-      rt.contractDedupedFailures = Array.isArray(baseDedup) ? [...baseDedup] : []
-    } else {
-      rt.contractAdjudicationDone = false
-      rt.contractQuotas = { ...DEFAULT_CONTRACT_QUOTAS }
-      rt.contractDedupedFailures = []
-      rt.contractPermissionDenied = false
-      rt.contractMissingCreds = false
-      rt.contractTransientInfraError = false
-      rt.contractCheckCallMap?.clear()
-      rt.contractCallOwners?.clear()
-    }
-    rt.contractLatestReview = null
-    rt.contractBaselineDigests = baselineDigests
-    rt.contractLastVerifiedDigests = null
-    rt.targetFiles = contract.writeTargets.slice()
-    rt.modifiedFiles.clear()
-    rt.hadExecutedInTurn = true
-    rt.turnOutcomeRecorded = false
-    rt.hadContractInTurn = true
-    if (!isSameTask) {
-      rt.hadContractLocalFixInTurn = false
-    }
-    rt.contractOutcomeInTurn = null
-    rt.handoffReviewHint = contract.reviewHint
-    const submitGuidance = formatContractSubmitGuidance(contract)
-
-    if (owner === 'self') {
-      rt.plannerSelfExecuting = true
-      rt.executedSelfInTurn = true
-      rt.plannerSelfSteps = 0
-      rt.plannerSelfModifiedFiles.clear()
-      state.activePlan = contract.plan
-      state.activePlanSummary = contract.summary
-      state.entered = true
-      state.updatedAt = Date.now()
-      await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
-      this.store.pushHistory(sessionId, {
-        type: 'planner_self_execute',
-        fromModel: formatRoute(effective.planner),
-        toModel: formatRoute(effective.planner),
-        summary: contract.summary,
-      })
-      this.store.scheduleSave()
-      return {
-        ok: true,
-        action: 'submit',
-        taskId: contract.taskId,
-        contractRev: contract.contractRev,
-        workRev: contract.workRev,
-        owner: 'self',
-        executor: formatRoute(effective.planner),
-        summary: `${contract.summary} | ${submitGuidance}`,
-      }
-    }
-
-    state.phase = 'executing'
-    state.activePlan = contract.plan
-    state.activePlanSummary = contract.summary
-    state.executorStepsSinceReview = 0
-    state.handoffsInTurn += 1
-    state.totalHandoffs += 1
-    state.entered = true
-    state.updatedAt = Date.now()
-    await this._persistContractState(sessionId, rt, { workStatus: 'running', verificationStatus: 'pending' })
-    this.store.pushHistory(sessionId, {
-      type: 'handoff',
-      fromModel: formatRoute(effective.planner),
-      toModel: formatRoute(effective.executor),
-      summary: contract.summary,
-    })
-    this.store.scheduleSave()
-    return {
-      ok: true,
-      action: 'submit',
-      taskId: contract.taskId,
-      contractRev: contract.contractRev,
-      workRev: contract.workRev,
-      owner: 'inline',
-      executor: formatRoute(effective.executor),
-      summary: `${contract.summary} | ${submitGuidance}`,
-    }
+  executeContract(args, exec) {
+    return this.contractRuntime.executeContract(args, exec)
   }
 
   async executeHandoff(args, exec) {
@@ -4541,7 +3010,7 @@ export class OrchestratorController {
       || firstHeading(planText)
       || 'Execution plan'
 
-    const rawVerify = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
+    const rawVerify = typeof args?.verifyCommand === 'string' ? trimShellSpaces(args.verifyCommand) : ''
     const verifyClass = classifyVerifyCommand(rawVerify)
     const normVerify = verifyClass.kind === 'executable' ? verifyClass.command : ''
     const verifyCriteria = verifyClass.kind === 'criteria' ? verifyClass.command : ''

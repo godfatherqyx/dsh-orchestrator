@@ -1,8 +1,22 @@
 import { dirname, posix } from 'node:path'
+import { trimShellSpaces, validateContractVerifyCommand } from './protocol.js'
 
 export const CONTRACT_TOOL = 'orchestrator_contract'
+export const VERIFY_BY_MODES = Object.freeze(['machine', 'reviewer', 'human'])
 export const MAX_CONTRACT_ITEMS = 8
 export const MAX_CONTRACT_FINDINGS = 12
+export const MAX_ESCALATE_TARGETS = 12
+export const MAX_ESCALATE_OPTIONS = 6
+
+function sanitizeEscalationLine(s, maxLen = 180) {
+  return String(s || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\[orchestrator:/gi, '[orchestrator ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+}
 
 function normRelPath(fp) {
   const s = String(fp || '').trim().replace(/\\/g, '/')
@@ -103,17 +117,6 @@ export function validateContractSubmit(args, { userText = '', existingContract =
   const plan = typeof args?.plan === 'string' ? args.plan.trim() : ''
   if (!plan) errors.push({ field: 'plan', code: 'MISSING', message: 'plan is required and must be non-empty.' })
 
-  const rawItems = Array.isArray(args?.items) ? args.items : []
-  if (rawItems.length === 0) {
-    errors.push({ field: 'items', code: 'MISSING', message: 'items must be a non-empty array of user requirements.' })
-  } else if (rawItems.length > MAX_CONTRACT_ITEMS) {
-    errors.push({
-      field: 'items',
-      code: 'OVER_LIMIT',
-      message: `items has ${rawItems.length} entries (max ${MAX_CONTRACT_ITEMS}); do not truncate—confirm phased delivery or use legacy compatibility path.`,
-    })
-  }
-
   const rawFindings = Array.isArray(args?.findings) ? args.findings : []
   if (rawFindings.length > MAX_CONTRACT_FINDINGS) {
     errors.push({
@@ -123,7 +126,43 @@ export function validateContractSubmit(args, { userText = '', existingContract =
     })
   }
 
-  const rawChecks = Array.isArray(args?.checks) ? args.checks : []
+  const rawChecksInput = Array.isArray(args?.checks) ? args.checks : []
+  const rawVerifyInput = Array.isArray(args?.verify) ? args.verify : []
+  if (args?.verify !== undefined && !Array.isArray(args.verify)) {
+    errors.push({ field: 'verify', code: 'INVALID_TYPE', message: 'verify must be an array of command strings or check objects.' })
+  }
+  const explicitIds = new Set(
+    rawChecksInput
+      .map((c) => (c && typeof c === 'object' && typeof c.id === 'string' ? c.id.trim() : ''))
+      .filter(Boolean),
+  )
+  let autoVerifySeq = 1
+  const nextAutoCheckId = () => {
+    let candidate = `v${autoVerifySeq++}`
+    while (explicitIds.has(candidate)) candidate = `v${autoVerifySeq++}`
+    explicitIds.add(candidate)
+    return candidate
+  }
+  const expandedVerify = []
+  for (let i = 0; i < rawVerifyInput.length; i += 1) {
+    const v = rawVerifyInput[i]
+    if (typeof v === 'string') {
+      const cmd = trimShellSpaces(v)
+      if (!cmd) {
+        errors.push({ field: `verify[${i}]`, code: 'MISSING', message: 'verify command string must be non-empty.' })
+        continue
+      }
+      expandedVerify.push({ id: nextAutoCheckId(), when: 'after', command: cmd })
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const vid = (typeof v.id === 'string' && v.id.trim()) || nextAutoCheckId()
+      explicitIds.add(vid)
+      const cmd = typeof v.command === 'string' ? v.command : (typeof v.cmd === 'string' ? v.cmd : '')
+      expandedVerify.push({ ...v, id: vid, command: cmd })
+    } else {
+      errors.push({ field: `verify[${i}]`, code: 'INVALID', message: 'verify entry must be a command string or check object.' })
+    }
+  }
+  const rawChecks = [...rawChecksInput, ...expandedVerify]
   const checkMap = new Map()
   const checks = []
   for (let i = 0; i < rawChecks.length; i += 1) {
@@ -142,7 +181,17 @@ export function validateContractSubmit(args, { userText = '', existingContract =
       continue
     }
     const when = c.when === 'before' ? 'before' : 'after'
-    const command = typeof c.command === 'string' ? c.command.trim() : ''
+    const command = typeof c.command === 'string' ? trimShellSpaces(c.command) : ''
+    if (command) {
+      const cmdCheck = validateContractVerifyCommand(command)
+      if (!cmdCheck.ok) {
+        errors.push({
+          field: `checks.${id}`,
+          code: 'UNSUPPORTED_COMMAND',
+          message: `Check "${id}": ${cmdCheck.reason}. ${cmdCheck.hint}`,
+        })
+      }
+    }
     const cwd = typeof c.cwd === 'string' ? c.cwd.trim() : ''
     const artifact = typeof c.artifact === 'string' ? c.artifact.trim() : ''
     const compareTo = typeof c.compareTo === 'string' ? c.compareTo.trim() : ''
@@ -167,6 +216,92 @@ export function validateContractSubmit(args, { userText = '', existingContract =
     }
   }
 
+  let rawItems
+  if (args?.items !== undefined) {
+    rawItems = Array.isArray(args.items) ? args.items : []
+    if (rawItems.length === 0) {
+      errors.push({ field: 'items', code: 'MISSING', message: 'items must be a non-empty array of user requirements.' })
+    } else if (rawItems.length > MAX_CONTRACT_ITEMS) {
+      errors.push({
+        field: 'items',
+        code: 'OVER_LIMIT',
+        message: `items has ${rawItems.length} entries (max ${MAX_CONTRACT_ITEMS}); do not truncate—confirm phased delivery or use legacy compatibility path.`,
+      })
+    }
+  } else {
+    const hasAfterCheck = checks.some((c) => c.when !== 'before')
+    const compactQuote = String(userText || '').trim().replace(/\s+/g, ' ').slice(0, 120) || plan.slice(0, 120)
+    const allCheckIds = checks.map((c) => c.id)
+    if (args?.criteria !== undefined) {
+      const rawCriteria = Array.isArray(args.criteria) ? args.criteria : []
+      if (rawCriteria.length === 0) {
+        errors.push({ field: 'criteria', code: 'MISSING', message: 'criteria must be a non-empty array when provided.' })
+        rawItems = []
+      } else if (rawCriteria.length > MAX_CONTRACT_ITEMS) {
+        errors.push({
+          field: 'criteria',
+          code: 'OVER_LIMIT',
+          message: `criteria has ${rawCriteria.length} entries (max ${MAX_CONTRACT_ITEMS}).`,
+        })
+        rawItems = []
+      } else {
+        rawItems = rawCriteria.map((cr, idx) => {
+          if (typeof cr === 'string') {
+            return {
+              id: `req-${idx + 1}`,
+              quote: compactQuote,
+              expect: cr.trim(),
+              verifyBy: 'machine',
+              checks: [...allCheckIds],
+              judgment: false,
+            }
+          }
+          if (cr && typeof cr === 'object') {
+            const crHasVerifyBy = cr.verifyBy !== undefined
+            const crNormVerifyBy = typeof cr.verifyBy === 'string' ? cr.verifyBy.trim().toLowerCase() : null
+            const isMachine = !crHasVerifyBy || crNormVerifyBy === 'machine'
+            const linked = Array.isArray(cr.checks) && cr.checks.length > 0 ? cr.checks : (isMachine ? [...allCheckIds] : [])
+            return {
+              id: (typeof cr.id === 'string' && cr.id.trim()) || `req-${idx + 1}`,
+              quote: (typeof cr.quote === 'string' && cr.quote.trim()) || compactQuote,
+              expect: typeof cr.expect === 'string' ? cr.expect.trim() : '',
+              checks: linked,
+              ...(crHasVerifyBy ? { verifyBy: cr.verifyBy } : {}),
+              ...(cr.judgment !== undefined ? { judgment: cr.judgment } : (!crHasVerifyBy ? { judgment: false } : {})),
+              ...(cr.deliverAt ? { deliverAt: cr.deliverAt } : {}),
+            }
+          }
+          return null
+        })
+        const needsAfterCheck = rawItems.some((it) => it && (it.verifyBy === undefined || (typeof it.verifyBy === 'string' && it.verifyBy.trim().toLowerCase() === 'machine'))) || checks.length > 0
+        if (needsAfterCheck && (checks.length === 0 || !hasAfterCheck)) {
+          errors.push({
+            field: 'verify',
+            code: 'MISSING',
+            message: 'Compact submit requires at least one post-edit ("after") check in verify[] (or explicit items[] with checks/judgment: true); cannot auto-pass missing criteria.',
+          })
+        }
+      }
+    } else if (allCheckIds.length > 0 && hasAfterCheck) {
+      const compactExpect = (typeof args?.summary === 'string' && args.summary.trim()) || plan.slice(0, 120)
+      rawItems = [{
+        id: 'req-1',
+        quote: compactQuote,
+        expect: compactExpect,
+        checks: allCheckIds,
+        verifyBy: 'machine',
+        judgment: false,
+      }]
+    } else {
+      errors.push({
+        field: 'verify',
+        code: 'MISSING',
+        message: 'Compact submit requires at least one post-edit ("after") check in verify[] (or explicit items[] with checks/judgment: true); cannot auto-pass missing criteria.',
+      })
+      rawItems = []
+    }
+  }
+
   const normUser = normTextForQuote(userText)
   const items = []
   const seenItemIds = new Set()
@@ -181,14 +316,47 @@ export function validateContractSubmit(args, { userText = '', existingContract =
     const expect = typeof it.expect === 'string' ? it.expect.trim() : ''
     const deliverAt = typeof it.deliverAt === 'string' ? normRelPath(it.deliverAt) : ''
     const hasJudgment = it.judgment !== undefined
-    if (hasJudgment && typeof it.judgment !== 'boolean') {
+    const judgmentValid = !hasJudgment || typeof it.judgment === 'boolean'
+    if (hasJudgment && !judgmentValid) {
       errors.push({
         field: `items[${i}].judgment`,
         code: 'INVALID_TYPE',
         message: `item "${id || i}" judgment must be a boolean (true or false), got ${typeof it.judgment}. Example: { id: "${id || 'it-1'}", quote: "...", expect: "...", checks: ["chk-1"] } or { id: "${id || 'it-1'}", quote: "...", expect: "...", judgment: true }.`,
       })
     }
-    const judgment = it.judgment === true
+    const hasVerifyBy = it.verifyBy !== undefined
+    const rawVerifyBy = typeof it.verifyBy === 'string' ? it.verifyBy.trim().toLowerCase() : ''
+    const verifyByValid = !hasVerifyBy || VERIFY_BY_MODES.includes(rawVerifyBy)
+    if (hasVerifyBy && !verifyByValid) {
+      errors.push({
+        field: `items[${i}].verifyBy`,
+        code: 'INVALID_VALUE',
+        message: `item "${id || i}" verifyBy must be "machine", "reviewer", or "human".`,
+      })
+    }
+    if (hasVerifyBy && verifyByValid && hasJudgment && judgmentValid) {
+      if (rawVerifyBy === 'machine' && it.judgment === true) {
+        errors.push({
+          field: `items[${i}].verifyBy`,
+          code: 'CONFLICT',
+          message: `item "${id || i}" cannot combine verifyBy: "machine" with judgment: true.`,
+        })
+      } else if (rawVerifyBy === 'reviewer' && it.judgment === true) {
+        errors.push({
+          field: `items[${i}].verifyBy`,
+          code: 'CONFLICT',
+          message: `item "${id || i}" cannot combine verifyBy: "reviewer" with judgment: true.`,
+        })
+      } else if (rawVerifyBy === 'human' && it.judgment === false) {
+        errors.push({
+          field: `items[${i}].verifyBy`,
+          code: 'CONFLICT',
+          message: `item "${id || i}" cannot combine verifyBy: "human" with judgment: false.`,
+        })
+      }
+    }
+    const verifyBy = hasVerifyBy && verifyByValid ? rawVerifyBy : (it.judgment === true ? 'human' : 'machine')
+    const judgment = verifyBy === 'human'
     const itemChecks = Array.isArray(it.checks) ? it.checks.map((cid) => String(cid || '').trim()).filter(Boolean) : []
 
     if (!id) errors.push({ field: `items[${i}].id`, code: 'MISSING', message: 'item id is required.' })
@@ -204,8 +372,8 @@ export function validateContractSubmit(args, { userText = '', existingContract =
       }
     }
     if (!expect) errors.push({ field: `items[${i}].expect`, code: 'MISSING', message: 'item expect is required.' })
-    if (!judgment && itemChecks.length === 0 && (!hasJudgment || typeof it.judgment === 'boolean')) {
-      errors.push({ field: `items[${i}].checks`, code: 'MISSING', message: `item "${id || i}" needs at least one check id or judgment: true.` })
+    if (verifyBy === 'machine' && itemChecks.length === 0 && judgmentValid && verifyByValid) {
+      errors.push({ field: `items[${i}].checks`, code: 'MISSING', message: `item "${id || i}" needs at least one check id or judgment: true (or verifyBy: "reviewer" / "human").` })
     }
     for (const cid of itemChecks) {
       if (!checkMap.has(cid)) {
@@ -218,14 +386,28 @@ export function validateContractSubmit(args, { userText = '', existingContract =
       quote,
       expect,
       checks: itemChecks,
+      verifyBy,
       judgment,
       ...(deliverAt ? { deliverAt } : {}),
     })
   }
 
-  const writeTargets = Array.isArray(args?.writeTargets)
-    ? [...new Set(args.writeTargets.map(normRelPath).filter(Boolean))]
-    : []
+  const referencedChecks = new Set(items.flatMap((it) => it.checks || []))
+  for (const c of checks) {
+    if (c.when !== 'before' && !referencedChecks.has(c.id)) {
+      errors.push({
+        field: `checks.${c.id}`,
+        code: 'UNREFERENCED_CHECK',
+        message: `after check "${c.id}" must be referenced by at least one item in items[].`,
+      })
+    }
+  }
+
+  const rawTargetsInput = [
+    ...(Array.isArray(args?.writeTargets) ? args.writeTargets : []),
+    ...(Array.isArray(args?.targets) ? args.targets : []),
+  ]
+  const writeTargets = [...new Set(rawTargetsInput.map(normRelPath).filter(Boolean))]
   const findings = rawFindings.slice(0, MAX_CONTRACT_FINDINGS).map((f) => ({
     path: normRelPath(f?.path || ''),
     note: typeof f?.note === 'string' ? f.note.trim() : '',
@@ -234,10 +416,42 @@ export function validateContractSubmit(args, { userText = '', existingContract =
   const replanIf = Array.isArray(args?.replanIf)
     ? args.replanIf.map((r) => String(r || '').trim()).filter(Boolean)
     : []
-  const verifyCommand = typeof args?.verifyCommand === 'string' ? args.verifyCommand.trim() : ''
+  const verifyCommand = typeof args?.verifyCommand === 'string' ? trimShellSpaces(args.verifyCommand) : ''
+  if (verifyCommand) {
+    const vcCheck = validateContractVerifyCommand(verifyCommand)
+    if (!vcCheck.ok) {
+      errors.push({
+        field: 'verifyCommand',
+        code: 'UNSUPPORTED_COMMAND',
+        message: `verifyCommand: ${vcCheck.reason}. ${vcCheck.hint}`,
+      })
+    }
+  }
   const rawReview = typeof args?.review === 'string' ? args.review.trim().toLowerCase() : 'auto'
   const prevStickyRequired = existingContract?.reviewHint === 'required'
   const reviewHint = prevStickyRequired ? 'required' : (rawReview === 'required' || rawReview === 'skip' ? rawReview : 'auto')
+
+  if (existingContract) {
+    if (args?.taskId !== undefined) {
+      const tid = typeof args.taskId === 'string' ? args.taskId.trim() : ''
+      if (!tid || tid !== existingContract.taskId) {
+        errors.push({
+          field: 'taskId',
+          code: 'TASK_ID_MISMATCH',
+          message: `taskId mismatch (expected ${existingContract.taskId}, got ${tid || 'empty'}).`,
+        })
+      }
+    }
+    if (args?.contractRev !== undefined) {
+      if (typeof args.contractRev !== 'number' || args.contractRev !== existingContract.contractRev) {
+        errors.push({
+          field: 'contractRev',
+          code: 'STALE_REVISION',
+          message: `Stale contractRev ${args.contractRev} (current ${existingContract.contractRev}).`,
+        })
+      }
+    }
+  }
 
   if (errors.length > 0) {
     return { ok: false, errors, contract: null }
@@ -270,6 +484,9 @@ export function validateContractSubmit(args, { userText = '', existingContract =
  */
 export function formatContractSubmitGuidance(contract) {
   const checks = Array.isArray(contract?.checks) ? contract.checks : []
+  if (checks.length === 0) {
+    return 'No machine checks declared — do NOT call bind or review; apply edits and conclude directly for review/settlement.'
+  }
   const bound = checks.filter((c) => c?.bound && c?.command)
   const unbound = checks.filter((c) => !(c?.bound && c?.command))
   const boundSummary = bound.map((c) => `${c.id}="${c.command}"`).join(', ')
@@ -277,7 +494,7 @@ export function formatContractSubmitGuidance(contract) {
     return `All checks already bound (${boundSummary || 'none'}) — do NOT call bind or review; apply edits, run checks verbatim, and conclude directly.`
   }
   const unboundIds = unbound.map((c) => c.id).join(', ')
-  return `Unbound check(s) (${unboundIds}): call ${CONTRACT_TOOL}({ action: "bind", taskId: "${contract.taskId}", contractRev: ${contract.contractRev}, bindings: [{ id: "${unbound[0].id}", command: "<cmd>" }] }) before running them${boundSummary ? `; already bound (skip bind): ${boundSummary}` : ''}. Do NOT call review.`
+  return `Unbound check(s) (${unboundIds}): call ${CONTRACT_TOOL}({ action: "bind", bindings: [{ id: "${unbound[0].id}", command: "<cmd>" }] }) before running them${boundSummary ? `; already bound (skip bind): ${boundSummary}` : ''}. Do NOT call review.`
 }
 
 /**
@@ -321,9 +538,9 @@ export function applyContractBind(contract, args, { callerRole, taskId, contract
     const cid = typeof (b?.id ?? b?.checkId) === 'string' ? (b?.id ?? b?.checkId).trim() : ''
     const target = checkMap.get(cid)
     if (!target) return { ok: false, error: `Unknown check "${cid}" in contract.` }
-    const cmd = typeof b?.command === 'string' ? b.command.trim() : ''
+    const cmd = typeof b?.command === 'string' ? trimShellSpaces(b.command) : ''
     if (target.bound && target.command) {
-      const sameCommand = cmd === target.command.trim()
+      const sameCommand = cmd === trimShellSpaces(target.command)
       const sameCwd = !(typeof b?.cwd === 'string' && b.cwd.trim()) || b.cwd.trim() === (target.cwd || '')
       const sameArtifact = !(typeof b?.artifact === 'string' && b.artifact.trim()) || b.artifact.trim() === (target.artifact || '')
       const sameAssertions = !Array.isArray(b?.assertions)
@@ -335,6 +552,10 @@ export function applyContractBind(contract, args, { callerRole, taskId, contract
       return { ok: false, error: `Check "${cid}" is already bound to "${target.command}"; cannot rebind mid-task.` }
     }
     if (!cmd) return { ok: false, error: `Check "${cid}" binding requires a non-empty command.` }
+    const cmdCheck = validateContractVerifyCommand(cmd)
+    if (!cmdCheck.ok) {
+      return { ok: false, error: `Check "${cid}": ${cmdCheck.reason}. ${cmdCheck.hint}` }
+    }
     target.command = cmd
     if (typeof b?.cwd === 'string' && b.cwd.trim()) target.cwd = b.cwd.trim()
     if (typeof b?.artifact === 'string' && b.artifact.trim()) target.artifact = b.artifact.trim()
@@ -392,4 +613,92 @@ export function applyContractReview(contract, args, { callerRole, taskId, contra
       ts: Date.now(),
     },
   }
+}
+
+/**
+ * Validate an active Execution owner's controlled escalation back to read-only Planner.
+ */
+export function validateContractEscalate(contract, args, { callerRole, taskId, contractRev, workRev } = {}) {
+  if (!contract) return { ok: false, error: 'No active contract to escalate.' }
+  if (callerRole !== 'executor' && callerRole !== 'planner_self') {
+    return { ok: false, error: `Only the active Executor owner may call escalate (callerRole=${callerRole || 'unknown'}).` }
+  }
+  if (taskId !== undefined) {
+    const tid = typeof taskId === 'string' ? taskId.trim() : ''
+    if (!tid || tid !== contract.taskId) {
+      return { ok: false, error: `Task ID mismatch (expected ${contract.taskId}, got ${tid || 'empty'}).` }
+    }
+  }
+  if (contractRev !== undefined && (typeof contractRev !== 'number' || contractRev !== contract.contractRev)) {
+    return { ok: false, error: `Stale contractRev ${contractRev} (current ${contract.contractRev}).` }
+  }
+  if (workRev !== undefined && (typeof workRev !== 'number' || workRev !== contract.workRev)) {
+    return { ok: false, error: `Stale workRev ${workRev} (current ${contract.workRev}).` }
+  }
+  const reason = typeof args?.reason === 'string' ? args.reason.trim() : ''
+  const summary = typeof args?.summary === 'string' ? args.summary.trim() : ''
+  if (!reason) return { ok: false, error: 'escalate requires a non-empty reason.' }
+  if (!summary) return { ok: false, error: 'escalate requires a non-empty summary.' }
+  const reasonCode = reason
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 40) || 'executor_escalated'
+  const proposedTargets = Array.isArray(args?.proposedTargets)
+    ? [...new Set(args.proposedTargets.map(normRelPath).filter(Boolean))].slice(0, MAX_ESCALATE_TARGETS)
+    : []
+  const options = Array.isArray(args?.options)
+    ? args.options.map((o) => String(o || '').trim()).filter(Boolean).slice(0, MAX_ESCALATE_OPTIONS)
+    : []
+  return {
+    ok: true,
+    escalation: {
+      reason,
+      reasonCode,
+      summary,
+      proposedTargets,
+      options,
+    },
+  }
+}
+
+/**
+ * Format a factual read-only escalation packet for the Planner.
+ */
+export function formatContractEscalationPacket({
+  contract,
+  escalation,
+  modifiedFiles = [],
+  checks = [],
+  regressionStatus = 'none',
+  remainingEscalate = 0,
+  pendingActionId = null,
+} = {}) {
+  const safeReason = sanitizeEscalationLine(escalation?.reason || escalation?.reasonCode || 'executor_escalated', 100)
+  const safeSummary = sanitizeEscalationLine(escalation?.summary || '', 220)
+  const modList = Array.isArray(modifiedFiles) && modifiedFiles.length > 0 ? modifiedFiles.join(', ') : '(none)'
+  const declaredList = Array.isArray(contract?.writeTargets) && contract.writeTargets.length > 0
+    ? contract.writeTargets.join(', ')
+    : '(none)'
+  const checkParts = (Array.isArray(checks) ? checks : []).map((c) => {
+    const detail = c.reason || c.execCategory || ''
+    return `${c.id}=${c.status}${detail ? `(${detail})` : ''}`
+  })
+  const lines = [
+    `taskId=${contract?.taskId || ''} contractRev=${contract?.contractRev ?? 0} workRev=${contract?.workRev ?? 0} owner=${contract?.owner || 'inline'} reason=${safeReason} remainingEscalate=${remainingEscalate}${pendingActionId ? ` pendingActionId=${pendingActionId}` : ''}`,
+    `Summary: ${safeSummary}`,
+    `Declared writeTargets: ${declaredList}`,
+  ]
+  if (Array.isArray(escalation?.proposedTargets) && escalation.proposedTargets.length > 0) {
+    lines.push(`Proposed targets: ${escalation.proposedTargets.join(', ')}`)
+  }
+  if (Array.isArray(escalation?.options) && escalation.options.length > 0) {
+    lines.push(`Options: ${escalation.options.map((o, i) => `${i + 1}) ${sanitizeEscalationLine(o, 120)}`).join('; ')}`)
+  }
+  lines.push(`Modified files so far: ${modList}`)
+  lines.push(`Check statuses: ${checkParts.join(', ') || '(none)'}; regression=${regressionStatus || 'none'}`)
+  lines.push(
+    `Next (read-only Planner): call ${CONTRACT_TOOL}({ action: "submit", plan, targets, verify, ... }) to issue a revised contract (taskId/contractRev are controller-bound), or conclude directly to pause/ask the user.`,
+  )
+  return lines.join('\n')
 }
