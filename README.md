@@ -23,7 +23,7 @@
 
 ---
 
-> **0.9.1 本地候选，尚未发布。** 契约模式默认 `off`。`on` 的覆盖率方案只针对受支持的本地前台检查，不会透明隔离任意脚本。使用前请阅读[适用范围、旧账本处理和回退步骤](docs/UPGRADE-0.9.1.zh.md)。
+> **0.9.1 升级提示：** 契约模式默认 `off`。开启后，受控 Jest 全测可为普通 `npm test` 规划报告和缓存位置。先确认范围、再补带目录参数的命令可能被拒绝，此时测试并未运行。请参阅[命令限制、旧账本处理和回退步骤](docs/UPGRADE-0.9.1.zh.md)。
 
 ## 为什么使用 DSH-Orchestrator？
 
@@ -230,7 +230,7 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.9.1`（本地候选） | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增受控回交 `escalate`、验证责任分层（`machine / reviewer / human`）、按检查绑定摘要、单次测试计划和交付物终态检查。 |
+| `v0.9.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增受控回交 `escalate`、验证责任分层（`machine / reviewer / human`）、按检查绑定摘要、单次测试计划和交付物终态检查。 |
 | `v0.9.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增 `contractMode: off \| record \| on`（默认 `off`），引入独立观测账本、SHA-256 证据链、10 级纯函数决策器与 `/orchestrator contract` 命令，保持 `telemetry.json` v1 线协议零改动。 |
 | `v0.8.6` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 拦截 `inline` 模式 `wait_agent` 死锁（无后台子 agent 时硬拦截并明确提示 `YOU are now the Executor`）；拦截 `isolated` 运行期间的 `wait_agent` 轮询以及 `mode: "self"` / `inline` 抢占。 |
 | `v0.8.5` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 只读 Shell 守卫加固（先 `unwrapCommandTokens` 再拆解 `bash -c`/`xargs`/`find -exec`/`eval`/`ssh`，封堵 `CI=1`/`timeout`/`nice` 前缀绕过；细化 `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` 只读子命令；收紧 `final_review` `verifyCommand` 放行并记录审计），README 补全实测版本号、`n` 与单通过成本 |

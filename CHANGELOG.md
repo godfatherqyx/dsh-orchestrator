@@ -2,10 +2,11 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
-## 0.9.1 (local candidate, unreleased)
+## 0.9.1
 
 - **Foreground checks**: Plan eligible single `npm test` Jest coverage checks before binding. Protect pre-existing reports, preserve coverage thresholds, and distinguish refused dispatch from a test failure. A blank check is not permission to execute a later command.
 - **Command permission**: Stop if a supported Jest plan requires flags the user explicitly forbade. A refused or expired plan does not authorize falling back to the original command or another shell invocation in that task.
+- **Known limitation**: After scope-only approval, late binding of `npm test` with explicit coverage and cache directories is not supported by the Jest planner. A refusal means no test ran. See [how to re-plan](docs/LIMITATIONS.md#contract-mode-contractmode).
 - **Delivery**: Check artifact type, freshness, coverage evidence and unexpected files including Git-ignored output. A successful process cannot by itself verify the task. See the [scope and rollback notes](docs/UPGRADE-0.9.1.zh.md). The default remains `off`.
 
 - **Controlled escalation & slim contract protocol**: Added `action: "escalate"` with pre-OOB/in-flight/active-writer guards and conservative revision carry-over (`carryOverOnRevision`); slimmed `orchestrator_contract` via role-scoped `tools.include`, controller-bound identity/revision checks, and compact `submit` (`plan / targets / verify / replanIf`).
