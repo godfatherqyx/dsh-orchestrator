@@ -648,13 +648,27 @@ test('RC17 #7: PM-01 CJK punctuation & ambiguity fail-closed, PM-02 dir boundary
     assert.equal(scopedPlan.planned, true)
     assert.match(scopedPlan.command, /^npm test -- --coverageReporters=json --coverageReporters=text --cacheDirectory=/)
 
-    const pytestPlan = planIsolatedCheckCommand('.venv/bin/python -m pytest -q', {
+    const pytestCommand = '.venv/bin/python -m pytest -q'
+    const pytestPlan = planIsolatedCheckCommand(pytestCommand, {
       workdir: dirPlan,
       isoRoot,
       requested: { coverage: false, cache: false, coverageScope: 'none', exactCoveragePaths: new Set() },
     })
     assert.equal(pytestPlan.planned, true)
-    assert.match(pytestPlan.command, /PYTEST_ADDOPTS=.*PYTHONPYCACHEPREFIX=.*\.venv\/bin\/python -m pytest -q$/)
+    assert.equal(pytestPlan.runner, 'pytest')
+    assert.equal(pytestPlan.kind, 'isolated_pytest_env')
+    const prefix = `PYTHONPYCACHEPREFIX='${join(isoRoot, 'pycache')}'`
+    if (process.platform === 'win32') {
+      // Backslashes are not safe in PYTEST_ADDOPTS. A partial suggestion
+      // is not evidence that the runtime can isolate this POSIX command.
+      assert.equal(pytestPlan.command, `${prefix} ${pytestCommand}`)
+      const manager = new ArtifactIsolationManager({ baseDir: dirPlan })
+      assert.deepEqual(manager.prepareBashIsolation({ sessionId: 'pytest', command: pytestCommand, workdir: dirPlan }),
+        { isolated: false, reason: 'non_posix_platform', command: pytestCommand })
+      assert.equal(manager.sessionRoots.size, 0)
+    } else {
+      assert.equal(pytestPlan.command, `PYTEST_ADDOPTS='-o cache_dir=${isoRoot}/pytest_cache' ${prefix} ${pytestCommand}`)
+    }
 
     const adv = adviseContractArtifactIsolation({
       checks: [{ id: 'c1', command: 'npm test' }],
