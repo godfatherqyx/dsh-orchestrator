@@ -31,15 +31,26 @@ function shellQuote(val) {
   return `'${String(val).replace(/'/g, `'\\''`)}'`
 }
 
-function pwshQuote(val) {
-  return `'${String(val).replace(/'/g, "''")}'`
+function normalizeIsoPath(val, platform = process.platform) {
+  const raw = String(val || '')
+  return platform === 'win32' ? raw.replace(/\\/g, '/') : raw
 }
 
-function cliDoubleQuote(val) {
-  return `"${String(val).replace(/\\/g, '/').replace(/"/g, '\\"')}"`
+function isWinQuotableIsoPath(val) {
+  const norm = normalizeIsoPath(val, 'win32')
+  return norm.length > 0 && !/[\x00-\x1f\x7f"`$%!]/.test(norm)
 }
 
-const WIN_SAFE_PATH_RE = /^[A-Za-z0-9._\/\\:-]+$/
+function quoteIsoPath(val, platform = process.platform) {
+  if (platform === 'win32') {
+    const norm = normalizeIsoPath(val, 'win32')
+    if (!isWinQuotableIsoPath(norm)) {
+      throw new Error('unsafe_isolation_path')
+    }
+    return `"${norm}"`
+  }
+  return shellQuote(val)
+}
 
 function normalizeRelArtifactPath(rawPath) {
   return String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
@@ -371,28 +382,28 @@ function readPackageScript(workdir, scriptName) {
   }
 }
 
-function buildJestFlags(seg, isoRoot, requested, extraText = '') {
+function buildJestFlags(seg, isoRoot, requested, extraText = '', platform = process.platform) {
   const flags = []
   const hay = `${seg} ${extraText}`
   if (!requested.coverage && !/(?:^|\s)--coverage(?:Directory|-directory)(?:=|\s|$)/.test(hay)) {
-    flags.push(`--coverageDirectory=${shellQuote(join(isoRoot, 'coverage'))}`)
+    flags.push(`--coverageDirectory=${quoteIsoPath(join(isoRoot, 'coverage'), platform)}`)
   }
   if (!requested.cache && !/(?:^|\s)--cache(?:Directory|-directory)(?:=|\s|$)/.test(hay)) {
-    flags.push(`--cacheDirectory=${shellQuote(join(isoRoot, 'jest_cache'))}`)
+    flags.push(`--cacheDirectory=${quoteIsoPath(join(isoRoot, 'jest_cache'), platform)}`)
   }
   return flags
 }
 
-function buildVitestFlags(seg, isoRoot, requested, extraText = '') {
+function buildVitestFlags(seg, isoRoot, requested, extraText = '', platform = process.platform) {
   const flags = []
   const hay = `${seg} ${extraText}`
   if (!requested.coverage && !/(?:^|\s)--coverage\.reportsDirectory(?:=|\s|$)/.test(hay)) {
-    flags.push(`--coverage.reportsDirectory=${shellQuote(join(isoRoot, 'coverage'))}`)
+    flags.push(`--coverage.reportsDirectory=${quoteIsoPath(join(isoRoot, 'coverage'), platform)}`)
   }
   return flags
 }
 
-function rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested }) {
+function rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested, platform = process.platform }) {
   const trimmed = seg.trim()
   if (!trimmed || HELP_OR_INFO_FLAG_RE.test(trimmed)) {
     return { command: seg, cliIsolated: [], unisolatableReason: null }
@@ -408,106 +419,113 @@ function rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested }) {
   }
 
   const cliIsolated = []
-  if (detected.runner === 'jest') {
-    const flags = buildJestFlags(seg, isoRoot, requested)
-    if (flags.length > 0) {
-      cliIsolated.push('jest')
-      return { command: `${seg} ${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'vitest') {
-    const flags = buildVitestFlags(seg, isoRoot, requested)
-    if (flags.length > 0) {
-      cliIsolated.push('vitest')
-      return { command: `${seg} ${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'c8') {
-    if (!requested.coverage && !/(?:^|\s)(?:--reports-dir|--report-dir|-o|--temp-directory)(?:=|\s|$)/.test(seg)) {
-      const tok = tokens[detected.execIdx]
-      const insert = ` --reports-dir=${shellQuote(join(isoRoot, 'coverage'))} --temp-directory=${shellQuote(join(isoRoot, 'c8_tmp'))}`
-      cliIsolated.push('c8')
-      return { command: seg.slice(0, tok.end) + insert + seg.slice(tok.end), cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'nyc') {
-    if (!requested.coverage && !/(?:^|\s)(?:--report-dir|--reportDir|--temp-dir|--tempDir|--temp-directory)(?:=|\s|$)/.test(seg)) {
-      const tok = tokens[detected.execIdx]
-      const insert = ` --report-dir=${shellQuote(join(isoRoot, 'coverage'))} --temp-dir=${shellQuote(join(isoRoot, 'nyc_output'))}`
-      cliIsolated.push('nyc')
-      return { command: seg.slice(0, tok.end) + insert + seg.slice(tok.end), cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'eslint') {
-    if (!requested.cache && /(?:^|\s)--cache(?:\s|$)/.test(seg) && !/(?:^|\s)--cache-location(?:=|\s|$)/.test(seg)) {
-      cliIsolated.push('eslint')
-      return { command: `${seg} --cache-location=${shellQuote(join(isoRoot, 'eslintcache'))}`, cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'pytest') {
-    if (!requested.coverage) {
-      let rewritten = seg
-      let changed = false
-      const htmlDir = shellQuote(join(isoRoot, 'htmlcov'))
-      if (/--cov-report=html(?=\s|$)/.test(rewritten)) {
-        rewritten = rewritten.replace(/--cov-report=html(?=\s|$)/g, `--cov-report=html:${htmlDir}`)
-        changed = true
-      }
-      if (/--cov-report\s+html(?=\s|$)/.test(rewritten)) {
-        rewritten = rewritten.replace(/--cov-report\s+html(?=\s|$)/g, `--cov-report html:${htmlDir}`)
-        changed = true
-      }
-      if (changed) cliIsolated.push('pytest-htmlcov')
-      return { command: rewritten, cliIsolated, unisolatableReason: null }
-    }
-    return { command: seg, cliIsolated, unisolatableReason: null }
-  }
-
-  if (detected.runner === 'npm-script') {
-    const scriptBody = readPackageScript(workdir, detected.scriptName)
-    if (!scriptBody) {
-      return { command: seg, cliIsolated, unisolatableReason: null }
-    }
-    if (hasUnsafeShellConstructsForRewrite(scriptBody) || splitTopLevelAndSegments(scriptBody).length > 1) {
-      return { command: seg, cliIsolated, unisolatableReason: `chained_package_script:${detected.scriptName}` }
-    }
-    const scriptTokens = tokenizeQuotedWords(scriptBody)
-    if (!scriptTokens || scriptTokens.length === 0) {
-      return { command: seg, cliIsolated, unisolatableReason: null }
-    }
-    const innerDetected = detectDirectRunner(scriptTokens, findExecutableStart(scriptTokens))
-    if (!innerDetected) {
-      return { command: seg, cliIsolated, unisolatableReason: null }
-    }
-    if (innerDetected.runner === 'jest') {
-      const flags = buildJestFlags(seg, isoRoot, requested, scriptBody)
+  try {
+    if (detected.runner === 'jest') {
+      const flags = buildJestFlags(seg, isoRoot, requested, '', platform)
       if (flags.length > 0) {
-        const hasDoubleDash = tokens.some((t) => t.unquoted === '--')
-        const sep = (detected.pm === 'npm' && !hasDoubleDash) ? ' -- ' : ' '
-        cliIsolated.push(`npm-script:jest`)
-        return { command: `${seg}${sep}${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
+        cliIsolated.push('jest')
+        return { command: `${seg} ${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
       }
-    } else if (innerDetected.runner === 'vitest') {
-      const flags = buildVitestFlags(seg, isoRoot, requested, scriptBody)
-      if (flags.length > 0) {
-        const hasDoubleDash = tokens.some((t) => t.unquoted === '--')
-        const sep = (detected.pm === 'npm' && !hasDoubleDash) ? ' -- ' : ' '
-        cliIsolated.push(`npm-script:vitest`)
-        return { command: `${seg}${sep}${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
-      }
-    } else if (innerDetected.runner === 'c8' || innerDetected.runner === 'nyc') {
-      return { command: seg, cliIsolated, unisolatableReason: `indirect_${innerDetected.runner}_script:${detected.scriptName}` }
+      return { command: seg, cliIsolated, unisolatableReason: null }
     }
+
+    if (detected.runner === 'vitest') {
+      const flags = buildVitestFlags(seg, isoRoot, requested, '', platform)
+      if (flags.length > 0) {
+        cliIsolated.push('vitest')
+        return { command: `${seg} ${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
+      }
+      return { command: seg, cliIsolated, unisolatableReason: null }
+    }
+
+    if (detected.runner === 'c8') {
+      if (!requested.coverage && !/(?:^|\s)(?:--reports-dir|--report-dir|-o|--temp-directory)(?:=|\s|$)/.test(seg)) {
+        const tok = tokens[detected.execIdx]
+        const insert = ` --reports-dir=${quoteIsoPath(join(isoRoot, 'coverage'), platform)} --temp-directory=${quoteIsoPath(join(isoRoot, 'c8_tmp'), platform)}`
+        cliIsolated.push('c8')
+        return { command: seg.slice(0, tok.end) + insert + seg.slice(tok.end), cliIsolated, unisolatableReason: null }
+      }
+      return { command: seg, cliIsolated, unisolatableReason: null }
+    }
+
+    if (detected.runner === 'nyc') {
+      if (!requested.coverage && !/(?:^|\s)(?:--report-dir|--reportDir|--temp-dir|--tempDir|--temp-directory)(?:=|\s|$)/.test(seg)) {
+        const tok = tokens[detected.execIdx]
+        const insert = ` --report-dir=${quoteIsoPath(join(isoRoot, 'coverage'), platform)} --temp-dir=${quoteIsoPath(join(isoRoot, 'nyc_output'), platform)}`
+        cliIsolated.push('nyc')
+        return { command: seg.slice(0, tok.end) + insert + seg.slice(tok.end), cliIsolated, unisolatableReason: null }
+      }
+      return { command: seg, cliIsolated, unisolatableReason: null }
+    }
+
+    if (detected.runner === 'eslint') {
+      if (!requested.cache && /(?:^|\s)--cache(?:\s|$)/.test(seg) && !/(?:^|\s)--cache-location(?:=|\s|$)/.test(seg)) {
+        cliIsolated.push('eslint')
+        return { command: `${seg} --cache-location=${quoteIsoPath(join(isoRoot, 'eslintcache'), platform)}`, cliIsolated, unisolatableReason: null }
+      }
+      return { command: seg, cliIsolated, unisolatableReason: null }
+    }
+
+    if (detected.runner === 'pytest') {
+      if (!requested.coverage) {
+        let rewritten = seg
+        let changed = false
+        const htmlDir = quoteIsoPath(join(isoRoot, 'htmlcov'), platform)
+        if (/--cov-report=html(?=\s|$)/.test(rewritten)) {
+          rewritten = rewritten.replace(/--cov-report=html(?=\s|$)/g, `--cov-report=html:${htmlDir}`)
+          changed = true
+        }
+        if (/--cov-report\s+html(?=\s|$)/.test(rewritten)) {
+          rewritten = rewritten.replace(/--cov-report\s+html(?=\s|$)/g, `--cov-report html:${htmlDir}`)
+          changed = true
+        }
+        if (changed) cliIsolated.push('pytest-htmlcov')
+        return { command: rewritten, cliIsolated, unisolatableReason: null }
+      }
+      return { command: seg, cliIsolated, unisolatableReason: null }
+    }
+
+    if (detected.runner === 'npm-script') {
+      const scriptBody = readPackageScript(workdir, detected.scriptName)
+      if (!scriptBody) {
+        return { command: seg, cliIsolated, unisolatableReason: null }
+      }
+      if (hasUnsafeShellConstructsForRewrite(scriptBody) || splitTopLevelAndSegments(scriptBody).length > 1) {
+        return { command: seg, cliIsolated, unisolatableReason: `chained_package_script:${detected.scriptName}` }
+      }
+      const scriptTokens = tokenizeQuotedWords(scriptBody)
+      if (!scriptTokens || scriptTokens.length === 0) {
+        return { command: seg, cliIsolated, unisolatableReason: null }
+      }
+      const innerDetected = detectDirectRunner(scriptTokens, findExecutableStart(scriptTokens))
+      if (!innerDetected) {
+        return { command: seg, cliIsolated, unisolatableReason: null }
+      }
+      if (innerDetected.runner === 'jest') {
+        const flags = buildJestFlags(seg, isoRoot, requested, scriptBody, platform)
+        if (flags.length > 0) {
+          const hasDoubleDash = tokens.some((t) => t.unquoted === '--')
+          const sep = (detected.pm === 'npm' && !hasDoubleDash) ? ' -- ' : ' '
+          cliIsolated.push(`npm-script:jest`)
+          return { command: `${seg}${sep}${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
+        }
+      } else if (innerDetected.runner === 'vitest') {
+        const flags = buildVitestFlags(seg, isoRoot, requested, scriptBody, platform)
+        if (flags.length > 0) {
+          const hasDoubleDash = tokens.some((t) => t.unquoted === '--')
+          const sep = (detected.pm === 'npm' && !hasDoubleDash) ? ' -- ' : ' '
+          cliIsolated.push(`npm-script:vitest`)
+          return { command: `${seg}${sep}${flags.join(' ')}`, cliIsolated, unisolatableReason: null }
+        }
+      } else if (innerDetected.runner === 'c8' || innerDetected.runner === 'nyc') {
+        return { command: seg, cliIsolated, unisolatableReason: `indirect_${innerDetected.runner}_script:${detected.scriptName}` }
+      }
+    }
+  } catch (err) {
+    if (err?.message === 'unsafe_isolation_path') {
+      return { command: seg, cliIsolated: [], unisolatableReason: 'unsafe_isolation_path' }
+    }
+    throw err
   }
 
   return { command: seg, cliIsolated, unisolatableReason: null }
@@ -517,7 +535,7 @@ function rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested }) {
  * Rewrite eligible runner CLI flags cleanly across single-line `&&` segments without
  * touching quotes, heredocs, or pipelines.
  */
-export function rewriteRunnerCommandForIsolation(command, { workdir = '', isoRoot = '', requested = { coverage: false, cache: false } } = {}) {
+export function rewriteRunnerCommandForIsolation(command, { workdir = '', isoRoot = '', requested = { coverage: false, cache: false }, platform = process.platform } = {}) {
   if (!command || typeof command !== 'string' || !isoRoot) {
     return { command, cliIsolated: [], unisolatableReason: null }
   }
@@ -529,7 +547,7 @@ export function rewriteRunnerCommandForIsolation(command, { workdir = '', isoRoo
   const cliIsolated = []
   let unisolatableReason = null
   for (const seg of segments) {
-    const res = rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested })
+    const res = rewriteSegmentForIsolation(seg, { workdir, isoRoot, requested, platform })
     outSegments.push(res.command)
     if (res.cliIsolated.length > 0) cliIsolated.push(...res.cliIsolated)
     if (!unisolatableReason && res.unisolatableReason) unisolatableReason = res.unisolatableReason
@@ -700,6 +718,8 @@ export function planIsolatedCheckCommand(command, {
   isoRoot = '',
   getIsoRoot = null,
   requested = { coverage: false, cache: false, coverageScope: 'none', exactCoveragePaths: new Set() },
+  platform = process.platform,
+  shell = 'bash',
 } = {}) {
   if (!command || typeof command !== 'string' || (!isoRoot && !getIsoRoot)) {
     return { planned: false, command, runner: null, kind: null, reason: 'missing_input' }
@@ -760,7 +780,11 @@ export function planIsolatedCheckCommand(command, {
         for (const r of reporters) flags.push(`--coverageReporters=${r}`)
       }
       if (!requested.cache && !/(?:^|\s)--cache(?:Directory|-directory)(?:=|\s|$)/.test(hay)) {
-        flags.push(`--cacheDirectory=${shellQuote(join(isoRoot, 'jest_cache'))}`)
+        try {
+          flags.push(`--cacheDirectory=${quoteIsoPath(join(isoRoot, 'jest_cache'), platform)}`)
+        } catch {
+          return { planned: false, command, runner: effectiveRunner, kind: null, reason: 'unsafe_isolation_path' }
+        }
       }
       if (flags.length > 0) {
         const hasDoubleDash = tokens.some((t) => t.unquoted === '--')
@@ -779,8 +803,37 @@ export function planIsolatedCheckCommand(command, {
     return { planned: false, command, runner: effectiveRunner, kind: null, reason: 'no_exact_reporter_plan' }
   }
 
-  // 2. Pytest cache/coverage isolation via single-line env prefix (only when needed)
+  // 2. Pytest cache/coverage isolation
   if (effectiveRunner === 'pytest') {
+    if (platform === 'win32') {
+      const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested, platform })
+      if (rw.unisolatableReason === 'unsafe_isolation_path') {
+        return { planned: false, command, runner: 'pytest', kind: null, reason: 'unsafe_isolation_path' }
+      }
+      const normRoot = normalizeIsoPath(isoRoot, 'win32')
+      if (!isWinQuotableIsoPath(normRoot)) {
+        return { planned: false, command, runner: 'pytest', kind: null, reason: 'unsafe_isolation_path' }
+      }
+      const flags = []
+      if (!requested?.cache) {
+        if (!seg.includes('cache_dir')) flags.push(`-o "cache_dir=${normRoot}/pytest_cache"`)
+        if (!/--basetemp(?:=|\s|$)/.test(seg)) flags.push(`--basetemp="${normRoot}/pytest_tmp"`)
+      }
+      const nextCmd = flags.length > 0 ? `${rw.command} ${flags.join(' ')}` : rw.command
+      if (nextCmd !== command) {
+        return {
+          planned: true,
+          command: nextCmd,
+          runner: 'pytest',
+          kind: 'isolated_pytest_cli_win32',
+          platform: 'win32',
+          shell,
+          preservesThreshold: true,
+          reason: null,
+        }
+      }
+      return { planned: false, command, runner: 'pytest', kind: null, reason: 'already_isolated' }
+    }
     const envPrefixes = []
     if (!requested?.cache) {
       const pytestCache = join(isoRoot, 'pytest_cache')
@@ -789,7 +842,7 @@ export function planIsolatedCheckCommand(command, {
       }
       envPrefixes.push(`PYTHONPYCACHEPREFIX=${shellQuote(join(isoRoot, 'pycache'))}`)
     }
-    const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested })
+    const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested, platform })
     if (!requested?.coverage && /(?:^|\s)--cov(?:=|\s|$)/.test(`${seg} ${scriptBody}`)) {
       envPrefixes.push(`COVERAGE_FILE=${shellQuote(join(isoRoot, 'coverage', '.coverage'))}`)
     }
@@ -808,7 +861,7 @@ export function planIsolatedCheckCommand(command, {
   }
 
   // 3. Jest / Vitest / c8 / nyc / eslint CLI flags
-  const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested })
+  const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested, platform })
   if (rw.command !== seg && rw.cliIsolated.length > 0) {
     return {
       planned: true,
@@ -839,6 +892,8 @@ export function adviseContractArtifactIsolation({
   getIsoRoot = null,
   requested = { coverage: false, cache: false, coverageScope: 'none', exactCoveragePaths: new Set(), any: false },
   baselineDigests = new Map(),
+  platform = process.platform,
+  shell = 'bash',
 } = {}) {
   if (requested?.coverage && requested?.cache && requested?.coverageScope !== 'exact') {
     return { suggestions: [], advisoryText: '' }
@@ -861,7 +916,7 @@ export function adviseContractArtifactIsolation({
   const hasBaselineCoverage = [...(baselineDigests?.keys?.() || [])].some((k) => COVERAGE_ARTIFACT_PATH_RE.test(k))
   const suggestions = []
   for (const item of candidates) {
-    const plan = planIsolatedCheckCommand(item.command, { workdir, getIsoRoot: resolveIsoRoot, requested })
+    const plan = planIsolatedCheckCommand(item.command, { workdir, getIsoRoot: resolveIsoRoot, requested, platform, shell })
     if (plan.planned) {
       suggestions.push({
         checkId: item.checkId,
@@ -995,6 +1050,34 @@ export class ArtifactIsolationManager {
     }
   }
 
+  /** Plan an isolated command BEFORE contract approval/binding. */
+  planCommandIsolation({
+    sessionId,
+    command,
+    workdir = '',
+    workspaceRoot = '',
+    requested = { coverage: false, cache: false },
+    platform = process.platform,
+    shell = 'bash',
+  } = {}) {
+    if (!command || typeof command !== 'string') {
+      return { planned: false, command, runner: null, kind: null, reason: 'empty_command' }
+    }
+    const isoRoot = this.getSessionRoot(sessionId, workspaceRoot, workdir)
+    return planIsolatedCheckCommand(command, {
+      workdir: workdir || workspaceRoot || '',
+      isoRoot,
+      requested: requested || { coverage: false, cache: false },
+      platform,
+      shell,
+    })
+  }
+
+  /**
+   * Runtime verification for `tools/execute`, where DSH deep-freezes `exec.arguments`.
+   * Never fabricates a rewritten command as if it were executed; only reports
+   * `isolated: true` when the incoming command is already pre-isolated.
+   */
   prepareBashIsolation({
     sessionId,
     command,
@@ -1022,134 +1105,42 @@ export class ArtifactIsolationManager {
     const check = splitTopLevelAndSegments(command).some(segment => {
       const words = tokenizeQuotedWords(segment)
       const runner = words && detectDirectRunner(words, findExecutableStart(words))
-      // `-v` can be verbosity, not a request for a version.
       return runner && !/^(?:--help|-h|--version|--showConfig|--listTests)$/.test(words[runner.execIdx + 1]?.unquoted)
     })
     if (!check) return { isolated: false, reason: 'no_isolation_needed', command }
     const isoRoot = this.getSessionRoot(sessionId, workspaceRoot, workdir)
     const effectiveWorkdir = workdir || workspaceRoot || ''
-
-    if (platform === 'win32') {
-      const winIso = (sub) => join(isoRoot, sub).replace(/\\/g, '/')
-      const isPwsh = String(shell || '').toLowerCase() === 'pwsh' || String(shell || '').toLowerCase() === 'powershell'
-      const rw = rewriteRunnerCommandForIsolation(command, {
-        workdir: effectiveWorkdir,
-        isoRoot: isoRoot.replace(/\\/g, '/'),
-        requested: requested || { coverage: false, cache: false },
-      })
-      if (isPwsh) {
-        const pwshLines = []
-        const envIsolated = []
-        if (!requested?.cache) {
-          const envMap = [
-            ['PYTHONPYCACHEPREFIX', winIso('pycache')],
-            ['MYPY_CACHE_DIR', winIso('mypy_cache')],
-            ['RUFF_CACHE_DIR', winIso('ruff_cache')],
-            ['HYPOTHESIS_STORAGE_DIRECTORY', winIso('hypothesis')],
-          ]
-          for (const [key, val] of envMap) {
-            pwshLines.push(`if (-not $env:${key}) { $env:${key} = ${pwshQuote(val)} }`)
-            envIsolated.push(key)
-          }
-          const pytestCache = winIso('pytest_cache')
-          if (WIN_SAFE_PATH_RE.test(pytestCache) && !command.includes('cache_dir')) {
-            pwshLines.push(`if (-not ($env:PYTEST_ADDOPTS -match 'cache_dir')) { $env:PYTEST_ADDOPTS = (($env:PYTEST_ADDOPTS, ${pwshQuote(`-o cache_dir=${pytestCache}`)}) | Where-Object { $_ }) -join ' ' }`)
-            envIsolated.push('PYTEST_ADDOPTS')
-          }
-        }
-        if (!requested?.coverage) {
-          pwshLines.push(`if (-not $env:COVERAGE_FILE) { $env:COVERAGE_FILE = ${pwshQuote(winIso('coverage/.coverage'))} }`)
-          envIsolated.push('COVERAGE_FILE')
-        }
-        const finalCommand = pwshLines.length > 0 ? `${pwshLines.join('\n')}\n${rw.command}` : rw.command
-        return {
-          isolated: true,
-          platform: 'win32',
-          shell: 'pwsh',
-          isoRoot,
-          command: finalCommand,
-          envIsolated,
-          cliIsolated: rw.cliIsolated,
-          unisolatableReason: rw.unisolatableReason,
-        }
-      }
-      // Non-pwsh Windows shells: apply pure CLI-flag rewrites without POSIX preambles.
-      const words = tokenizeQuotedWords(command.trim())
-      const runner = words && detectDirectRunner(words, findExecutableStart(words))
-      if (runner?.runner === 'pytest' && !requested?.cache && !command.includes('cache_dir')) {
-        const pytestCache = winIso('pytest_cache')
-        if (WIN_SAFE_PATH_RE.test(pytestCache)) {
-          const baseTemp = winIso('pytest_tmp')
-          return {
-            isolated: true,
-            platform: 'win32',
-            shell,
-            isoRoot,
-            command: `${rw.command} -o ${cliDoubleQuote(`cache_dir=${pytestCache}`)} --basetemp=${cliDoubleQuote(baseTemp)}`,
-            envIsolated: [],
-            cliIsolated: [...rw.cliIsolated, 'pytest-cache-dir'],
-            unisolatableReason: rw.unisolatableReason,
-          }
-        }
-      }
-      if (rw.cliIsolated.length > 0 && rw.command !== command) {
-        return {
-          isolated: true,
-          platform: 'win32',
-          shell,
-          isoRoot,
-          command: rw.command,
-          envIsolated: [],
-          cliIsolated: rw.cliIsolated,
-          unisolatableReason: rw.unisolatableReason,
-        }
-      }
-      return { isolated: false, reason: 'non_posix_platform', command }
-    }
-    const preambleLines = []
-    const envIsolated = []
-
-    if (!requested?.cache) {
-      const envMap = [
-        ['PYTHONPYCACHEPREFIX', join(isoRoot, 'pycache')],
-        ['MYPY_CACHE_DIR', join(isoRoot, 'mypy_cache')],
-        ['RUFF_CACHE_DIR', join(isoRoot, 'ruff_cache')],
-        ['HYPOTHESIS_STORAGE_DIRECTORY', join(isoRoot, 'hypothesis')],
-      ]
-      for (const [key, val] of envMap) {
-        preambleLines.push(`[ -n "\${${key}:-}" ] || export ${key}=${shellQuote(val)}`)
-        envIsolated.push(key)
-      }
-      const pytestCache = join(isoRoot, 'pytest_cache')
-      if (POSIX_SAFE_PATH_RE.test(pytestCache) && !command.includes('cache_dir')) {
-        preambleLines.push(`case " \${PYTEST_ADDOPTS:-} " in *"cache_dir"*) ;; *) export PYTEST_ADDOPTS="\${PYTEST_ADDOPTS:+\${PYTEST_ADDOPTS} }-o cache_dir=${pytestCache}" ;; esac`)
-        envIsolated.push('PYTEST_ADDOPTS')
-      }
-    }
-
-    if (!requested?.coverage) {
-      const covFile = join(isoRoot, 'coverage', '.coverage')
-      preambleLines.push(`[ -n "\${COVERAGE_FILE:-}" ] || export COVERAGE_FILE=${shellQuote(covFile)}`)
-      envIsolated.push('COVERAGE_FILE')
-    }
-
-    const rewrite = rewriteRunnerCommandForIsolation(command, {
+    const planned = planIsolatedCheckCommand(command, {
       workdir: effectiveWorkdir,
       isoRoot,
       requested: requested || { coverage: false, cache: false },
+      platform,
+      shell,
     })
-
-    const finalCommand = preambleLines.length > 0
-      ? `${preambleLines.join('\n')}\n${rewrite.command}`
-      : rewrite.command
-
+    if (!planned.planned && (planned.reason === 'already_isolated' || planned.reason === 'no_isolation_needed')) {
+      return {
+        isolated: true,
+        mode: 'preplanned_command_verified',
+        platform,
+        shell,
+        isoRoot,
+        command,
+        envIsolated: [],
+        cliIsolated: [],
+        unisolatableReason: null,
+      }
+    }
     return {
-      isolated: true,
+      isolated: false,
+      reason: 'runtime_args_frozen_requires_preplanned_command',
+      platform,
+      shell,
       isoRoot,
-      command: finalCommand,
-      envIsolated,
-      cliIsolated: rewrite.cliIsolated,
-      unisolatableReason: rewrite.unisolatableReason,
+      command,
+      suggestedCommand: planned.planned ? planned.command : null,
+      envIsolated: [],
+      cliIsolated: [],
+      unisolatableReason: planned.planned ? null : planned.reason,
     }
   }
 }

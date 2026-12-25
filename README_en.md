@@ -12,12 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.1.0" src="https://img.shields.io/badge/Version-1.1.0-3b82f6?style=flat-square" alt="Version 1.1.0" />
+  <img id="Version-1.1.1" src="https://img.shields.io/badge/Version-1.1.1-3b82f6?style=flat-square" alt="Version 1.1.1" />
 </p>
 
 ---
 
-> **`dsh-orchestrator v1.1.0` is released.** This release decouples turn-scoped guard stops (`stopTurnOnGuardViolation`) and read-only tool hiding (`hideDisallowedToolsInPlan`) into ordinary mode, adds UI controls for `contractMode` and a read-only reconcile card, optional persistent host quota (`persistHostQuota`), unified 4-store health reporting, `inline` contract eligibility, and Windows `pwsh` / CLI test isolation. [Install Guide](docs/INSTALL.md) · [Config Reference](docs/CONFIG.md) · [Changelog](CHANGELOG.md) · [Limitations](docs/LIMITATIONS.md)
+> **`dsh-orchestrator v1.1.1` is released.** Fixes all 5 P1 and 3 P2 findings from the v1.1.0 code review: `inline` `checkPlanGate` parity, full `stopTurnOnGuardViolation` denial coverage, end-to-end tool visibility lifecycle sync & strict init ordering, durable corrupt-lock & synchronous `persistHostQuota` writes, pre-approval Windows isolation planning (with spaces/Unicode paths) & honest frozen-args runtime verification, approval `executionMode`/`configGen` pinning, `inspectReconcile` Isolated Worker reporting, and owner-only `storageHealth` diagnostics. [Changelog](CHANGELOG.md) · [Install Guide](docs/INSTALL.md) · [Config Reference](docs/CONFIG.md)
 
 ## Quick start
 
@@ -206,6 +206,7 @@ Historical rows reflect packaging time. One later RC9 reviewer-only live task wi
 
 | Plugin version | Declared DSH range | Node.js | Notes |
 |---|---|---|---|
+| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Bugfix release fixing 5 P1 & 3 P2 review findings: `inline` `checkPlanGate` enforcement, complete guard-stop denial coverage, end-to-end tool visibility sync, durable corrupt quota lock + sync writes, pre-approval Windows isolation & honest frozen-args check, approval mode/config pinning, Worker reconcile details, and non-owner `storageHealth` allow-list. |
 | `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Official release. Ordinary-mode turn-scoped guard stop (`stopTurnOnGuardViolation`), read-only tool hiding (`hideDisallowedToolsInPlan`), UI contract controls & reconcile card, optional persistent host quota (`persistHostQuota`), unified 4-store health, `inline` contract mode support, and Windows test isolation. |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Separate offline candidate. Dedicated violation lock, tool and request checks, owner-only host quota. |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Local build only. Requires `remoteAccess`. The declared range does not imply testing on every host. |

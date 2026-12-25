@@ -33,6 +33,11 @@ function normTextForQuote(s) {
     .toLowerCase()
 }
 
+/** Return true when `executionMode` supports `contractMode: "on"`. */
+export function isContractExecutionModeSupported(executionMode) {
+  return ['auto', 'inline'].includes(executionMode || 'auto')
+}
+
 /**
  * Check whether an agent/session is eligible for the v0.9.0 `contractMode: "on"` path.
  * Ineligible sessions fall back to the legacy compatibility path before contract activation.
@@ -48,7 +53,7 @@ export function evaluateContractEligibility({
   const reasons = []
   if ((effective?.contractMode || 'off') !== 'on') reasons.push('contract_mode_not_on')
   if (!effective?.enabled || !effective?.planner || !effective?.executor) reasons.push('orchestrator_not_ready')
-  if (!['auto', 'inline'].includes(effective?.executionMode || 'auto')) reasons.push('fixed_execution_mode')
+  if (!isContractExecutionModeSupported(effective?.executionMode)) reasons.push('fixed_execution_mode')
   if (state?.phase === 'direct') reasons.push('direct_mode')
   if (Number(activeWorkerCount) > 0) reasons.push('active_workers_running')
   if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(rt?.lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {

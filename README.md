@@ -12,12 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.1.0" src="https://img.shields.io/badge/Version-1.1.0-3b82f6?style=flat-square" alt="Version 1.1.0" />
+  <img id="Version-1.1.1" src="https://img.shields.io/badge/Version-1.1.1-3b82f6?style=flat-square" alt="Version 1.1.1" />
 </p>
 
 ---
 
-> **`dsh-orchestrator v1.1.0` 已正式发布。** 本版将严格模式中的按轮次越界中止（`stopTurnOnGuardViolation`）与规划/终审工具隐藏（`hideDisallowedToolsInPlan`）解耦并下放给常规模式，补齐 UI 契约模式开关与只读对账卡片、可选持久化宿主额度（`persistHostQuota`）、统一四存储健康告警，并将 `contractMode: "on"` 拓展至 `inline` 模式及 Windows `pwsh` / CLI 隔离支持。[安装指南](docs/INSTALL.md) · [配置参考](docs/CONFIG.md) · [变更日志](CHANGELOG.md) · [已知限制](docs/LIMITATIONS.md)
+> **`dsh-orchestrator v1.1.1` 已发布。** 修复了 v1.1.0 代码审查发现的全部 5 项 P1 与 3 项 P2 问题：`inline` 模式 `checkPlanGate` 守卫一致性、全部契约拒绝分支联动 `stopTurnOnGuardViolation`、全阶段切换工具可见性同步与严格模式初始化顺序、宿主额度账本损坏跨重启持久锁定与同步写入、Windows 带空格/中文路径预绑定隔离及冻结参数诚实校验、审批期 `executionMode`/`configGen` 失效、`inspectReconcile` Isolated Worker 明细及非 Owner `storageHealth` 白名单脱敏。[变更日志](CHANGELOG.md) · [安装指南](docs/INSTALL.md) · [配置参考](docs/CONFIG.md)
 
 ## 快速上手
 
@@ -206,6 +206,7 @@ flowchart LR
 
 | 插件版本 | 声明的 DSH 范围 | Node.js | 备注 |
 |---|---|---|---|
+| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 缺陷修复版。修复 5 项 P1 与 3 项 P2：`inline` `checkPlanGate` 强拦截、全拒绝分支强停、全生命周期工具可见性同步、额度账本损坏持久锁定与同步落盘、Windows 预绑定隔离与诚实冻结校验、审批配置锁定、Worker 对账明细与非 Owner `storageHealth` 白名单。 |
 | `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 正式版。普通模式按轮次越界强停（`stopTurnOnGuardViolation`）与规划/终审工具隐藏（`hideDisallowedToolsInPlan`）、UI 契约开关与对账卡片、可选持久化宿主额度（`persistHostQuota`）、四存储健康汇总、`inline` 契约支持与 Windows 测试隔离。 |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独立离线候选。专用越界锁停、工具与请求核查、所有者可见的宿主额度。 |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 仅本地构建。需要 `remoteAccess`，声明范围不代表已逐一实测。 |

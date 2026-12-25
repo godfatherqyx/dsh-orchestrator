@@ -42,27 +42,28 @@ function bindRequests(dependencies) {
       return { ok: false, error: 'Forbidden: only the host owner can change global settings or pricing.' }
     }
     const canAccessSession = createSessionAccessCheck(ctx, invocation)
-    const api = createOrchestratorRemote({ ...remoteDependencies, canAccessSession }, shared)
-    if (method !== 'getState') return api[method](...args)
-
-    // Host-wide usage belongs only on this reply, never on the shared snapshot
-    // or in the Remote core (which also builds mutation replies and reports).
     const { request, signal } = invocation
     const peerSignal = peer.signal
     const isLiveOwner = () => ctx.invocation === invocation && invocation.request === request
       && matchesRequest(invocation, method) && invocation.peer === peer && peer.principal === principal
       && Object.hasOwn(principal, 'kind') && principal.kind === 'owner'
-      // For host usage, require independent peer and request lifetimes.
+      // For host usage and owner diagnostics, require independent peer and request lifetimes.
       && peerSignal !== signal && peer.signal === peerSignal && invocation.signal === signal
       && liveSignal(peerSignal) && liveSignal(signal)
     const ownerAtEntry = isLiveOwner()
+    const isOwnerCaller = () => ownerAtEntry && isLiveOwner()
+    const api = createOrchestratorRemote({ ...remoteDependencies, canAccessSession, isOwnerCaller }, shared)
+    if (method !== 'getState') return api[method](...args)
+
+    // Host-wide usage belongs only on this reply, never on the shared snapshot
+    // or in the Remote core (which also builds mutation replies and reports).
     const [sessionId] = args
     return api.getState(sessionId).then(state => {
       // Session permission is independent of ownership, including after the catalog wait.
       if (sessionId != null && sessionId !== '' && !canAccessSession(sessionId)) {
         throw new Error('Forbidden: caller does not have access to this session.')
       }
-      if (!ownerAtEntry || !isLiveOwner() || typeof readHostLlmStreamAttempts !== 'function'
+      if (!isOwnerCaller() || typeof readHostLlmStreamAttempts !== 'function'
           || typeof readHostLlmStreamEvents !== 'function') return state
       const hostLlmStreamAttempts = readHostLlmStreamAttempts()
       if (!hostLlmStreamAttempts) return state
@@ -144,7 +145,7 @@ export default class OrchestratorService extends Service {
       const initialQuota = await this.quotaStore.load()
       quotaPersistence = {
         ...initialQuota,
-        onUpdate: (snapshot) => { void this.quotaStore.scheduleSave(snapshot) },
+        onUpdate: (snapshot) => { this.quotaStore.saveSync(snapshot) },
         flush: () => this.quotaStore.flush(),
       }
     }

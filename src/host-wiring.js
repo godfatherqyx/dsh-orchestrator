@@ -457,22 +457,50 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   function record(code) {
     if (events.length === 20) events.shift()
     events.push({ code, used, remaining: Math.max(0, limit - used), blocked })
-    quotaPersistence?.onUpdate?.({
-      used,
-      blocked,
-      events: events.map((e) => ({ code: e.code, used: e.used, blocked: e.blocked })),
-    })
+  }
+  function persistCurrent(strictThrow = false) {
+    if (!quotaPersistence?.onUpdate) return true
+    try {
+      quotaPersistence.onUpdate({
+        used,
+        blocked,
+        events: events.map((e) => ({ code: e.code, used: e.used, blocked: e.blocked })),
+      })
+      return true
+    } catch {
+      if (strictThrow) return false
+      return true
+    }
+  }
+  function limitError() {
+    const code = 'ORCHESTRATOR_REQUEST_LIMIT'
+    return Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
   }
   function admit(_options, next) {
     if (used >= limit) {
       blocked++
       record('LIMIT_REJECTED')
-      const code = 'ORCHESTRATOR_REQUEST_LIMIT'
-      throw Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
+      persistCurrent(false)
+      throw limitError()
     }
     // Reserve synchronously before downstream dispatch. Failed attempts never refund a slot.
+    const prevUsed = used
+    const prevEventsLen = events.length
+    const prevFirst = events.length === 20 ? events[0] : null
     used++
     record('ADMITTED')
+    if (!persistCurrent(true)) {
+      // Fail closed if durable quota persistence fails before upstream dispatch.
+      if (prevFirst) {
+        events.pop()
+        events.unshift(prevFirst)
+      } else {
+        events.length = prevEventsLen
+      }
+      used = Math.max(prevUsed, limit)
+      blocked++
+      throw limitError()
+    }
     return next()
   }
   ctx.effect(() => {
@@ -551,6 +579,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       return
     }
     const disposers = []
+    if (strict) controller.bindStrictAgent?.(agent)
     controller.onAgentCreated(agent)
     disposers.push(agent.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
       if (!strict?.stopped) controller.onInboxClaimed(target, message, turn)
@@ -700,8 +729,13 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     }
     // Already planned and guarded. Do not propose a second command or add
     // asynchronous advisory scans between authorization and the tool body.
-    const stopped = message => ({ isError: true, error: { message, info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } },
-      content: [{ type: 'text', text: message }] })
+    const stopped = (message, reason = message) => {
+      if (!strict && controller.shouldStopTurnOnGuard?.(exec?.agent)) {
+        controller.triggerOrdinaryTurnGuardStop?.(exec.agent, { toolName: exec?.name, reason })
+      }
+      return { isError: true, error: { message, info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } },
+        content: [{ type: 'text', text: message }] }
+    }
     const planned = controller.contractRuntime?.startPlannedCheck?.(exec)
     if (planned?.denied) return stopped(`Check paused: ${planned.denied}. Not executed. Re-plan.`)
     if (planned) return runNext()

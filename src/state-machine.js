@@ -466,6 +466,39 @@ export class OrchestratorController {
     return this.runtime.get(agent.id)?.turnDispatchAbort?.signal || null
   }
 
+  shouldStopTurnOnGuard(agent) {
+    if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return false
+    const effective = this.store.getEffective(agent.id)
+    return Boolean(this.isReady(effective) && effective.stopTurnOnGuardViolation === true)
+  }
+
+  isStrictAgent(agent) {
+    return Boolean(agent && this.#strictAgents.has(agent))
+  }
+
+  syncSessionPhaseTools(sessionId, agent = null) {
+    const target = agent || this._agents.get(sessionId)
+    if (target) this.syncPhaseToolVisibility(target)
+  }
+
+  /**
+   * Probe an agent tool's real host availability without our own temporary
+   * ordinary-mode read-only hide restriction masking Executor capabilities.
+   * Host-level and strict-mode restrictions are always preserved.
+   */
+  probeAgentToolUnrestricted(agent, toolName) {
+    if (!agent?.ctx?.tools || typeof agent.ctx.tools.get !== 'function') return undefined
+    if (this.#strictAgents.has(agent) || !this.#toolRestrictions.has(agent)) {
+      return agent.ctx.tools.get(toolName, agent)
+    }
+    this._disposeToolRestriction(agent)
+    try {
+      return agent.ctx.tools.get(toolName, agent)
+    } finally {
+      this.syncPhaseToolVisibility(agent)
+    }
+  }
+
   triggerOrdinaryTurnGuardStop(agent, { toolName = '', reason = '' } = {}) {
     if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return
     const sessionId = agent.id
@@ -523,7 +556,7 @@ export class OrchestratorController {
     const shouldFilter = this.isReady(effective)
       && Boolean(effective.hideDisallowedToolsInPlan)
       && Boolean(effective.enforceReadOnlyInPlan)
-      && ((phase === 'planning' && !rt?.plannerSelfExecuting) || phase === 'reviewing')
+      && ((phase === 'planning' && (!rt?.plannerSelfExecuting || Boolean(effective.blockShellInPlan))) || phase === 'reviewing')
     if (!shouldFilter) {
       this._disposeToolRestriction(agent)
       return
@@ -1224,6 +1257,7 @@ export class OrchestratorController {
         })
       }
       this.store.scheduleSave()
+      this.syncSessionPhaseTools(sessionId, liveAgent)
       return { ok: true, mode, phase: state.phase, directOnce: state.directOnce }
     }
 
@@ -1244,6 +1278,7 @@ export class OrchestratorController {
     state.updatedAt = Date.now()
     this._resetPhaseRuntime(rt)
     rt.configGen = (rt.configGen || 0) + 1
+    this.syncSessionPhaseTools(sessionId, liveAgent)
 
     if (wasDirect) {
       this.store.pushHistory(sessionId, {
@@ -1496,6 +1531,7 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
     const strict = this.#strictAgents.has(agent)
+    if (!strict) this.syncPhaseToolVisibility(agent)
     if (!strict && rt.turnGuardStop) {
       return { kind: 'reject', reason: 'ORCHESTRATOR_GUARD_VIOLATION' }
     }
@@ -2200,6 +2236,7 @@ export class OrchestratorController {
                 ...(detailSnippet ? { reason: detailSnippet } : {}),
               })
               this.store.scheduleSave()
+              this.syncSessionPhaseTools(sessionId, liveAgent)
               return
             }
           }
@@ -2250,6 +2287,7 @@ export class OrchestratorController {
               ...(rt.lastToolErrorSnippet ? { reason: rt.lastToolErrorSnippet } : {}),
             })
             this.store.scheduleSave()
+            this.syncSessionPhaseTools(sessionId, liveAgent)
             return
           }
         } else {
@@ -2527,12 +2565,14 @@ export class OrchestratorController {
         state.phase = 'planning'
         state.executorStepsSinceReview = 0
         state.updatedAt = Date.now()
+        this.syncSessionPhaseTools(sessionId, agent)
         this.store.scheduleSave()
         return false
       }
       state.phase = dedicated ? 'reviewing' : 'planning'
       state.executorStepsSinceReview = 0
       state.updatedAt = Date.now()
+      this.syncSessionPhaseTools(sessionId, agent)
       rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
       rt.activeReviewKind = 'final_review'
       rt.compactedBeforeFinalReview = false
@@ -2607,6 +2647,7 @@ export class OrchestratorController {
           summary: 'Direct Executor (once) finished; restored Orchestrated mode',
         })
         this._trySelectModel(agent, effective.planner)
+        this.syncSessionPhaseTools(sessionId, agent)
         this.store.scheduleSave()
       }
       return
@@ -2618,6 +2659,7 @@ export class OrchestratorController {
       state.phase = 'planning'
       state.updatedAt = Date.now()
       this._trySelectModel(agent, effective.planner)
+      this.syncSessionPhaseTools(sessionId, agent)
       this.store.scheduleSave()
       return
     }
@@ -2978,7 +3020,7 @@ export class OrchestratorController {
       && Array.isArray(assembly.tools)
       && Boolean(effective.hideDisallowedToolsInPlan)
       && Boolean(effective.enforceReadOnlyInPlan)
-      && ((phase === 'planning' && !rt?.plannerSelfExecuting) || phase === 'reviewing')
+      && ((phase === 'planning' && (!rt?.plannerSelfExecuting || Boolean(effective.blockShellInPlan))) || phase === 'reviewing')
     return {
       ...assembly,
       ...(shouldFilterTools ? {
@@ -3022,16 +3064,22 @@ export class OrchestratorController {
         info: { name: 'OrchestratorGuard', code: 'ORCHESTRATOR_GUARD_VIOLATION' },
       }
     }
+    const deny = (denial) => {
+      if (denial && !this.#strictAgents.has(agent) && this.isReady(effective) && effective.stopTurnOnGuardViolation === true) {
+        this.triggerOrdinaryTurnGuardStop(agent, { toolName: execution?.name, reason: denial.reason })
+      }
+      return denial
+    }
     const contract = rt?.contract
     const gate = rt?.checkPlanGate
-    if (gate && effective.enabled && effective.contractMode === 'on' && effective.executionMode === 'auto' &&
+    if (gate && effective.enabled && effective.contractMode === 'on' &&
         SHELL_TOOLS.has(execution.name) && (!gate.plan || gate.plan !== contract?.executionPlan)) {
-      return { reason: 'No test command authorized. Stop and obtain a confirmed, bound test plan before using the shell.',
-        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } }
+      return deny({ reason: 'No test command authorized. Stop and obtain a confirmed, bound test plan before using the shell.',
+        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } })
     }
     if (contract?.awaitingCheckPlan && SHELL_TOOLS.has(execution.name)) {
-      return { reason: 'No test command authorized. Bind the final check plan before running the shell.',
-        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } }
+      return deny({ reason: 'No test command authorized. Bind the final check plan before running the shell.',
+        info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } })
     }
     const planned = contract?.executionPlan && SHELL_TOOLS.has(execution.name)
     if (planned && !this.isReady(effective)) return { reason: 'Execution plan is no longer active; re-plan.' }
@@ -3041,7 +3089,7 @@ export class OrchestratorController {
         : undefined
     }
     if (isContractTool && !this.isContractPathActive(sessionId)) {
-      return { reason: `Tool "${CONTRACT_TOOL}" is only available when contractMode is "on" on an eligible active session.` }
+      return deny({ reason: `Tool "${CONTRACT_TOOL}" is only available when contractMode is "on" on an eligible active session.` })
     }
     const state = this.store.ensureSession(sessionId)
     if (isContractTool && execution?.callId && rt) {
@@ -3086,18 +3134,9 @@ export class OrchestratorController {
         })
       },
     })
-    if (denial) {
-      if (!this.#strictAgents.has(agent) && effective.stopTurnOnGuardViolation === true) {
-        this.triggerOrdinaryTurnGuardStop(agent, { toolName: execution?.name, reason: denial.reason })
-      }
-      return denial
-    }
+    if (denial) return deny(denial)
     if (!planned) return undefined
-    const planDenial = this.contractRuntime.guardPlannedCheck(execution, rt, effective)
-    if (planDenial && !this.#strictAgents.has(agent) && effective.stopTurnOnGuardViolation === true) {
-      this.triggerOrdinaryTurnGuardStop(agent, { toolName: execution?.name, reason: planDenial.reason })
-    }
-    return planDenial
+    return deny(this.contractRuntime.guardPlannedCheck(execution, rt, effective))
   }
 
   isContractPathActive(sessionId) {
@@ -3124,7 +3163,15 @@ export class OrchestratorController {
     const state = this.store.getSession(sessionId)
     const readyOrEntered = this.isReady(effective) || Boolean(state?.entered)
     if (!readyOrEntered) return false
-    if (toolName === HANDBACK_TOOL) return !this.isContractExecutionActive(sessionId)
+    if (toolName === HANDBACK_TOOL) {
+      if (this.isContractExecutionActive(sessionId)) return false
+      const phase = state?.phase || 'planning'
+      const rt = this.runtime.get(sessionId)
+      if (isToolHiddenInReadOnlyPhase(HANDBACK_TOOL, phase, effective, { plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting) })) {
+        return false
+      }
+      return true
+    }
     const contractPath = this.isContractPathActive(sessionId)
     if (toolName === CONTRACT_TOOL) return contractPath
     return !contractPath
@@ -3247,6 +3294,9 @@ export class OrchestratorController {
       phase: sourcePhase,
       handoffsInTurn: state.handoffsInTurn,
       turnSeq: this._runtimeFor(sessionId).userTurnSeq || 0,
+      configGen: rt.configGen || 0,
+      executionMode: effective.executionMode || 'auto',
+      contractMode: effective.contractMode || 'off',
     }
 
     if (effective.requireUserApproval) {
@@ -3312,6 +3362,11 @@ export class OrchestratorController {
       }
       if ((this._runtimeFor(sessionId).userTurnSeq || 0) !== approvalToken.turnSeq) {
         throw new Error('A new user turn arrived while waiting for plan approval. The approval no longer applies; re-evaluate the request and call handoff again.')
+      }
+      if ((rt.configGen || 0) !== approvalToken.configGen
+          || (currentEffective.executionMode || 'auto') !== approvalToken.executionMode
+          || (currentEffective.contractMode || 'off') !== approvalToken.contractMode) {
+        throw new Error('Configuration or execution mode changed while waiting for plan approval. No handoff occurred; review current session settings and call handoff again.')
       }
       const routeKey = (r) => `${r?.provider || ''}/${r?.model || ''}@${r?.reasoningEffort || ''}`
       if (routeKey(currentEffective.executor) !== routeKey(effective.executor)
@@ -3425,6 +3480,7 @@ export class OrchestratorController {
         summary,
       })
       this.store.scheduleSave()
+      this.syncSessionPhaseTools(sessionId, agent)
       const advisory = verifyCriteria
         ? 'verifyCommand looked like prose acceptance criteria rather than an executable shell command; folded into plan criteria.'
         : ''
@@ -3719,6 +3775,7 @@ export class OrchestratorController {
           summary: `Spawned Worker ${workerId.slice(0, 12)}: ${summary}`,
         })
         this.store.scheduleSave()
+        this.syncSessionPhaseTools(sessionId, agent)
 
         const splitAdvice = evaluateWorkerSplitAdvice({
           targetFiles: normFiles,
@@ -3843,6 +3900,7 @@ export class OrchestratorController {
     })
 
     this.store.scheduleSave()
+    this.syncSessionPhaseTools(sessionId, agent)
 
     const suggestedVerify = !normVerify && !verifyCriteria ? this._getSuggestedVerifyForRoot(rt.workspaceRoot) : null
     const inlineAdvisories = []
@@ -3933,6 +3991,7 @@ export class OrchestratorController {
     }
 
     this.store.scheduleSave()
+    this.syncSessionPhaseTools(sessionId, agent)
 
     return {
       handedBack: true,

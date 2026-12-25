@@ -5,6 +5,7 @@ import { lstatSync, mkdtempSync, opendirSync, readFileSync, realpathSync } from 
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { detectRequestedArtifacts, externalTempDir, IsolationRootError, planIsolatedCheckCommand } from './artifact-isolation.js'
+import { isContractExecutionModeSupported } from './contract.js'
 import { validateContractVerifyCommand } from './protocol.js'
 
 const hash = data => createHash('sha256').update(data).digest('hex')
@@ -110,7 +111,7 @@ export function needsCheckBinding(contract, workspaceRoot) {
   return /\bjest\b/.test(script) && /(?:^|\s)--coverage\b/.test(script)
 }
 
-export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, sessionId, configGen, requireUserApproval, onControlled }) {
+export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, sessionId, configGen, requireUserApproval, onControlled, platform = process.platform, shell = 'bash' }) {
   const [check] = contract.checks
   if (!workspaceRoot || contract.checks.length !== 1 || contract.verifyCommand || check.when !== 'after' || !check.command) return null
   // Pre-appended npm flags must not turn a literal request into an unplanned
@@ -137,7 +138,7 @@ export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, ses
   const inProject = requested.coverage
   const hasFiles = !!oldDir && occupied(oldRoot)
   // A suggested write target cannot widen the user's project-output scope.
-  if (process.platform === 'win32' || (check.cwd && resolve(cwd, check.cwd) !== cwd) || check.artifact ||
+  if ((check.cwd && resolve(cwd, check.cwd) !== cwd) || check.artifact ||
       requested.cache || scope === 'ambiguous' || (inProject && hasFiles) ||
       (scope === 'exact' && (requested.exactCoveragePaths.size !== 1 || !/^coverage\/coverage-(?:final|summary)\.json$/.test(target))) ||
       [...requested.exactCoverageDirs].some(d => d !== 'coverage') ||
@@ -154,7 +155,7 @@ export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, ses
     outputRoot = mkdtempSync(join(externalTempDir(tmpdir(), [cwd]), 'orchestrator-check-'))
     outputIdentity = identity(outputRoot, true)
   } catch (err) { throw new IsolationRootError(err) }
-  const result = planIsolatedCheckCommand(check.command, { workdir: cwd, isoRoot: outputRoot, requested })
+  const result = planIsolatedCheckCommand(check.command, { workdir: cwd, isoRoot: outputRoot, requested, platform, shell })
   if (!result.planned || !result.preservesThreshold || !validateContractVerifyCommand(result.command).ok) {
     throw Error('no validated full-test plan')
   }
@@ -172,6 +173,7 @@ export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, ses
         : 'No project reports authorized. Keep coverage and cache outside the project.',
     approval: requireUserApproval ? 'user' : 'policy', packageSHA256: digest,
     sessionId, configGen, workspaceIdentity: identity(cwd), outputIdentity, oldDir,
+    ...(shell && shell !== 'bash' ? { shell } : {}),
   })
 }
 
@@ -199,9 +201,9 @@ export function checkDispatch(plan, exec, rt, effective) {
   if (rt.contractApprovalInvalid || rt.contractWriteLocked || rt.checkDispatch?.callId || !exec.callId ||
       c.taskId !== plan.taskId || c.generation !== plan.generation || c.contractRev !== plan.contractRev ||
       c.owner !== plan.owner || c.checks[0]?.id !== plan.checkId || c.checks[0]?.command !== plan.command ||
-      effective.contractMode !== 'on' || !['auto', 'inline'].includes(effective.executionMode || 'auto') || (rt.configGen || 0) !== plan.configGen ||
+      effective.contractMode !== 'on' || !isContractExecutionModeSupported(effective.executionMode) || (rt.configGen || 0) !== plan.configGen ||
       Boolean(effective.requireUserApproval) !== (plan.approval === 'user')) return 'plan_invalid'
-  if (exec.host != null || exec.parent != null || exec.name !== 'bash' || args?.run_in_background ||
+  if (exec.host != null || exec.parent != null || exec.name !== (plan.shell || 'bash') || args?.run_in_background ||
       args?.sandbox_permissions || args?.cwd != null || args?.workingDirectory != null) return 'unsupported_dispatch'
   if (args?.command !== plan.command) return 'command_mismatch'
   return checkPlanDrift(plan, exec.agent, rt.workspaceRoot, args.workdir)

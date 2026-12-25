@@ -1,6 +1,6 @@
-# DSH-Orchestrator (v1.1.0)
+# DSH-Orchestrator (v1.1.1)
 
-> **`dsh-orchestrator v1.1.0`** 提供双层模型编排（`auto` / `inline` / `isolated` / `self`）、契约验证与对账卡片、常规模式按轮次越界中止与只读工具隐藏、统一四存储健康监控、可选持久化宿主额度及 Windows 测试隔离。[安装指南](INSTALL.md) · [快速上手](../README.md#快速上手) · [Quick start](../README_en.md#quick-start)
+> **`dsh-orchestrator v1.1.1`** 提供双层模型编排（`auto` / `inline` / `isolated` / `self`）、契约验证与对账卡片、常规模式按轮次越界中止与只读工具隐藏、统一四存储健康监控（非 Owner 仅返回安全摘要）、持久损坏锁宿主额度及跨平台预绑定测试隔离。[安装指南](INSTALL.md) · [快速上手](../README.md#快速上手) · [Quick start](../README_en.md#quick-start)
 
 规划者提出方案，执行者交付，获授权的角色终审。对明确只需文字、无目标文件和检查项、由评审验收的同会话契约，执行者只交付正文，由宿主自动回交。执行者不得自审。文件任务仍要核对实物；仅有批准或 `1/1` 不能证明已完成结算。
 

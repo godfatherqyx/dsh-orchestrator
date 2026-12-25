@@ -2,6 +2,30 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.1 (2026-12-25)
+
+修复 `v1.1.0` 代码审查发现的全部 **5 项 P1** 与 **3 项 P2** 问题，并新增完整执行链路集成回归测试。
+
+- **P1 #1 · `inline` 模式 `checkPlanGate` 一致性**：抽取 `isContractExecutionModeSupported()` 统一契约执行模式判断；`checkGuard` 对已建立但尚未授权的 `checkPlanGate` 不再限定 `executionMode === 'auto'`，确保 `inline` 模式下被拒绝的原测试命令同样硬拦截。
+- **P1 #2 · `stopTurnOnGuardViolation` 全拒绝分支覆盖**：将 `checkGuard` 内全部活跃会话拒绝分支（`checkPlanGate`、`awaitingCheckPlan`、`isContractPathActive`、`checkToolGuard`、`guardPlannedCheck`）及 `tools/execute` 的 `planned.denied` / `IsolationRootError` 统一收口到 `triggerOrdinaryTurnGuardStop()`。
+- **P1 #3 · 全生命周期工具可见性同步与严格初始化**：新增 `syncSessionPhaseTools()` 并在 `executeHandoff`（`inline`/`self`/`isolated`）、`executeHandback`、`onTurnStopping`、`error_failover`、`direct_failover`、`setDirectMode`、`contract-runtime` 阶段切换及 RPC/CLI 配置变更时同步更新 `tools.restrict()`；新增 `probeAgentToolUnrestricted()` 使能力探测不受临时只读隐藏遮蔽；在 `attachAgent` 中前置 `bindStrictAgent()` 确保严格模式识别先于 `onAgentCreated`。
+- **P1 #4 · 宿主额度账本持久损坏锁与同步落盘**：`HostQuotaStore` 损坏时改用 `copyFile` 备份并在原路径原子写入 `{ schemaVersion: 1, corruptLocked: true }` 哨兵，确保连续冷启动始终保持锁定直到显式 `resetCorruptLock()`；`bindHostAttemptLimit` 通过 `saveSync()` 在放行前同步落盘，写入失败时回滚并 fail-closed。
+- **P1 #5 · Windows 预绑定隔离规划与诚实冻结参数检查**：`planIsolatedCheckCommand` / `prepareCheckPlan` / `adviseContractArtifactIsolation` 支持在审批/绑定前根据实际平台和 shell 生成兼容空格与中文路径的单行隔离命令，`checkDispatch` 严格匹配批准的 shell 与命令；运行期 `prepareBashIsolation` 不再伪造改写命令，仅对已预隔离命令返回 `isolated: true`。
+- **P2 #1 · 审批期锁定 `executionMode` 与 `configGen`**：`submitToken` 与 `approvalToken` 固定提交时的 `executionMode`/`contractMode`/`configGen`；CLI 所有会话变更子命令统一递增 `configGen`。
+- **P2 #2 · Worker 对账明细修复**：`inspectReconcile` 由不存在的 `listForSession` 改为 `listForParent`，完整汇总修改文件与越界文件。
+- **P2 #3 · 非 Owner `storageHealth` 白名单脱敏**：`buildStorageHealth()` 与 `exportReport` 仅对通过双信号复核的宿主 Owner 返回存储路径、备份路径、`stores` 详情和原始错误信息；普通会话调用者仅收到布尔/计数摘要。
+
+Fixes all **5 P1** and **3 P2** findings from the `v1.1.0` code review, with full execution-chain regression tests.
+
+- **P1 #1 · `inline` `checkPlanGate` parity**: Extracted `isContractExecutionModeSupported()` across `contract.js`, `contract-runtime.js`, and `check-plan.js`; `checkGuard` enforces any live `checkPlanGate` regardless of `auto` vs `inline`.
+- **P1 #2 · Complete `stopTurnOnGuardViolation` coverage**: Routed every active-session denial in `checkGuard` and `tools/execute` (`planned.denied` / `IsolationRootError`) through `triggerOrdinaryTurnGuardStop()`.
+- **P1 #3 · End-to-end tool visibility lifecycle & strict init order**: Added `syncSessionPhaseTools()` across handoff (`inline`/`self`/`isolated`), handback, review, failover, direct mode, contract transitions, RPC, and CLI mutations; added `probeAgentToolUnrestricted()` so capability checks are not masked by temporary read-only hiding; called `bindStrictAgent()` before `onAgentCreated()` in `attachAgent`.
+- **P1 #4 · Durable corrupt quota lock & synchronous writes**: `HostQuotaStore` now copies corrupt files to `.corrupt-<ts>` and writes a durable `corruptLocked: true` sentinel so repeated cold restarts remain locked until explicit `resetCorruptLock()`; `bindHostAttemptLimit` persists synchronously via `saveSync()` before upstream dispatch and fails closed on write failure.
+- **P1 #5 · Pre-approval Windows isolation & honest frozen-args check**: `planIsolatedCheckCommand`, `prepareCheckPlan`, and `adviseContractArtifactIsolation` now generate single-line platform/shell-aware commands supporting Windows paths with spaces and Unicode/Chinese characters; `checkDispatch` verifies both approved shell and command; runtime `prepareBashIsolation` honestly reports `runtime_args_frozen_requires_preplanned_command` on unrewritten commands.
+- **P2 #1 · Pin `executionMode` & `configGen` across approvals**: Pinned `executionMode`, `contractMode`, and `configGen` in both `submitToken` and `approvalToken`; bumped `configGen` on all mutating CLI subcommands.
+- **P2 #2 · Fix Worker reconcile reporting**: Replaced `workers.listForSession` with `workers.listForParent` in `inspectReconcile` and included worker modified/OOB files.
+- **P2 #3 · Non-owner `storageHealth` allow-list**: Restricted host paths, `.corrupt-*` backups, raw `lastWriteError`, `stores`, and `observationHealth` to verified live host owners; non-owner callers receive only safe status booleans and counts.
+
 ## 1.1.0 (2026-12-25)
 
 正式发布 `dsh-orchestrator@1.1.0`：把严格模式的按轮次强停与工具隔离解耦下放给常规模式，补齐 UI/CLI 可用性、持久化宿主额度、四存储健康汇总、`inline` 契约支持与 Windows 测试隔离，并全面更新对外文档。

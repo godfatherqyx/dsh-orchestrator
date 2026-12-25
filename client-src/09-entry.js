@@ -64,11 +64,15 @@
             h('div', null,
               h('h1', { className: 'dsho-h1' }, h(OrchestratorIcon, { size: 20 }), t('panel')),
               h('p', { className: 'dsho-sub' }, t('tagline')),
-              (snap.storageHealth?.stateCorruptBackup || snap.storageHealth?.telemetryCorruptBackup || snap.storageHealth?.newerVersionDetected)
+              (snap.storageHealth?.stateCorruptDetected || snap.storageHealth?.stateCorruptBackup || snap.storageHealth?.telemetryCorruptDetected || snap.storageHealth?.telemetryCorruptBackup || snap.storageHealth?.newerVersionDetected)
                 && h('div', { className: 'dsho-err', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
                   [
-                    snap.storageHealth.stateCorruptBackup ? `Corrupt state.json backed up to ${snap.storageHealth.stateCorruptBackup}.` : null,
-                    snap.storageHealth.telemetryCorruptBackup ? `Corrupt telemetry.json backed up to ${snap.storageHealth.telemetryCorruptBackup}.` : null,
+                    snap.storageHealth.stateCorruptBackup
+                      ? `Corrupt state.json backed up to ${snap.storageHealth.stateCorruptBackup}.`
+                      : (snap.storageHealth.stateCorruptDetected ? 'Corrupt state.json detected (host owner can inspect backup details).' : null),
+                    snap.storageHealth.telemetryCorruptBackup
+                      ? `Corrupt telemetry.json backed up to ${snap.storageHealth.telemetryCorruptBackup}.`
+                      : (snap.storageHealth.telemetryCorruptDetected ? 'Corrupt telemetry.json detected (host owner can inspect backup details).' : null),
                     snap.storageHealth.newerVersionDetected ? 'Storage file was created by a newer plugin version; writes are paused to prevent data loss.' : null,
                   ].filter(Boolean).join(' '),
                 ),
@@ -90,11 +94,11 @@
             ),
           ),
           snap.error && h('div', { className: 'dsho-err' }, snap.error),
-          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner' },
+          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner' },
             t('storage.writeFailureWarn', {
               failures: snap.storageHealth?.writeFailures || 0,
-              corrupt: (snap.storageHealth?.contractCorruptCount || 0) + (snap.storageHealth?.quotaCorruptBackup ? 1 : 0),
-              error: snap.storageHealth?.lastWriteError || '—',
+              corrupt: (snap.storageHealth?.contractCorruptCount || 0) + ((snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) ? 1 : 0),
+              error: snap.storageHealth?.lastWriteError || (snap.storageHealth?.hasWriteError ? 'write_error (owner details)' : '—'),
             })),
           tab === 'sessions' && snap.telemetryError && h('div', { className: 'dsho-err' },
             t('sessions.telemetryError', { error: snap.telemetryError })),

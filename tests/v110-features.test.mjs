@@ -249,15 +249,28 @@ test('v1.1.0 unified 4-store health, inline contract eligibility, Windows isolat
 
     const llm = makeLlm()
     const controller = new OrchestratorController({ store, llm, observations, contracts })
-    const remote = createOrchestratorRemote({ store, telemetry, observations, contracts, quotaStore, controller, llm })
+    const remoteOwner = createOrchestratorRemote({
+      store, telemetry, observations, contracts, quotaStore, controller, llm,
+      isOwnerCaller: () => true,
+    })
+    const remoteUser = createOrchestratorRemote({
+      store, telemetry, observations, contracts, quotaStore, controller, llm,
+      isOwnerCaller: () => false,
+    })
 
-    const stateRes = await remote.getState()
+    const stateRes = await remoteOwner.getState()
     assert.ok(stateRes.storageHealth?.stores?.state)
     assert.ok(stateRes.storageHealth?.stores?.telemetry)
     assert.ok(stateRes.storageHealth?.stores?.observations)
     assert.ok(stateRes.storageHealth?.stores?.contracts)
     assert.ok(stateRes.storageHealth?.stores?.quota)
     assert.equal(stateRes.storageHealth.writeFailures, 0)
+
+    const userState = await remoteUser.getState()
+    assert.equal(userState.storageHealth?.healthy, true)
+    assert.equal('stores' in userState.storageHealth, false)
+    assert.equal('stateCorruptBackup' in userState.storageHealth, false)
+    assert.equal('lastWriteError' in userState.storageHealth, false)
 
     // contractMode: 'on' now eligible in executionMode: 'inline' (always owner='inline')
     const eligInline = evaluateContractEligibility({
@@ -275,21 +288,27 @@ test('v1.1.0 unified 4-store health, inline contract eligibility, Windows isolat
     })
     assert.equal(eligIso.eligible, false)
 
-    // Windows pwsh & pure CLI isolation
+    // Windows pre-approval isolation planning & honest frozen-args runtime verification
     const iso = new ArtifactIsolationManager()
-    const winPwsh = iso.prepareBashIsolation({
+    const winPwshPlan = iso.planCommandIsolation({
       sessionId: 's1', command: 'pytest -q', workspaceRoot: dir, platform: 'win32', shell: 'pwsh',
     })
-    assert.equal(winPwsh.isolated, true)
-    assert.equal(winPwsh.shell, 'pwsh')
-    assert.match(winPwsh.command, /\$env:PYTEST_ADDOPTS/)
+    assert.equal(winPwshPlan.planned, true)
+    assert.match(winPwshPlan.command, /-o "cache_dir=/)
+    assert.match(winPwshPlan.command, /--basetemp=/)
+    assert.doesNotMatch(winPwshPlan.command, /export PYTEST_ADDOPTS/)
 
-    const winBash = iso.prepareBashIsolation({
-      sessionId: 's2', command: 'pytest -q', workspaceRoot: dir, platform: 'win32', shell: 'bash',
+    const winRawRuntime = iso.prepareBashIsolation({
+      sessionId: 's1', command: 'pytest -q', workspaceRoot: dir, platform: 'win32', shell: 'pwsh',
     })
-    assert.equal(winBash.isolated, true)
-    assert.match(winBash.command, /cache_dir=/)
-    assert.doesNotMatch(winBash.command, /export PYTEST_ADDOPTS/)
+    assert.equal(winRawRuntime.isolated, false)
+    assert.equal(winRawRuntime.reason, 'runtime_args_frozen_requires_preplanned_command')
+
+    const winPlannedRuntime = iso.prepareBashIsolation({
+      sessionId: 's1', command: winPwshPlan.command, workspaceRoot: dir, platform: 'win32', shell: 'pwsh',
+    })
+    assert.equal(winPlannedRuntime.isolated, true)
+    assert.equal(winPlannedRuntime.command, winPwshPlan.command)
 
     // CLI toggles & owner-only quota status
     const agent = makeAgent('sess-cli-v110', dir)

@@ -33,6 +33,7 @@ export function createOrchestratorRemote({
   getAgent = () => undefined,
   syncAgentModelForPhase = () => false,
   canAccessSession = () => true,
+  isOwnerCaller = () => false,
 } = {}, shared = { mutationQueues: new Map() }) {
   const { mutationQueues } = shared
 
@@ -121,6 +122,12 @@ export function createOrchestratorRemote({
     const oh = typeof observations?.getHealth === 'function' ? observations.getHealth() : {}
     const ch = typeof contracts?.getHealth === 'function' ? contracts.getHealth() : {}
     const qh = typeof quotaStore?.getHealth === 'function' ? quotaStore.getHealth() : {}
+    const stateCorruptDetected = Boolean(sh.corruptBackupPath)
+    const telemetryCorruptDetected = Boolean(th.corruptBackupPath)
+    const quotaCorruptDetected = Boolean(qh.corrupt || qh.corruptBackupPath)
+    const contractCorruptCount = ch.corruptSessionCount || 0
+    const contractNewerVersionCount = ch.newerVersionSessionCount || 0
+    const newerVersionDetected = Boolean(sh.newerVersionDetected || th.newerVersionDetected || contractNewerVersionCount > 0)
     const writeFailures = (sh.writeFailures || 0)
       + (th.writeFailures || 0)
       + (th.walWriteFailures || 0)
@@ -128,14 +135,24 @@ export function createOrchestratorRemote({
       + (ch.writeFailures || 0)
       + (qh.writeFailures || 0)
     const lastWriteError = sh.lastWriteError || th.lastWriteError || oh.lastError || ch.lastWriteError || qh.lastWriteError || null
+    const summary = {
+      healthy: !stateCorruptDetected && !telemetryCorruptDetected && !quotaCorruptDetected && contractCorruptCount === 0 && !newerVersionDetected && writeFailures === 0,
+      stateCorruptDetected,
+      telemetryCorruptDetected,
+      quotaCorruptDetected,
+      contractCorruptCount,
+      contractNewerVersionCount,
+      newerVersionDetected,
+      writeFailures,
+      hasWriteError: Boolean(lastWriteError),
+    }
+    const ownerView = typeof isOwnerCaller === 'function' && isOwnerCaller() === true
+    if (!ownerView) return summary
     return {
+      ...summary,
       stateCorruptBackup: sh.corruptBackupPath || null,
       telemetryCorruptBackup: th.corruptBackupPath || null,
       quotaCorruptBackup: qh.corruptBackupPath || null,
-      contractCorruptCount: ch.corruptSessionCount || 0,
-      contractNewerVersionCount: ch.newerVersionSessionCount || 0,
-      newerVersionDetected: Boolean(sh.newerVersionDetected || th.newerVersionDetected || (ch.newerVersionSessionCount || 0) > 0),
-      writeFailures,
       lastWriteError,
       stores: {
         state: sh,
@@ -591,6 +608,7 @@ export function createOrchestratorRemote({
       for (const agent of getAgents()) {
         controller.bumpConfigGen?.(agent.id)
         if (agent.status === 'idle') syncAgentModelForPhase(agent)
+        controller.syncSessionPhaseTools?.(agent.id, agent)
       }
       return { ok: true, global: next }
     })
@@ -723,6 +741,7 @@ export function createOrchestratorRemote({
       if (agent && !preSwitchCompactQueued && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
         syncAgentModelForPhase(agent)
       }
+      if (agent) controller.syncSessionPhaseTools?.(sessionId, agent)
       const savedWithoutDetails = savedNotice()
       if (!allowed()) return savedWithoutDetails
       const nextSnap = controller.getSnapshot(sessionId)
@@ -753,6 +772,7 @@ export function createOrchestratorRemote({
       if (rollbackErr) return rollbackErr
       const agent = getAgent(sessionId)
       if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
+      if (agent) controller.syncSessionPhaseTools?.(sessionId, agent)
       const nextSnap = controller.getSnapshot(sessionId)
       const runtimeCosts = await ensureRuntimeCostsByKey()
       if (!sessionAllowed(sessionId)) return savedNotice()
@@ -939,7 +959,7 @@ export function createOrchestratorRemote({
           summary: agg.summary || null,
           ...(obs ? { observations: obs.observations, observationMissing: obs.missing } : {}),
         },
-        observationHealth: observations?.getHealth?.() || null,
+        observationHealth: isOwnerCaller() ? (observations?.getHealth?.() || null) : null,
       })
       return sessionAllowed(sessionId) ? report : forbiddenSession()
     }
@@ -949,7 +969,7 @@ export function createOrchestratorRemote({
       scope: 'all',
       impact,
       sessions,
-      observationHealth: observations?.getHealth?.() || null,
+      observationHealth: isOwnerCaller() ? (observations?.getHealth?.() || null) : null,
     })
   }
 

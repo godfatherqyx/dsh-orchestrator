@@ -10,6 +10,7 @@ import {
   evaluateContractEligibility,
   formatContractEscalationPacket,
   formatContractSubmitGuidance,
+  isContractExecutionModeSupported,
   resolveContractOwner,
   validateContractEscalate,
   validateContractSubmit,
@@ -181,17 +182,32 @@ export class ContractRuntime {
   // A session override or a later registration must not restore it.
   disableCheckShell() { this.#shellDisabled = true }
 
+  #preferredCheckShell(agent, bashOnly = false) {
+    const platform = this.controller.platform || process.platform
+    try {
+      const tools = agent?.ctx?.tools
+      if (typeof tools?.get !== 'function') return 'bash'
+      const hasBash = tools.get('bash', agent)?.name === 'bash'
+      const hasPwsh = tools.get('pwsh', agent)?.name === 'pwsh'
+      if (platform === 'win32' && hasPwsh && (!bashOnly || !hasBash)) return 'pwsh'
+      if (!hasBash && hasPwsh && !bashOnly) return 'pwsh'
+    } catch { /* fallback to bash */ }
+    return 'bash'
+  }
+
   #hasCheckShell(agent, owner, bashOnly = false) {
     if (this.#shellDisabled) return false
     try {
       // Self execution stays in Planning; inline runs in Execution. Re-read
       // policy after async boundaries rather than trusting the original plan.
       if (owner === 'self' && this.store.getEffective(agent.id).blockShellInPlan) return false
-      const tools = agent.ctx.tools
+      const probe = typeof this.controller.probeAgentToolUnrestricted === 'function'
+        ? (name) => this.controller.probeAgentToolUnrestricted(agent, name)
+        : (name) => agent.ctx.tools.get(name, agent)
       for (const name of SHELL_TOOLS) {
         // A controlled ExecutionPlan can only use foreground Bash.
         if (bashOnly && name !== 'bash') continue
-        const tool = tools.get(name, agent)
+        const tool = probe(name)
         if (tool?.name === name && tool.enabled !== false && tool.disabled !== true) return true
       }
     } catch { /* Missing or failed scoped lookup is not evidence of capability. */ }
@@ -210,7 +226,7 @@ export class ContractRuntime {
     const effective = this.store.getEffective(sessionId)
     if ((effective?.contractMode || 'off') !== 'on') return false
     if (!this.controller.isReady(effective)) return false
-    if (!['auto', 'inline'].includes(effective?.executionMode || 'auto')) return false
+    if (!isContractExecutionModeSupported(effective?.executionMode)) return false
     const state = this.store.getSession(sessionId)
     if (state?.phase === 'direct') return false
     const rt = this.runtime.get(sessionId)
@@ -268,7 +284,7 @@ export class ContractRuntime {
         || contract.contractRev !== window.contractRev || contract.workRev !== window.workRev) return false
     const effective = this.store.getEffective(agent.id)
     const route = window.phase === 'reviewing' ? effective.reviewer : effective.planner
-    if (!this.controller.isReady(effective) || effective.contractMode !== 'on' || !['auto', 'inline'].includes(effective.executionMode || 'auto')
+    if (!this.controller.isReady(effective) || effective.contractMode !== 'on' || !isContractExecutionModeSupported(effective.executionMode)
         || route?.provider !== window.provider || route?.model !== window.model) return false
     try {
       const current = typeof agent.model?.current === 'function' ? agent.model.current() : agent.model
@@ -1738,6 +1754,7 @@ export class ContractRuntime {
       if (!reviewCurrent()) return false
       state.phase = useDedicated ? 'reviewing' : 'planning'
       rt.plannerSelfExecuting = false
+      this.controller.syncSessionPhaseTools?.(sessionId, agent)
       reviewWindows.set(contract, {
         token: Symbol(), files, signal, phase: state.phase, turn: userTurnSeq, config: configGen,
         taskId: contract.taskId, generation: contract.generation, contractRev: contract.contractRev, workRev: contract.workRev,
@@ -1797,6 +1814,7 @@ export class ContractRuntime {
     state.executorStepsSinceReview = 0
     state.updatedAt = Date.now()
     this.controller._trySelectModel(agent, effective.planner)
+    this.controller.syncSessionPhaseTools?.(sessionId, agent)
     this.store.scheduleSave()
     return false
   }
@@ -1859,19 +1877,28 @@ export class ContractRuntime {
       && rt.contractPendingAction.actionId === ledger.pendingActionId
       && rt.contractPendingAction.observedMatchingResult === true,
     )
-    const isolatedWorkers = (typeof this.workers.listForSession === 'function' ? this.workers.listForSession(sessionId) : [])
-      .map((w) => ({
+    const toFileList = (v) => (v instanceof Set ? [...v] : (Array.isArray(v) ? [...v] : []))
+    const rawWorkers = typeof this.workers.listForParent === 'function' ? this.workers.listForParent(sessionId) : []
+    const isolatedWorkers = rawWorkers.map((w) => {
+      const modList = toFileList(w.modifiedFiles)
+      const oobList = toFileList(w.outOfBoundsFiles)
+      return {
         workerId: w.workerId,
         status: w.status,
-        modifiedFilesCount: Array.isArray(w.modifiedFiles) ? w.modifiedFiles.length : 0,
-        outOfBoundsCount: Array.isArray(w.outOfBoundsFiles) ? w.outOfBoundsFiles.length : 0,
-      }))
+        verifyStatus: w.verifyStatus || null,
+        modifiedFiles: modList,
+        outOfBoundsFiles: oobList,
+        modifiedFilesCount: modList.length,
+        outOfBoundsCount: oobList.length,
+      }
+    })
     const sideEffects = {
       workRev: ledger?.workRev || 0,
       modifiedFiles: [...new Set([
         ...(rt?.modifiedFiles || []),
         ...(rt?.plannerSelfModifiedFiles || []),
         ...(rt?.isolatedWorkerModifiedFiles || []),
+        ...rawWorkers.flatMap((w) => toFileList(w.modifiedFiles)),
       ])],
       checks: (ledger?.checks || []).map((c) => ({ id: c.id, status: c.status, when: c.when })),
       isolatedWorkers,
@@ -2084,7 +2111,7 @@ export class ContractRuntime {
         !rt.contractWriteLocked && !rt.contractApprovalInvalid && !rt.contractCancelled && !rt.checkDispatch &&
         !rt.contractTracker.pendingCalls.size && !rt.contractPendingActionId && rt.userTurnSeq === turn &&
         (rt.configGen || 0) === configGen && this.isContractExecutionActive(sessionId) && this.controller.isReady(current) &&
-        current.contractMode === 'on' && ['auto', 'inline'].includes(current.executionMode || 'auto') &&
+        current.contractMode === 'on' && isContractExecutionModeSupported(current.executionMode) &&
         Boolean(current.requireUserApproval) === Boolean(effective.requireUserApproval) &&
         formatRoute(owner === 'self' ? current.planner : current.executor) === formatRoute(route) &&
         validateRouteAvailable(this.llm, route).ok && this.#hasCheckShell(exec.agent, owner, true)
@@ -2093,7 +2120,8 @@ export class ContractRuntime {
     let plan
     try {
       plan = prepareCheckPlan(candidate, { userText: previous.artifactIntent, workspaceRoot: rt.workspaceRoot,
-        owner, sessionId, configGen, requireUserApproval: effective.requireUserApproval })
+        owner, sessionId, configGen, requireUserApproval: effective.requireUserApproval,
+        platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(exec.agent, true) })
     } catch (err) {
       if (err instanceof IsolationRootError) return this.pauseIsolation(rt, err, 'bind')
       return fail(err instanceof CommandChangeDenied ? err.message : expired)
@@ -2239,6 +2267,7 @@ export class ContractRuntime {
           requested: detectRequestedArtifacts({ userText: rt.lastUserText || '', summary: rt.contract.summary,
             plan: rt.contract.plan, writeTargets: rt.contract.writeTargets, items: rt.contract.items }),
           baselineDigests: rt.contract.artifactBaseline?.digests,
+          platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, false),
         })
       } catch (err) { return this.pauseIsolation(rt, err, 'bind') }
       if (res.boundIds.length > 0) {
@@ -2535,6 +2564,7 @@ export class ContractRuntime {
       state.executorStepsSinceReview = 0
       rt.contractWriteLocked = false
       state.updatedAt = Date.now()
+      this.controller.syncSessionPhaseTools?.(sessionId, agent)
       rt.contractEscalation = {
         ...val.escalation,
         taskId: token.taskId,
@@ -2622,6 +2652,7 @@ export class ContractRuntime {
       phase: state.phase,
       turnSeq: rt.userTurnSeq || 0,
       configGen: rt.configGen || 0,
+      executionMode: effective.executionMode || 'auto',
       requireUserApproval: Boolean(effective.requireUserApproval),
       plannerKey: routeKey(effective.planner),
       executorKey: routeKey(effective.executor),
@@ -2643,7 +2674,8 @@ export class ContractRuntime {
         || (submitToken.gate && rt.contractCancelled)
         || !this.controller.isReady(curEffective)
         || (curEffective.contractMode || 'off') !== 'on'
-        || !['auto', 'inline'].includes(curEffective.executionMode || 'auto')
+        || !isContractExecutionModeSupported(curEffective.executionMode)
+        || (curEffective.executionMode || 'auto') !== submitToken.executionMode
         || Boolean(curEffective.requireUserApproval) !== submitToken.requireUserApproval
         || !curState
         || curState !== submitToken.state
@@ -2795,6 +2827,7 @@ export class ContractRuntime {
       executionPlan = prepareCheckPlan(val.contract, {
         userText: artifactIntent, workspaceRoot: rt.workspaceRoot, owner, sessionId, onControlled,
         configGen: submitToken.configGen, requireUserApproval: submitToken.requireUserApproval,
+        platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, true),
       })
     } catch (err) {
       if (err instanceof IsolationRootError) return this.pauseIsolation(rt, err, 'submit')
@@ -2857,6 +2890,7 @@ export class ContractRuntime {
           checks: val.contract.checks, verifyCommand: val.contract.verifyCommand, workdir: rt.workspaceRoot || '',
           getIsoRoot: () => this.controller.artifactIsolation.getSessionRoot(sessionId, rt.workspaceRoot),
           requested: requestedArtifactsSubmit, baselineDigests: baselineFs.digests,
+          platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, false),
         })
       } catch (err) { return this.pauseIsolation(rt, err, 'submit') }
     }
@@ -3138,6 +3172,7 @@ export class ContractRuntime {
         summary: contract.summary,
       })
       this.store.scheduleSave()
+      this.controller.syncSessionPhaseTools?.(sessionId, agent)
       return {
         ok: true,
         action: 'submit',
@@ -3167,6 +3202,7 @@ export class ContractRuntime {
       summary: contract.summary,
     })
     this.store.scheduleSave()
+    this.controller.syncSessionPhaseTools?.(sessionId, agent)
     return {
       ok: true,
       action: 'submit',

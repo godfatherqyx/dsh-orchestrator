@@ -227,8 +227,10 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     state.executorStepsSinceReview = 0
     state.entered = true
     store.updateSession(sessionId, { enabled: true })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     const eff = store.getEffective(sessionId)
     if (!eff.planner || !eff.executor) {
       return {
@@ -251,10 +253,12 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       s.executorStepsSinceReview = 0
     }
     store.updateSession(sessionId, { enabled: false })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     await controller.stopAllWorkers?.(sessionId)
     controller.clearRuntime(sessionId)
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     return { kind: 'success', text: 'Orchestrator OFF for this session.' }
   }
 
@@ -388,6 +392,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     return {
       kind: 'success',
       text: modeArg === 'off'
@@ -455,11 +460,13 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     }
     if (role === 'reviewer' && ['planner', 'clear', 'off', 'none', 'same'].includes(rawModel.toLowerCase())) {
       store.updateSession(sessionId, { reviewer: null })
+      controller.bumpConfigGen?.(sessionId)
       controller.syncAgentModelForPhase(agent)
       return { kind: 'success', text: 'Reviewer cleared (final review will use Planner).' }
     }
     if (role === 'fallbackExecutor' && ['clear', 'off', 'none'].includes(rawModel.toLowerCase())) {
       store.updateSession(sessionId, { fallbackExecutor: null })
+      controller.bumpConfigGen?.(sessionId)
       return { kind: 'success', text: 'Fallback Executor cleared.' }
     }
     const catalog = await fetchModelCatalog(llm)
@@ -483,6 +490,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       : ''
 
     store.updateSession(sessionId, { [role]: parsed.route })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     if (role === 'executor' && typeof controller.onExecutorRouteUpdated === 'function') {
@@ -534,6 +542,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       planner: pRes.route,
       executor: eRes.route,
     })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
@@ -551,6 +560,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Review interval must be 0..100 or "off".' }
     }
     store.updateSession(sessionId, { reviewEverySteps: n })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     return {
@@ -567,6 +577,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       : null
     if (!mapped) return { kind: 'error', text: 'Usage: /orchestrator final-review <smart|always|off>' }
     store.updateSession(sessionId, { finalReview: mapped })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Final review set to ${mapped}.` }
@@ -586,6 +597,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Usage: /orchestrator compact <120k|off> (e.g. 120k, 80k, off)' }
     }
     store.updateSession(sessionId, { compactBeforePlannerTokens: threshold })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
@@ -605,6 +617,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Failover threshold must be 0..10 or "off".' }
     }
     store.updateSession(sessionId, { failoverConsecutiveErrors: n })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     return {
@@ -617,8 +630,10 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const val = (tokens[1] || '').toLowerCase()
     if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator approve <on|off>' }
     store.updateSession(sessionId, { requireUserApproval: val === 'on' })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     return { kind: 'success', text: `User approval gate before handoff ${val}.` }
   }
 
@@ -628,6 +643,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     store.updateSession(sessionId, { stopTurnOnGuardViolation: val === 'on' })
     controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     if (flushErr) return { kind: 'error', text: flushErr }
     return { kind: 'success', text: `Stop turn on guard violation ${val}.` }
   }
@@ -649,8 +666,10 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       return { kind: 'error', text: 'Usage: /orchestrator mode <auto|inline|isolated>' }
     }
     store.updateSession(sessionId, { executionMode: val })
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     return { kind: 'success', text: `Execution mode set to ${val}.` }
   }
 
@@ -707,6 +726,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     if (!rawUsd) return { kind: 'error', text: 'Usage: /orchestrator budget <usd|off> [plannerSteps]' }
     if (rawUsd === 'off' || rawUsd === '0') {
       store.updateSession(sessionId, { sessionBudgetUsd: 0, sessionBudgetPlannerSteps: 0 })
+      controller.bumpConfigGen?.(sessionId)
       const flushErr = await flushPersist()
       if (flushErr) return { kind: 'error', text: flushErr }
       return { kind: 'success', text: 'Session budget caps turned off.' }
@@ -720,6 +740,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       patch.sessionBudgetPlannerSteps = Math.trunc(stepsVal)
     }
     store.updateSession(sessionId, patch)
+    controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     const eff = store.getEffective(sessionId)
@@ -755,10 +776,12 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
 
   if (sub === 'reset') {
     store.resetSessionOverrides(sessionId)
+    controller.bumpConfigGen?.(sessionId)
     controller.clearTurnGuardStop?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
+    controller.syncSessionPhaseTools?.(sessionId, agent)
     const text = readStatus(controller, sessionId, statusAccess, ownerHostQuota)
     return { kind: 'success', text: text === null ? 'Session overrides cleared.' : `Session overrides cleared.\n${text}` }
   }

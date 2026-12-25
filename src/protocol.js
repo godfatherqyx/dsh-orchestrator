@@ -1811,10 +1811,13 @@ export function isToolHiddenInReadOnlyPhase(toolName, phase, effective, { planne
   if (!effective?.enabled || !effective?.hideDisallowedToolsInPlan || !effective?.enforceReadOnlyInPlan) {
     return false
   }
-  const inReadOnlyPhase = (phase === 'planning' && !plannerSelfExecuting) || phase === 'reviewing'
-  if (!inReadOnlyPhase) return false
   const name = String(toolName || '').trim()
   if (!name || name === HANDOFF_TOOL || name === CONTRACT_TOOL_NAME) return false
+  if (phase === 'planning' && plannerSelfExecuting) {
+    return Boolean(effective.blockShellInPlan) && isShellTool(name)
+  }
+  const inReadOnlyPhase = phase === 'planning' || phase === 'reviewing'
+  if (!inReadOnlyPhase) return false
   if (name === HANDBACK_TOOL) return true
   if (MUTATING_TOOLS.has(name) || MUTATING_TOOL_NAME_RE.test(name)) return true
   if (REVIEW_BLOCKED_TOOLS.has(name)) return true
