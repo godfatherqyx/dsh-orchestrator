@@ -352,6 +352,8 @@ test('v1.1.1 P1 #4: corrupt host-quota.json remains locked across 3 cold restart
 
 test('v1.1.1 P1 #5: Windows spaces & Chinese paths plan valid single-line commands and runtime honestly checks frozen args', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v111-win-'))
+  let iso
+  let planObj
   try {
     const winIso = 'C:\\Users\\张三 Test\\AppData\\Local\\Temp\\dsh-iso'
     const pytestPlan = planIsolatedCheckCommand('pytest -q', {
@@ -371,7 +373,7 @@ test('v1.1.1 P1 #5: Windows spaces & Chinese paths plan valid single-line comman
     assert.equal(validateContractVerifyCommand(jestPlan.command).ok, true)
 
     // checkDispatch verifies approved shell matches
-    const planObj = prepareCheckPlan({
+    planObj = prepareCheckPlan({
       taskId: 't1', generation: 1, contractRev: 1, owner: 'inline',
       writeTargets: ['src/a.js'],
       checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
@@ -388,13 +390,15 @@ test('v1.1.1 P1 #5: Windows spaces & Chinese paths plan valid single-line comman
     assert.equal(checkDispatch(planObj, { callId: '1', name: 'bash', agent: { id: 's1', cwd: dir }, arguments: Object.freeze({ command: planObj.command }) }, rtStub, effStub), 'unsupported_dispatch')
 
     // Frozen raw command is honestly reported as NOT isolated
-    const iso = new ArtifactIsolationManager()
+    iso = new ArtifactIsolationManager()
     const frozenRaw = Object.freeze({ command: 'pytest -q' })
     const rawCheck = iso.prepareBashIsolation({ sessionId: 's1', command: frozenRaw.command, workspaceRoot: dir, platform: 'win32', shell: 'pwsh' })
     assert.equal(rawCheck.isolated, false)
     assert.equal(rawCheck.reason, 'runtime_args_frozen_requires_preplanned_command')
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    iso?.disposeAll()
+    if (planObj?.outputRoot) await rm(planObj.outputRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 })
 

@@ -238,6 +238,7 @@ test('v1.1.0 P2 persistHostQuota: persists counts across restarts and fails clos
 test('v1.1.0 unified 4-store health, inline contract eligibility, Windows isolation & CLI toggles', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v110-all-'))
   let store
+  let iso
   try {
     store = new OrchestratorStore({ storageDir: dir })
     const telemetry = new TelemetryStore({ storageDir: dir })
@@ -289,7 +290,7 @@ test('v1.1.0 unified 4-store health, inline contract eligibility, Windows isolat
     assert.equal(eligIso.eligible, false)
 
     // Windows pre-approval isolation planning & honest frozen-args runtime verification
-    const iso = new ArtifactIsolationManager()
+    iso = new ArtifactIsolationManager()
     const winPwshPlan = iso.planCommandIsolation({
       sessionId: 's1', command: 'pytest -q', workspaceRoot: dir, platform: 'win32', shell: 'pwsh',
     })
@@ -326,7 +327,8 @@ test('v1.1.0 unified 4-store health, inline contract eligibility, Windows isolat
     assert.match(statusOwner.text, /Hide disallowed tools in Plan\/Review: on/)
     assert.match(statusOwner.text, /Host stream quota \(owner\): 3\/10 used \(7 remaining, 1 blocked\)/)
   } finally {
+    iso?.disposeAll()
     if (store) await store.flush()
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 })

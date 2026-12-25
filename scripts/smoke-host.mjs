@@ -234,7 +234,7 @@ async function main() {
     await telemetry.flush()
     console.log(`smoke-host: OK (v${pkg.version}, 12 RPCs, prompt contract, subagent isolation, exitCode 9, merged telemetry, brief & export)`)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 }
 

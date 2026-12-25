@@ -966,10 +966,10 @@ export function externalTempDir(path, workspaces, child = '') {
 }
 
 function privateDirectory(path, expected) {
-  const st = lstatSync(path)
+  const st = lstatSync(path, { bigint: true })
   if (!st.isDirectory() || st.isSymbolicLink() || realpathSync(path) !== path ||
-      !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino) ||
-      (process.getuid && (st.uid !== process.getuid() || (st.mode & 0o777) !== 0o700)) ||
+      typeof st.dev !== 'bigint' || typeof st.ino !== 'bigint' || st.dev < 0n || st.ino <= 0n ||
+      (process.getuid && (st.uid !== BigInt(process.getuid()) || (st.mode & 0o777n) !== 0o700n)) ||
       (expected && (st.dev !== expected.dev || st.ino !== expected.ino))) throw new IsolationRootError()
   return st
 }
@@ -1039,13 +1039,13 @@ export class ArtifactIsolationManager {
     try {
       if (!this.baseIdentity) return
       privateDirectory(this.baseDir, this.baseIdentity)
-      const st = lstatSync(record.root)
+      const st = lstatSync(record.root, { bigint: true })
       if (st.isSymbolicLink() || !st.isDirectory()) return
       if (st.dev !== record.dev || st.ino !== record.ino) return
       const real = realpathSync(record.root)
       if (real !== record.realRoot) return
       if (real !== this.baseDir && dirname(real) === this.baseDir) {
-        rmSync(real, { recursive: true, force: true })
+        rmSync(real, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 })
       }
     } catch {
       // preserve if ownership cannot be verified or already removed

@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import fs from 'node:fs'
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
 
 import { OrchestratorStore } from '../src/storage.js'
@@ -14,7 +15,7 @@ import { validateContractSubmit } from '../src/contract.js'
 import { EvidenceTracker } from '../src/evidence.js'
 import { decide } from '../src/decision.js'
 import { projectContractStatusSummary } from '../src/status-summary.js'
-import { planIsolatedCheckCommand } from '../src/artifact-isolation.js'
+import { ArtifactIsolationManager, IsolationRootError, planIsolatedCheckCommand } from '../src/artifact-isolation.js'
 import { HostQuotaStore } from '../src/quota-store.js'
 import { wireOrchestratorHost } from '../src/host-wiring.js'
 import { rc10Host } from './helpers/rc10-host.mjs'
@@ -698,5 +699,107 @@ test('PR4: verified uncommitted writeFault recovers cleanly once storage returns
     assert.deepEqual(wired.readHostLlmStreamAttempts(), { enabled: true, limit: 5, used: 1, remaining: 4, blocked: 1 })
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+  }
+})
+
+test('Windows NTFS 64-bit FileId (> MAX_SAFE_INTEGER) and unstubbed Unicode/space ArtifactIsolationManager lifecycle', async (t) => {
+  const realTmp = await realpath(tmpdir())
+  const extBox = await mkdtemp(join(realTmp, 'v112-张三 Test-'))
+  const wsDir = await mkdtemp(join(realTmp, 'v112-ws-'))
+  const ntfsBox = await mkdtemp(join(realTmp, 'v112-ntfs-'))
+  const mgr = new ArtifactIsolationManager({ baseDir: join(extBox, 'iso-base') })
+  let ntfsMgr
+  try {
+    // 1. Real unstubbed filesystem lifecycle with spaces + Chinese characters
+    const plan = mgr.planCommandIsolation({
+      sessionId: 'win-uni',
+      command: 'pytest -q',
+      workspaceRoot: wsDir,
+      platform: 'win32',
+      shell: 'pwsh',
+    })
+    assert.equal(plan.planned, true)
+    const root = mgr.getSessionRoot('win-uni', wsDir)
+    assert.equal(fs.existsSync(root), true)
+    mgr.confirmSessionRoot('win-uni', root)
+    const rtCheck = mgr.prepareBashIsolation({
+      sessionId: 'win-uni',
+      command: plan.command,
+      workspaceRoot: wsDir,
+      platform: 'win32',
+      shell: 'pwsh',
+    })
+    assert.equal(rtCheck.isolated, true)
+    await withFixture('v112-win-real-iso', async ({ ctrl, user, submit, tool }) => {
+      ctrl.platform = 'win32'
+      ctrl.artifactIsolation = mgr
+      user('运行测试')
+      const sub = await submit({
+        action: 'submit',
+        plan: '运行测试',
+        writeTargets: [],
+        items: [{ id: 'one', quote: '运行测试', expect: '全过', checks: ['ci'] }],
+        checks: [{ id: 'ci', when: 'after', command: 'pytest -q' }],
+      })
+      assert.equal(sub.ok, true)
+      const rt = ctrl.runtime.get('v112-win-real-iso')
+      const bound = rt.contract.checks[0].command
+      const rawRes = await tool('pwsh', 'raw', { command: 'pytest -q' }, () => ({ exitCode: 0 }))
+      assert.equal(rawRes.blocked, true)
+      const okRes = await tool('pwsh', 'ok', { command: bound }, () => ({ exitCode: 0, stdout: '1 passed' }))
+      assert.equal(okRes.blocked, false)
+      assert.equal(rt.contractTracker.checks.get('ci').status, 'passed')
+    }, { shell: 'pwsh' })
+    mgr.disposeAll()
+    assert.equal(fs.existsSync(root), false)
+
+    // 2. Simulated 64-bit NTFS high-sequence FileId (> Number.MAX_SAFE_INTEGER)
+    const baseIno = (42n << 48n) | 100n
+    const sessionIno = (42n << 48n) | 12345n
+    const tamperedIno = (42n << 48n) | 12344n
+    assert.equal(Number.isSafeInteger(Number(sessionIno)), false)
+    assert.equal(Number(sessionIno), Number(tamperedIno))
+
+    const ntfsBase = join(ntfsBox, 'iso-base')
+    let activeSessionIno = sessionIno
+    let ntfsRoot = null
+    const origLstat = fs.lstatSync
+    t.mock.method(fs, 'lstatSync', (p, opts) => {
+      const st = origLstat(p, opts)
+      if (!opts?.bigint) return st
+      const pStr = String(p)
+      if (pStr === ntfsBase) {
+        return new Proxy(st, { get: (target, prop) => (prop === 'ino' ? baseIno : typeof target[prop] === 'function' ? target[prop].bind(target) : target[prop]) })
+      }
+      if (ntfsRoot && pStr === ntfsRoot) {
+        return new Proxy(st, { get: (target, prop) => (prop === 'ino' ? activeSessionIno : typeof target[prop] === 'function' ? target[prop].bind(target) : target[prop]) })
+      }
+      if (pStr.startsWith(ntfsBase + (process.platform === 'win32' ? '\\' : '/'))) {
+        return new Proxy(st, { get: (target, prop) => (prop === 'ino' ? sessionIno : typeof target[prop] === 'function' ? target[prop].bind(target) : target[prop]) })
+      }
+      return st
+    })
+    syncBuiltinESMExports()
+    try {
+      ntfsMgr = new ArtifactIsolationManager({ baseDir: ntfsBase })
+      ntfsRoot = ntfsMgr.getSessionRoot('ntfs-high', wsDir)
+      ntfsMgr.confirmSessionRoot('ntfs-high', ntfsRoot)
+      const rec = ntfsMgr.sessionRoots.get('ntfs-high')
+      assert.equal(rec.ino, sessionIno)
+
+      // Flip lowest bit (invisible in IEEE-754 float, caught by BigInt identity)
+      activeSessionIno = tamperedIno
+      assert.throws(() => ntfsMgr.confirmSessionRoot('ntfs-high', ntfsRoot), (err) => err instanceof IsolationRootError && err.code === 'ISOLATION_ROOT_UNAVAILABLE')
+      ntfsMgr.disposeSession('ntfs-high')
+      assert.equal(fs.existsSync(ntfsRoot), true, 'tampered 64-bit NTFS identity must preserve directory')
+    } finally {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  } finally {
+    mgr.disposeAll()
+    await rm(extBox, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+    await rm(wsDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+    await rm(ntfsBox, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 })
