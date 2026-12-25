@@ -1796,8 +1796,31 @@ function isMutatingTool(toolName, toolMeta = null) {
   return MUTATING_TOOLS.has(toolName) || MUTATING_TOOL_NAME_RE.test(String(toolName || ''))
 }
 
+const CUA_OR_CODE_TOOL_RE = /^(?:cua(?:_|$)|computer[_-]?use|run_code$)/i
+
 function isShellTool(toolName) {
   return SHELL_TOOLS.has(toolName) || SHELL_TOOL_NAME_RE.test(String(toolName || ''))
+}
+
+/**
+ * Determine whether a tool should be hidden from the visible tool catalog and prompt
+ * assembly in ordinary read-only Planning / Final Review phases.
+ * Never hides read-only inspection tools, HANDOFF_TOOL, or CONTRACT_TOOL_NAME.
+ */
+export function isToolHiddenInReadOnlyPhase(toolName, phase, effective, { plannerSelfExecuting = false } = {}) {
+  if (!effective?.enabled || !effective?.hideDisallowedToolsInPlan || !effective?.enforceReadOnlyInPlan) {
+    return false
+  }
+  const inReadOnlyPhase = (phase === 'planning' && !plannerSelfExecuting) || phase === 'reviewing'
+  if (!inReadOnlyPhase) return false
+  const name = String(toolName || '').trim()
+  if (!name || name === HANDOFF_TOOL || name === CONTRACT_TOOL_NAME) return false
+  if (name === HANDBACK_TOOL) return true
+  if (MUTATING_TOOLS.has(name) || MUTATING_TOOL_NAME_RE.test(name)) return true
+  if (REVIEW_BLOCKED_TOOLS.has(name)) return true
+  if (CUA_OR_CODE_TOOL_RE.test(name)) return true
+  if (Boolean(effective.blockShellInPlan) && isShellTool(name)) return true
+  return false
 }
 
 /** Check tool guard policy for the current Orchestrator phase. */

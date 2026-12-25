@@ -308,6 +308,22 @@
     "policy.budgetPlannerSteps": "Soft Planner step budget per session (0 = off)",
     "overview.bestEmpirical": "Top Track Record: {pair} ({rate} first-pass, {turns} turns)",
     "workers.reattached": "reattached",
-    "workers.interrupted_restart": "interrupted by restart"
+    "workers.interrupted_restart": "interrupted by restart",
+    "policy.contractMode": "Contract Mode",
+    "policy.contractModeSub": "Structured plan/evidence verification for auto & inline turns.",
+    "policy.contractOff": "Off",
+    "policy.contractRecord": "Record (shadow)",
+    "policy.contractOn": "On (enforced)",
+    "policy.stopTurnOnGuard": "Stop turn on guard violation",
+    "policy.stopTurnOnGuardSub": "Abort the active turn immediately when a phase or contract guard blocks a disallowed tool call (unlocks next turn).",
+    "policy.hideToolsInPlan": "Hide disallowed tools in Plan/Review",
+    "policy.hideToolsInPlanSub": "Remove mutating file tools, CUA tools, and (with blockShellInPlan) shell tools from the visible tool list during read-only phases.",
+    "contract.reconcileTitle": "Contract Ledger & Reconcile",
+    "contract.pendingAction": "Pending Action",
+    "contract.noPending": "No pending action requires reconciliation.",
+    "contract.protectedWarn": "Contract ledger is read-only protected (newer schema or corrupt backup).",
+    "contract.isolatedHint": "Contract mode applies to auto and inline modes; switch execution mode to enable it.",
+    "contract.copyCmd": "Copy CLI",
+    "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}"
   }
 }

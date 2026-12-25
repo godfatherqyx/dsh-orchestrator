@@ -48,7 +48,7 @@ export function evaluateContractEligibility({
   const reasons = []
   if ((effective?.contractMode || 'off') !== 'on') reasons.push('contract_mode_not_on')
   if (!effective?.enabled || !effective?.planner || !effective?.executor) reasons.push('orchestrator_not_ready')
-  if ((effective?.executionMode || 'auto') !== 'auto') reasons.push('fixed_execution_mode')
+  if (!['auto', 'inline'].includes(effective?.executionMode || 'auto')) reasons.push('fixed_execution_mode')
   if (state?.phase === 'direct') reasons.push('direct_mode')
   if (Number(activeWorkerCount) > 0) reasons.push('active_workers_running')
   if ((Number(autoIsolatedContextTokens) || 0) > 0 && (Number(rt?.lastBilledInput) || 0) >= Number(autoIsolatedContextTokens)) {
@@ -72,7 +72,11 @@ export function resolveContractOwner({
   checks = [],
   replanIf = [],
   isSupplementOnly = false,
+  executionMode = 'auto',
 } = {}) {
+  if (executionMode === 'inline') {
+    return { owner: 'inline', reasonCodes: ['explicit_inline_execution_mode'] }
+  }
   const targets = Array.isArray(writeTargets) ? writeTargets.map(normRelPath).filter(Boolean) : []
   if (isSupplementOnly) {
     return { owner: 'inline', reasonCodes: ['supplement_checks_never_self'] }

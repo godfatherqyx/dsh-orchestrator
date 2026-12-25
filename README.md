@@ -12,14 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.0.0-rc.10" src="https://img.shields.io/badge/Version-1.0.0--rc.10-f59e0b?style=flat-square" alt="Version 1.0.0" />
+  <img id="Version-1.1.0" src="https://img.shields.io/badge/Version-1.1.0-3b82f6?style=flat-square" alt="Version 1.1.0" />
 </p>
 
 ---
 
-> **1.0.0-rc.10 是独立离线候选，未发布、未安装、未经实机验证。** 基点 `6655a04`，原本地 `1.0.0` 另行封存。按 SemVer，RC10 低于 `1.0.0`，不能指望自动升级。无安装许可；不要假定存在远端版本、标签或市场入口。截图仅在仓库中。[本地包预检](docs/INSTALL.md) · [升级与回退](docs/UPGRADE-1.0.0.zh.md)
->
-> **严格文件验收尚未放行。** 仅配置 `createOnlyTarget` 的专用宿主启用越界锁停与按角色核查工具；取消不保证成功，也不能撤销已启动的操作。下一关（真实 DSH、进程内模拟适配器、零外联）、实机验收和发布均须分别另获授权。[变更](CHANGELOG.md) · [强停边界](docs/LIMITATIONS.md#strict-file-acceptance)
+> **`dsh-orchestrator v1.1.0` 已正式发布。** 本版将严格模式中的按轮次越界中止（`stopTurnOnGuardViolation`）与规划/终审工具隐藏（`hideDisallowedToolsInPlan`）解耦并下放给常规模式，补齐 UI 契约模式开关与只读对账卡片、可选持久化宿主额度（`persistHostQuota`）、统一四存储健康告警，并将 `contractMode: "on"` 拓展至 `inline` 模式及 Windows `pwsh` / CLI 隔离支持。[安装指南](docs/INSTALL.md) · [配置参考](docs/CONFIG.md) · [变更日志](CHANGELOG.md) · [已知限制](docs/LIMITATIONS.md)
 
 ## 快速上手
 
@@ -27,12 +25,12 @@
 
 1. 在新会话打开输入框的 **Orchestrator**，从已配置的模型中分别选择规划者和执行者，确认思考强度。宿主须提供 `remoteAccess`；只有宿主所有者能修改全局设置或价格。
 2. 输入 `/orchestrator on`，再用 `/orchestrator status` 核对路由和模式。启用编排不会自动启用契约，`contractMode` 默认 `off`。
-3. 如需逐项核验，依次使用 `/orchestrator mode auto`、`/orchestrator approve on`、`/orchestrator contract on`。在下一项新任务中确认规划者实际提交了契约；审批方案不等于授权写文件或运行命令。
+3. 如需逐项核验，可在控制中心、输入框弹窗、右侧边栏直接切换契约模式，或依次使用 `/orchestrator mode auto`（或 `inline`）、`/orchestrator approve on`、`/orchestrator contract on`。在下一项新任务中确认规划者实际提交了契约；审批方案不等于授权写文件或运行命令。
 4. 示例：“把这段通知压缩成两句，保留两个时间点，只返回正文，不改文件。”附上通知，核对方案与结果。对照右侧[任务进度](docs/TASK-PROGRESS.zh.md)和 `/orchestrator status`；有未决动作先用 `/orchestrator contract reconcile` 只读核对，不要重发。
 
 ## 模型分工与执行路径
 
-普通交接可在同一会话执行（`inline`），也可通过 `spawn` 交给隔离 Worker（`isolated`，默认最多并行 3 路）。契约路径仅适用于符合条件的 `auto` 会话，使用 `inline` 或 `self`，不覆盖直连和隔离 Worker。下文常规功能和旧交接均不扩大严格专用宿主的权限。
+普通交接可在同一会话执行（`inline`），也可通过 `spawn` 交给隔离 Worker（`isolated`，默认最多并行 3 路）。契约路径适用于符合条件的 `auto` 或 `inline` 会话（`inline` 下固定由执行者承接，不走 `self`），不覆盖直连和隔离 Worker。下文常规功能和旧交接均不扩大严格专用宿主的权限。
 
 | 阶段 / 角色 | 角色定位 | 权限与能力 | 典型模型搭配 |
 | :--- | :--- | :--- | :--- |
@@ -208,6 +206,7 @@ flowchart LR
 
 | 插件版本 | 声明的 DSH 范围 | Node.js | 备注 |
 |---|---|---|---|
+| `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 正式版。普通模式按轮次越界强停（`stopTurnOnGuardViolation`）与规划/终审工具隐藏（`hideDisallowedToolsInPlan`）、UI 契约开关与对账卡片、可选持久化宿主额度（`persistHostQuota`）、四存储健康汇总、`inline` 契约支持与 Windows 测试隔离。 |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独立离线候选。专用越界锁停、工具与请求核查、所有者可见的宿主额度。 |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 仅本地构建。需要 `remoteAccess`，声明范围不代表已逐一实测。 |
 | `v1.0.0-rc.9` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布，制包时仅供离线审阅，尚未实测。后续单次实测及例外见表前说明。拒绝不可执行的契约检查，新增两个可选宿主参数，仍需 `remoteAccess`。 |

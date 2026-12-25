@@ -10,6 +10,7 @@ import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
 import { ObservationStore } from './src/observation-store.js'
 import { ContractStore } from './src/contract-store.js'
+import { HostQuotaStore } from './src/quota-store.js'
 
 // The Gateway rebinds this.ctx on the receiver of each method. Keep the queue
 // and catalog per plugin, but never keep the calling Context on the plugin.
@@ -86,6 +87,7 @@ export default class OrchestratorService extends Service {
     this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
+    this.quotaStore = config.persistHostQuota ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger }) : null
     // Background lifecycle hooks are local, never a substitute for Remote identity.
     this._localSessionAccess = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
@@ -107,6 +109,8 @@ export default class OrchestratorService extends Service {
       store: this.store,
       telemetry: this.telemetry,
       observations: this.observations,
+      contracts: this.contracts,
+      quotaStore: this.quotaStore,
       controller: this.controller,
       llm: ctx.llm,
       readHostLlmStreamAttempts: () => this.#hostStreams?.readHostLlmStreamAttempts(),
@@ -135,9 +139,19 @@ export default class OrchestratorService extends Service {
       try { isAgentLoopRequest = (await import('@deepseek-ai/dsh-llm')).isAgentLoopRequest }
       catch { /* the strict pre-step gate will reject */ }
     }
+    let quotaPersistence = null
+    if (this.quotaStore && this.config.maxHostModelAttempts !== undefined) {
+      const initialQuota = await this.quotaStore.load()
+      quotaPersistence = {
+        ...initialQuota,
+        onUpdate: (snapshot) => { void this.quotaStore.scheduleSave(snapshot) },
+        flush: () => this.quotaStore.flush(),
+      }
+    }
     this.#hostStreams = wireOrchestratorHost({
       ctx: this.ctx,
       maxHostModelAttempts: this.config.maxHostModelAttempts,
+      quotaPersistence,
       createOnlyTarget,
       isAgentLoopRequest,
       controller: this.controller,

@@ -199,7 +199,7 @@ export function checkDispatch(plan, exec, rt, effective) {
   if (rt.contractApprovalInvalid || rt.contractWriteLocked || rt.checkDispatch?.callId || !exec.callId ||
       c.taskId !== plan.taskId || c.generation !== plan.generation || c.contractRev !== plan.contractRev ||
       c.owner !== plan.owner || c.checks[0]?.id !== plan.checkId || c.checks[0]?.command !== plan.command ||
-      effective.contractMode !== 'on' || effective.executionMode !== 'auto' || (rt.configGen || 0) !== plan.configGen ||
+      effective.contractMode !== 'on' || !['auto', 'inline'].includes(effective.executionMode || 'auto') || (rt.configGen || 0) !== plan.configGen ||
       Boolean(effective.requireUserApproval) !== (plan.approval === 'user')) return 'plan_invalid'
   if (exec.host != null || exec.parent != null || exec.name !== 'bash' || args?.run_in_background ||
       args?.sandbox_permissions || args?.cwd != null || args?.workingDirectory != null) return 'unsupported_dispatch'

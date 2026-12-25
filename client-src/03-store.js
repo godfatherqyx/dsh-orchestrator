@@ -266,11 +266,15 @@
               const sessCaps = hasOwnKey(st, 'hostCapabilities') && st.hostCapabilities && typeof st.hostCapabilities === 'object'
                 ? st.hostCapabilities
                 : undefined
+              const contractReconcile = hasOwnKey(st, 'contractReconcile') && st.contractReconcile && typeof st.contractReconcile === 'object'
+                ? st.contractReconcile
+                : undefined
               nextSnaps[sessionId] = {
                 effective: st.effective,
                 session,
                 pairEconomics: st.pairEconomics || null,
                 ...(sessCaps !== undefined ? { hostCapabilities: sessCaps } : {}),
+                ...(contractReconcile !== undefined ? { contractReconcile } : {}),
                 ...(readEpoch === quotaEpoch ? quota : null),
               }
               const parsed = normalizeTaskProgress(st.taskProgress)

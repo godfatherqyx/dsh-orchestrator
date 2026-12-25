@@ -260,8 +260,8 @@ test('v0.9.0-fix #1: ctx.tools.include({ get, getAll }) scoping, fixed def reuse
       assert.equal(res.ok, false)
     }
 
-    // Fixed executionMode (inline) -> contract ineligible
-    h.store.updateSession(h.id, { contractMode: 'on', executionMode: 'inline' })
+    // Fixed executionMode (isolated) -> contract ineligible (v1.1.0 enables inline)
+    h.store.updateSession(h.id, { contractMode: 'on', executionMode: 'isolated' })
     assert.equal(h.getTool(CONTRACT_TOOL_NAME), undefined)
     assert.equal(h.isDenied(CONTRACT_TOOL_NAME, { action: 'submit' }), true)
     assert.equal((await h.controller.executeContract({ action: 'submit', plan: 'p', items: [{ id: 'i1', quote: 'q', expect: 'e', checks: ['c1'] }], checks: [{ id: 'c1', command: 'npm test' }] }, { agent: h.agent })).ok, false)

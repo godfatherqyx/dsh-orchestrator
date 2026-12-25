@@ -31,6 +31,16 @@ function shellQuote(val) {
   return `'${String(val).replace(/'/g, `'\\''`)}'`
 }
 
+function pwshQuote(val) {
+  return `'${String(val).replace(/'/g, "''")}'`
+}
+
+function cliDoubleQuote(val) {
+  return `"${String(val).replace(/\\/g, '/').replace(/"/g, '\\"')}"`
+}
+
+const WIN_SAFE_PATH_RE = /^[A-Za-z0-9._\/\\:-]+$/
+
 function normalizeRelArtifactPath(rawPath) {
   return String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
 }
@@ -994,6 +1004,7 @@ export class ArtifactIsolationManager {
     sandboxMode = null,
     isRemoteHost = false,
     platform = process.platform,
+    shell = 'bash',
   } = {}) {
     if (!command || typeof command !== 'string') {
       return { isolated: false, reason: 'empty_command', command }
@@ -1003,9 +1014,6 @@ export class ArtifactIsolationManager {
     }
     if (sandboxMode === 'read-only') {
       return { isolated: false, reason: 'sandbox_read_only', command }
-    }
-    if (platform === 'win32') {
-      return { isolated: false, reason: 'non_posix_platform', command }
     }
     if (requested?.coverage && requested?.cache) {
       return { isolated: false, reason: 'artifacts_explicitly_requested', command }
@@ -1019,6 +1027,85 @@ export class ArtifactIsolationManager {
     })
     if (!check) return { isolated: false, reason: 'no_isolation_needed', command }
     const isoRoot = this.getSessionRoot(sessionId, workspaceRoot, workdir)
+    const effectiveWorkdir = workdir || workspaceRoot || ''
+
+    if (platform === 'win32') {
+      const winIso = (sub) => join(isoRoot, sub).replace(/\\/g, '/')
+      const isPwsh = String(shell || '').toLowerCase() === 'pwsh' || String(shell || '').toLowerCase() === 'powershell'
+      const rw = rewriteRunnerCommandForIsolation(command, {
+        workdir: effectiveWorkdir,
+        isoRoot: isoRoot.replace(/\\/g, '/'),
+        requested: requested || { coverage: false, cache: false },
+      })
+      if (isPwsh) {
+        const pwshLines = []
+        const envIsolated = []
+        if (!requested?.cache) {
+          const envMap = [
+            ['PYTHONPYCACHEPREFIX', winIso('pycache')],
+            ['MYPY_CACHE_DIR', winIso('mypy_cache')],
+            ['RUFF_CACHE_DIR', winIso('ruff_cache')],
+            ['HYPOTHESIS_STORAGE_DIRECTORY', winIso('hypothesis')],
+          ]
+          for (const [key, val] of envMap) {
+            pwshLines.push(`if (-not $env:${key}) { $env:${key} = ${pwshQuote(val)} }`)
+            envIsolated.push(key)
+          }
+          const pytestCache = winIso('pytest_cache')
+          if (WIN_SAFE_PATH_RE.test(pytestCache) && !command.includes('cache_dir')) {
+            pwshLines.push(`if (-not ($env:PYTEST_ADDOPTS -match 'cache_dir')) { $env:PYTEST_ADDOPTS = (($env:PYTEST_ADDOPTS, ${pwshQuote(`-o cache_dir=${pytestCache}`)}) | Where-Object { $_ }) -join ' ' }`)
+            envIsolated.push('PYTEST_ADDOPTS')
+          }
+        }
+        if (!requested?.coverage) {
+          pwshLines.push(`if (-not $env:COVERAGE_FILE) { $env:COVERAGE_FILE = ${pwshQuote(winIso('coverage/.coverage'))} }`)
+          envIsolated.push('COVERAGE_FILE')
+        }
+        const finalCommand = pwshLines.length > 0 ? `${pwshLines.join('\n')}\n${rw.command}` : rw.command
+        return {
+          isolated: true,
+          platform: 'win32',
+          shell: 'pwsh',
+          isoRoot,
+          command: finalCommand,
+          envIsolated,
+          cliIsolated: rw.cliIsolated,
+          unisolatableReason: rw.unisolatableReason,
+        }
+      }
+      // Non-pwsh Windows shells: apply pure CLI-flag rewrites without POSIX preambles.
+      const words = tokenizeQuotedWords(command.trim())
+      const runner = words && detectDirectRunner(words, findExecutableStart(words))
+      if (runner?.runner === 'pytest' && !requested?.cache && !command.includes('cache_dir')) {
+        const pytestCache = winIso('pytest_cache')
+        if (WIN_SAFE_PATH_RE.test(pytestCache)) {
+          const baseTemp = winIso('pytest_tmp')
+          return {
+            isolated: true,
+            platform: 'win32',
+            shell,
+            isoRoot,
+            command: `${rw.command} -o ${cliDoubleQuote(`cache_dir=${pytestCache}`)} --basetemp=${cliDoubleQuote(baseTemp)}`,
+            envIsolated: [],
+            cliIsolated: [...rw.cliIsolated, 'pytest-cache-dir'],
+            unisolatableReason: rw.unisolatableReason,
+          }
+        }
+      }
+      if (rw.cliIsolated.length > 0 && rw.command !== command) {
+        return {
+          isolated: true,
+          platform: 'win32',
+          shell,
+          isoRoot,
+          command: rw.command,
+          envIsolated: [],
+          cliIsolated: rw.cliIsolated,
+          unisolatableReason: rw.unisolatableReason,
+        }
+      }
+      return { isolated: false, reason: 'non_posix_platform', command }
+    }
     const preambleLines = []
     const envIsolated = []
 
@@ -1046,7 +1133,6 @@ export class ArtifactIsolationManager {
       envIsolated.push('COVERAGE_FILE')
     }
 
-    const effectiveWorkdir = workdir || workspaceRoot || ''
     const rewrite = rewriteRunnerCommandForIsolation(command, {
       workdir: effectiveWorkdir,
       isoRoot,

@@ -24,6 +24,7 @@ import {
   HANDBACK_TOOL,
   HANDOFF_TOOL,
   MUTATING_TOOLS,
+  REVIEW_BLOCKED_TOOLS,
   buildContractProtocolSection,
   buildExecutionAnchor,
   buildExecutionNudge,
@@ -37,6 +38,7 @@ import {
   extractShellCommand,
   extractVerifySubcommands,
   firstHeading,
+  isToolHiddenInReadOnlyPhase,
   matchVerifyCommand,
   SHELL_TOOLS,
   trimShellSpaces,
@@ -147,6 +149,7 @@ export class OrchestratorController {
       requested,
       sandboxMode,
       isRemoteHost,
+      shell: exec?.name || 'bash',
     })
     return {
       ...plan,
@@ -213,6 +216,9 @@ export class OrchestratorController {
         pendingReview: null,
         activeReviewKind: null,
         scheduledReviewAfterStep: null,
+        currentTurn: 0,
+        turnGuardStop: null,
+        turnDispatchAbort: new AbortController(),
         planningStepsInPhase: 0,
         planNudgesSentInPhase: 0,
         pendingPlanningNudge: null,
@@ -422,6 +428,8 @@ export class OrchestratorController {
 
   clearRuntime(sessionId) {
     void this.stopAllWorkers(sessionId)
+    const agent = this._agents.get(sessionId)
+    if (agent) this._disposeToolRestriction(agent)
     this.runtime.delete(sessionId)
     this.workers.clearParent(sessionId)
   }
@@ -429,6 +437,132 @@ export class OrchestratorController {
   _deliveries = new WeakMap()
   #strictAgents = new WeakSet()
   #retiredSessions = new WeakSet()
+  #toolRestrictions = new WeakMap()
+  _getRootTools = null
+
+  _disposeToolRestriction(agent) {
+    const prev = this.#toolRestrictions.get(agent)
+    if (!prev) return
+    this.#toolRestrictions.delete(agent)
+    try { prev.dispose?.() } catch { /* ignore */ }
+  }
+
+  clearTurnGuardStop(sessionId) {
+    const rt = this.runtime.get(sessionId)
+    if (!rt) return
+    rt.turnGuardStop = null
+    if (!rt.turnDispatchAbort || rt.turnDispatchAbort.signal?.aborted) {
+      rt.turnDispatchAbort = new AbortController()
+    }
+  }
+
+  isTurnGuardStopped(agent) {
+    if (!agent?.id || this.#strictAgents.has(agent)) return false
+    return Boolean(this.runtime.get(agent.id)?.turnGuardStop)
+  }
+
+  getTurnDispatchSignal(agent) {
+    if (!agent?.id || this.#strictAgents.has(agent)) return null
+    return this.runtime.get(agent.id)?.turnDispatchAbort?.signal || null
+  }
+
+  triggerOrdinaryTurnGuardStop(agent, { toolName = '', reason = '' } = {}) {
+    if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return
+    const sessionId = agent.id
+    const rt = this._runtimeFor(sessionId)
+    if (rt.turnGuardStop) return
+    const safeTool = String(toolName || '').trim()
+    const safeReason = String(reason || 'ORCHESTRATOR_GUARD_VIOLATION').slice(0, 200)
+    rt.turnGuardStop = {
+      turn: rt.currentTurn || 0,
+      userTurnSeq: rt.userTurnSeq || 0,
+      toolName: safeTool,
+      reason: safeReason,
+      ts: Date.now(),
+    }
+    try { rt.turnDispatchAbort?.abort('ORCHESTRATOR_GUARD_VIOLATION') } catch { /* ignore */ }
+    if (rt.contract) {
+      rt.contractWriteLocked = true
+      rt.contractCancelled = true
+      try {
+        Promise.resolve(this.contractRuntime.stopForGuard?.(sessionId, rt, {
+          turn: rt.turnGuardStop.turn,
+          step: null,
+          id: progressIdentity(sessionId, rt.contract),
+          userTurnSeq: rt.userTurnSeq,
+        })).catch(() => {})
+      } catch { /* ignore */ }
+    }
+    const state = this.store.ensureSession(sessionId)
+    if (state.phase === 'executing' || state.phase === 'reviewing') {
+      state.phase = 'planning'
+      state.executorStepsSinceReview = 0
+    }
+    rt.plannerSelfExecuting = false
+    state.updatedAt = Date.now()
+    this.store.pushHistory(sessionId, {
+      type: 'guard_violation',
+      summary: `Turn stopped after blocked tool "${safeTool || 'unknown'}"`,
+      reason: safeReason,
+    })
+    this.store.scheduleSave()
+    this.syncPhaseToolVisibility(agent)
+    this.syncAgentModelForPhase(agent)
+    try {
+      Promise.resolve(agent.cancel?.({ kind: 'hook', reason: 'ORCHESTRATOR_GUARD_VIOLATION' })).catch(() => {})
+    } catch { /* keep turn locked */ }
+  }
+
+  syncPhaseToolVisibility(agent) {
+    if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return
+    const sessionId = agent.id
+    const effective = this.store.getEffective(sessionId)
+    const state = this.store.getSession(sessionId)
+    const rt = this.runtime.get(sessionId)
+    const phase = state?.phase || 'planning'
+    const shouldFilter = this.isReady(effective)
+      && Boolean(effective.hideDisallowedToolsInPlan)
+      && Boolean(effective.enforceReadOnlyInPlan)
+      && ((phase === 'planning' && !rt?.plannerSelfExecuting) || phase === 'reviewing')
+    if (!shouldFilter) {
+      this._disposeToolRestriction(agent)
+      return
+    }
+    if (typeof agent?.ctx?.tools?.restrict !== 'function') {
+      this._disposeToolRestriction(agent)
+      return
+    }
+    const candidates = new Set([
+      ...MUTATING_TOOLS,
+      ...REVIEW_BLOCKED_TOOLS,
+      ...SHELL_TOOLS,
+      'cua_run_code',
+      HANDBACK_TOOL,
+    ])
+    try {
+      const rootTools = typeof this._getRootTools === 'function' ? this._getRootTools() : null
+      const defs = typeof rootTools?.getAll === 'function' ? rootTools.getAll() : []
+      if (Array.isArray(defs)) {
+        for (const def of defs) {
+          if (def?.name && typeof def.name === 'string') candidates.add(def.name)
+        }
+      }
+    } catch { /* ignore */ }
+    const deny = [...candidates]
+      .filter((name) => name !== 'run_code' && isToolHiddenInReadOnlyPhase(name, phase, effective, { plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting) }))
+      .sort()
+    const key = deny.join(',')
+    const existing = this.#toolRestrictions.get(agent)
+    if (existing?.key === key) return
+    this._disposeToolRestriction(agent)
+    if (deny.length === 0) return
+    try {
+      const dispose = agent.ctx.tools.restrict({ deny })
+      if (typeof dispose === 'function') {
+        this.#toolRestrictions.set(agent, { dispose, key })
+      }
+    } catch { /* host may reject unknown tool names in deny list */ }
+  }
 
   bindStrictAgent(agent) {
     if (agent && this._agents.get(agent.id) === agent) this.#strictAgents.add(agent)
@@ -984,7 +1118,9 @@ export class OrchestratorController {
       : (state.phase === 'direct'
         ? effective.executor
         : (state.phase === 'reviewing' ? (effective.reviewer || effective.planner) : effective.planner))
-    return this._trySelectModel(agent, target).ok
+    const ok = this._trySelectModel(agent, target).ok
+    this.syncPhaseToolVisibility(agent)
+    return ok
   }
 
   _toolSignature(toolName, rawArgs) {
@@ -1166,6 +1302,7 @@ export class OrchestratorController {
   onAgentDisposed(agent) {
     if (!agent || this._inactiveAgent(agent)) return
     if (this.#strictAgents.has(agent) && agent.session && typeof agent.session === 'object') this.#retiredSessions.add(agent.session)
+    this._disposeToolRestriction(agent)
     this._agents.delete(agent.id)
     this.clearRuntime(agent.id)
     const s = this.store.getSession(agent.id)
@@ -1236,6 +1373,9 @@ export class OrchestratorController {
     }
     if (turn <= turnRt.guardThroughTurn) return
     if (this.#strictAgents.has(agent) && Number.isSafeInteger(turn)) turnRt.activeTurn = turn
+    if (!this.#strictAgents.has(agent) && turnRt.turnGuardStop) {
+      this.clearTurnGuardStop(agent.id)
+    }
     this._deliveries.delete(turnRt)
     turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
     turnRt.compactedForCliffInTurn = false
@@ -1356,6 +1496,9 @@ export class OrchestratorController {
     const state = this.store.ensureSession(sessionId)
     const rt = this._runtimeFor(sessionId)
     const strict = this.#strictAgents.has(agent)
+    if (!strict && rt.turnGuardStop) {
+      return { kind: 'reject', reason: 'ORCHESTRATOR_GUARD_VIOLATION' }
+    }
     // Discard legacy handoff and edit notices without skipping contract work.
     if (strict) {
       rt.pendingPlanningNudge = null
@@ -1705,6 +1848,14 @@ export class OrchestratorController {
     const rt = this._runtimeFor(sessionId)
     const turn = event.data?.turn
     if (rt.guardStop || turn <= rt.guardThroughTurn) return
+    if (!strict && Number.isSafeInteger(turn)) {
+      if (event.type === 'turn/start') {
+        if (rt.turnGuardStop && turn > rt.turnGuardStop.turn) {
+          this.clearTurnGuardStop(sessionId)
+        }
+        rt.currentTurn = turn
+      }
+    }
     if (strict) {
       if (Number.isSafeInteger(turn) && Number.isSafeInteger(rt.activeTurn)
         && event.type !== 'turn/start' && turn !== rt.activeTurn) return
@@ -2820,8 +2971,19 @@ export class OrchestratorController {
     if (!assembly || !agent || this.isSubagentSession(agent)) return assembly
     const effective = this.store.getEffective(agent.id)
     if (!this.isReady(effective)) return assembly
+    const state = this.store.getSession(agent.id)
+    const rt = this.runtime.get(agent.id)
+    const phase = state?.phase || 'planning'
+    const shouldFilterTools = !this.#strictAgents.has(agent)
+      && Array.isArray(assembly.tools)
+      && Boolean(effective.hideDisallowedToolsInPlan)
+      && Boolean(effective.enforceReadOnlyInPlan)
+      && ((phase === 'planning' && !rt?.plannerSelfExecuting) || phase === 'reviewing')
     return {
       ...assembly,
+      ...(shouldFilterTools ? {
+        tools: assembly.tools.filter((t) => !isToolHiddenInReadOnlyPhase(t?.name, phase, effective, { plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting) })),
+      } : {}),
       variables: {
         ...(assembly.variables || {}),
         provider: effective.planner.provider,
@@ -2854,6 +3016,12 @@ export class OrchestratorController {
     const effective = this.store.getEffective(sessionId)
     const rt = this.runtime.get(sessionId)
     if (rt?.guardStop || this._inactiveAgent(agent)) return { reason: 'Inactive turn; no further dispatch allowed.' }
+    if (!this.#strictAgents.has(agent) && rt?.turnGuardStop) {
+      return {
+        reason: 'ORCHESTRATOR_GUARD_VIOLATION: turn stopped after guard violation. Send a new message to continue.',
+        info: { name: 'OrchestratorGuard', code: 'ORCHESTRATOR_GUARD_VIOLATION' },
+      }
+    }
     const contract = rt?.contract
     const gate = rt?.checkPlanGate
     if (gate && effective.enabled && effective.contractMode === 'on' && effective.executionMode === 'auto' &&
@@ -2918,8 +3086,18 @@ export class OrchestratorController {
         })
       },
     })
-    if (denial || !planned) return denial
-    return this.contractRuntime.guardPlannedCheck(execution, rt, effective)
+    if (denial) {
+      if (!this.#strictAgents.has(agent) && effective.stopTurnOnGuardViolation === true) {
+        this.triggerOrdinaryTurnGuardStop(agent, { toolName: execution?.name, reason: denial.reason })
+      }
+      return denial
+    }
+    if (!planned) return undefined
+    const planDenial = this.contractRuntime.guardPlannedCheck(execution, rt, effective)
+    if (planDenial && !this.#strictAgents.has(agent) && effective.stopTurnOnGuardViolation === true) {
+      this.triggerOrdinaryTurnGuardStop(agent, { toolName: execution?.name, reason: planDenial.reason })
+    }
+    return planDenial
   }
 
   isContractPathActive(sessionId) {
@@ -3788,7 +3966,9 @@ export class OrchestratorController {
     state.executorStepsSinceReview = 0
     state.updatedAt = Date.now()
     this._resetPhaseRuntime(rt)
+    this.clearTurnGuardStop(sessionId)
     rt.configGen = (rt.configGen || 0) + 1
+    if (agent) this.syncPhaseToolVisibility(agent)
     if (wasDirect) {
       rt.pendingReview = null
       this.store.pushHistory(sessionId, {

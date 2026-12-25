@@ -210,7 +210,7 @@ export class ContractRuntime {
     const effective = this.store.getEffective(sessionId)
     if ((effective?.contractMode || 'off') !== 'on') return false
     if (!this.controller.isReady(effective)) return false
-    if ((effective?.executionMode || 'auto') !== 'auto') return false
+    if (!['auto', 'inline'].includes(effective?.executionMode || 'auto')) return false
     const state = this.store.getSession(sessionId)
     if (state?.phase === 'direct') return false
     const rt = this.runtime.get(sessionId)
@@ -268,7 +268,7 @@ export class ContractRuntime {
         || contract.contractRev !== window.contractRev || contract.workRev !== window.workRev) return false
     const effective = this.store.getEffective(agent.id)
     const route = window.phase === 'reviewing' ? effective.reviewer : effective.planner
-    if (!this.controller.isReady(effective) || effective.contractMode !== 'on' || (effective.executionMode || 'auto') !== 'auto'
+    if (!this.controller.isReady(effective) || effective.contractMode !== 'on' || !['auto', 'inline'].includes(effective.executionMode || 'auto')
         || route?.provider !== window.provider || route?.model !== window.model) return false
     try {
       const current = typeof agent.model?.current === 'function' ? agent.model.current() : agent.model
@@ -1859,10 +1859,22 @@ export class ContractRuntime {
       && rt.contractPendingAction.actionId === ledger.pendingActionId
       && rt.contractPendingAction.observedMatchingResult === true,
     )
+    const isolatedWorkers = (typeof this.workers.listForSession === 'function' ? this.workers.listForSession(sessionId) : [])
+      .map((w) => ({
+        workerId: w.workerId,
+        status: w.status,
+        modifiedFilesCount: Array.isArray(w.modifiedFiles) ? w.modifiedFiles.length : 0,
+        outOfBoundsCount: Array.isArray(w.outOfBoundsFiles) ? w.outOfBoundsFiles.length : 0,
+      }))
     const sideEffects = {
       workRev: ledger?.workRev || 0,
-      modifiedFiles: [...new Set([...(rt?.modifiedFiles || []), ...(rt?.plannerSelfModifiedFiles || [])])],
+      modifiedFiles: [...new Set([
+        ...(rt?.modifiedFiles || []),
+        ...(rt?.plannerSelfModifiedFiles || []),
+        ...(rt?.isolatedWorkerModifiedFiles || []),
+      ])],
       checks: (ledger?.checks || []).map((c) => ({ id: c.id, status: c.status, when: c.when })),
+      isolatedWorkers,
     }
     return {
       ok: true,
@@ -2072,7 +2084,7 @@ export class ContractRuntime {
         !rt.contractWriteLocked && !rt.contractApprovalInvalid && !rt.contractCancelled && !rt.checkDispatch &&
         !rt.contractTracker.pendingCalls.size && !rt.contractPendingActionId && rt.userTurnSeq === turn &&
         (rt.configGen || 0) === configGen && this.isContractExecutionActive(sessionId) && this.controller.isReady(current) &&
-        current.contractMode === 'on' && current.executionMode === 'auto' &&
+        current.contractMode === 'on' && ['auto', 'inline'].includes(current.executionMode || 'auto') &&
         Boolean(current.requireUserApproval) === Boolean(effective.requireUserApproval) &&
         formatRoute(owner === 'self' ? current.planner : current.executor) === formatRoute(route) &&
         validateRouteAvailable(this.llm, route).ok && this.#hasCheckShell(exec.agent, owner, true)
@@ -2631,7 +2643,7 @@ export class ContractRuntime {
         || (submitToken.gate && rt.contractCancelled)
         || !this.controller.isReady(curEffective)
         || (curEffective.contractMode || 'off') !== 'on'
-        || (curEffective.executionMode || 'auto') !== 'auto'
+        || !['auto', 'inline'].includes(curEffective.executionMode || 'auto')
         || Boolean(curEffective.requireUserApproval) !== submitToken.requireUserApproval
         || !curState
         || curState !== submitToken.state
@@ -2723,6 +2735,7 @@ export class ContractRuntime {
       items: val.contract.items,
       checks: val.contract.checks,
       replanIf: val.contract.replanIf,
+      executionMode: effective.executionMode || 'auto',
     })
     owner = ownerDecision.owner
     rt.lastOwnerDecision = {

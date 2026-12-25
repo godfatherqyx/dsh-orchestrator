@@ -248,12 +248,16 @@ export class OrchestratorStore {
     this._persistedFileExists = false
     this.corruptBackupPath = null
     this.newerVersionDetected = false
+    this.writeFailures = 0
+    this.lastWriteError = null
   }
 
   getHealth() {
     return {
       corruptBackupPath: this.corruptBackupPath,
       newerVersionDetected: this.newerVersionDetected,
+      writeFailures: this.writeFailures,
+      lastWriteError: this.lastWriteError,
     }
   }
 
@@ -585,13 +589,15 @@ export class OrchestratorStore {
 
   async _atomicWrite(payload) {
     const dir = dirname(this.filePath)
-    await mkdir(dir, { recursive: true })
     const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-    await writeFile(tmpPath, payload, 'utf8')
     try {
+      await mkdir(dir, { recursive: true })
+      await writeFile(tmpPath, payload, 'utf8')
       await rename(tmpPath, this.filePath)
     } catch (err) {
       await unlink(tmpPath).catch(() => {})
+      this.writeFailures += 1
+      this.lastWriteError = err instanceof Error ? err.message : String(err)
       throw err
     }
   }

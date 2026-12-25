@@ -1,6 +1,6 @@
-# Moving to the separate 1.0.0-rc.10 candidate: verification, reconciliation and recovery
+# Upgrading to 1.1.0: verification, reconciliation and recovery
 
-**`dsh-orchestrator@1.0.0-rc.10` is for offline review only, not published, installed or live-tested.** Base `6655a04`; the local `1.0.0` remains archived separately. RC10 ranks below `1.0.0` in SemVer. Do not expect an automatic upgrade or assume a downgrade is safe. [Verify the local package](INSTALL.md). This is a plan for a separately authorized isolated rehearsal, not an in-place upgrade or ledger migration. No intermediate installation is required.
+> **Current release: `dsh-orchestrator@1.1.0`** (includes all `1.0.0` strict-mode capabilities verified `20/20` in isolated offline containers, plus ordinary-mode turn-scoped guard stops, read-only tool hiding, UI contract controls, optional persistent host quota, and Windows test isolation). Verify [requirements](INSTALL.md) before upgrading from historical versions.
 
 - **From `1.0.0` or a historical RC:** Preserve each package, digest, ledger and artifact separately. Reapprove the candidate and isolation boundaries. Never reuse settings, quotas, credentials, permissions or exceptions from earlier runs.
 - **From 0.9.0:** Compare old ledger checks and output directories with the actual reports. Missing newer fields do not establish success.

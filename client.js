@@ -320,7 +320,23 @@ window.__ModuleLoader__.load({
       "policy.budgetPlannerSteps": "Soft Planner step budget per session (0 = off)",
       "overview.bestEmpirical": "Top Track Record: {pair} ({rate} first-pass, {turns} turns)",
       "workers.reattached": "reattached",
-      "workers.interrupted_restart": "interrupted by restart"
+      "workers.interrupted_restart": "interrupted by restart",
+      "policy.contractMode": "Contract Mode",
+      "policy.contractModeSub": "Structured plan/evidence verification for auto & inline turns.",
+      "policy.contractOff": "Off",
+      "policy.contractRecord": "Record (shadow)",
+      "policy.contractOn": "On (enforced)",
+      "policy.stopTurnOnGuard": "Stop turn on guard violation",
+      "policy.stopTurnOnGuardSub": "Abort the active turn immediately when a phase or contract guard blocks a disallowed tool call (unlocks next turn).",
+      "policy.hideToolsInPlan": "Hide disallowed tools in Plan/Review",
+      "policy.hideToolsInPlanSub": "Remove mutating file tools, CUA tools, and (with blockShellInPlan) shell tools from the visible tool list during read-only phases.",
+      "contract.reconcileTitle": "Contract Ledger & Reconcile",
+      "contract.pendingAction": "Pending Action",
+      "contract.noPending": "No pending action requires reconciliation.",
+      "contract.protectedWarn": "Contract ledger is read-only protected (newer schema or corrupt backup).",
+      "contract.isolatedHint": "Contract mode applies to auto and inline modes; switch execution mode to enable it.",
+      "contract.copyCmd": "Copy CLI",
+      "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}"
     }
     const zh = {
       "task.title": "任务进度",
@@ -626,7 +642,23 @@ window.__ModuleLoader__.load({
       "policy.budgetPlannerSteps": "单会话 Planner 软步数上限（0 = 关闭）",
       "overview.bestEmpirical": "实测最佳组合：{pair}（首过率 {rate} · {turns} 轮）",
       "workers.reattached": "重启已接回",
-      "workers.interrupted_restart": "重启已中断"
+      "workers.interrupted_restart": "重启已中断",
+      "policy.contractMode": "契约模式",
+      "policy.contractModeSub": "在 auto / inline 回合启用结构化方案与证据验收。",
+      "policy.contractOff": "关闭",
+      "policy.contractRecord": "仅记录（影子模式）",
+      "policy.contractOn": "开启（严格核验）",
+      "policy.stopTurnOnGuard": "越界即中止本轮",
+      "policy.stopTurnOnGuardSub": "守卫拦截违规工具调用后立即中止当前回合（下一条用户消息自动恢复）。",
+      "policy.hideToolsInPlan": "规划/终审阶段隐藏禁用工具",
+      "policy.hideToolsInPlanSub": "在只读规划与终审阶段隐藏写入类工具、CUA 工具（开启禁 Shell 时一并隐藏 Shell）。",
+      "contract.reconcileTitle": "契约账本与对账",
+      "contract.pendingAction": "有未决动作",
+      "contract.noPending": "当前无待对账的未决动作。",
+      "contract.protectedWarn": "契约账本处于只读保护状态（更高版本或损坏备份）。",
+      "contract.isolatedHint": "契约模式仅适用于 auto 与 inline；切换执行模式后方可生效。",
+      "contract.copyCmd": "复制命令",
+      "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}"
     }
 
     // --- 01-styles.js ---
@@ -1525,11 +1557,15 @@ window.__ModuleLoader__.load({
               const sessCaps = hasOwnKey(st, 'hostCapabilities') && st.hostCapabilities && typeof st.hostCapabilities === 'object'
                 ? st.hostCapabilities
                 : undefined
+              const contractReconcile = hasOwnKey(st, 'contractReconcile') && st.contractReconcile && typeof st.contractReconcile === 'object'
+                ? st.contractReconcile
+                : undefined
               nextSnaps[sessionId] = {
                 effective: st.effective,
                 session,
                 pairEconomics: st.pairEconomics || null,
                 ...(sessCaps !== undefined ? { hostCapabilities: sessCaps } : {}),
+                ...(contractReconcile !== undefined ? { contractReconcile } : {}),
                 ...(readEpoch === quotaEpoch ? quota : null),
               }
               const parsed = normalizeTaskProgress(st.taskProgress)
@@ -2783,6 +2819,7 @@ window.__ModuleLoader__.load({
       const sess = sessSnap?.session || null
       const quota = isValidDetail && sess?.sessionId === sessionId && store.getState().sessionSnapshots[sessionId] === sessSnap
         ? normalizeHostQuota(sessSnap) : null
+      const contractReconcile = isValidDetail ? (sessSnap?.contractReconcile || null) : null
       const detail = (sessionId && isValidDetail) ? snap.telemetryDetails[sessionId] : null
       const tel = detail?.summary || null
       const sv = detail?.savings || null
@@ -2927,6 +2964,73 @@ window.__ModuleLoader__.load({
             className: 'dsho-btn sm primary',
             onClick: () => void store.compactSession(sessionId),
           }, t('slim.btn')),
+          ),
+          isValidDetail && sess && sessionId && h('div', { style: { marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16))' } },
+            h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: 11.5, fontWeight: 600 } }, t('policy.contractMode')),
+              h('select', {
+                className: 'dsho-select',
+                style: { width: 'auto', minWidth: 120, fontSize: 11.5, padding: '2px 6px' },
+                value: eff.contractMode || 'off',
+                onChange: (e) => void store.updateSession(sessionId, { contractMode: e.target.value }),
+              },
+              h('option', { value: 'off' }, t('policy.contractOff')),
+              h('option', { value: 'record' }, t('policy.contractRecord')),
+              h('option', { value: 'on' }, t('policy.contractOn')),
+              ),
+            ),
+            eff.executionMode === 'isolated' && eff.contractMode === 'on' && h('p', {
+              className: 'dsho-sub',
+              style: { fontSize: 11, marginTop: 4, marginBottom: 0, color: 'var(--color-amber-500,#f59e0b)' },
+            }, t('contract.isolatedHint')),
+            h('div', { className: 'dsho-row', style: { gap: 10, flexWrap: 'wrap', marginTop: 6, fontSize: 11 } },
+              h('label', { className: 'dsho-row', style: { gap: 4, cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.stopTurnOnGuardViolation),
+                  onChange: (e) => void store.updateSession(sessionId, { stopTurnOnGuardViolation: e.target.checked }),
+                }),
+                t('policy.stopTurnOnGuard'),
+              ),
+              h('label', { className: 'dsho-row', style: { gap: 4, cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.hideDisallowedToolsInPlan),
+                  onChange: (e) => void store.updateSession(sessionId, { hideDisallowedToolsInPlan: e.target.checked }),
+                }),
+                t('policy.hideToolsInPlan'),
+              ),
+            ),
+          ),
+        ),
+
+        contractReconcile && h('section', { className: 'dsho-card' },
+          h('h3', null, t('contract.reconcileTitle'),
+            contractReconcile.hasPending && h('span', { className: 'dsho-badge warn' }, t('contract.pendingAction')),
+          ),
+          contractReconcile.readOnlyProtected && h('div', { className: 'dsho-warn-banner', style: { marginBottom: 6, fontSize: 11 } },
+            t('contract.protectedWarn')),
+          contractReconcile.taskId && h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', overflowWrap: 'anywhere' } },
+            `${contractReconcile.taskId} · gen=${contractReconcile.generation} · cRev=${contractReconcile.contractRev} · wRev=${contractReconcile.workRev} · ${contractReconcile.workStatus || '—'}/${contractReconcile.verificationStatus || '—'}`),
+          contractReconcile.hasPending && h('div', { className: 'dsho-sub dsho-mono', style: { fontSize: 11, marginTop: 4, overflowWrap: 'anywhere' } },
+            `pending=${contractReconcile.pendingActionId || '—'} · writerStopped=${String(contractReconcile.writerStopped)} · inFlight=${contractReconcile.inFlightCalls} · workers=${contractReconcile.runningWorkers}`),
+          !contractReconcile.hasPending && !contractReconcile.readOnlyProtected && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4 } },
+            t('contract.noPending')),
+          h('div', { className: 'dsho-row', style: { marginTop: 6, justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' } },
+            h('code', { className: 'dsho-mono', style: { fontSize: 10.5, opacity: 0.85 } },
+              contractReconcile.hasPending && contractReconcile.writerStopped
+                ? `/orchestrator contract reconcile ${contractReconcile.hasMatchingTerminalEvidence ? '--settle' : '--abandon'} --task "${contractReconcile.taskId}" --gen ${contractReconcile.generation} --action "${contractReconcile.pendingActionId}"`
+                : '/orchestrator contract reconcile'),
+            typeof navigator !== 'undefined' && navigator?.clipboard?.writeText && h('button', {
+              type: 'button',
+              className: 'dsho-btn sm',
+              onClick: () => {
+                const cmd = contractReconcile.hasPending && contractReconcile.writerStopped
+                  ? `/orchestrator contract reconcile ${contractReconcile.hasMatchingTerminalEvidence ? '--settle' : '--abandon'} --task "${contractReconcile.taskId}" --gen ${contractReconcile.generation} --action "${contractReconcile.pendingActionId}"`
+                  : '/orchestrator contract reconcile'
+                void navigator.clipboard.writeText(cmd).catch(() => {})
+              },
+            }, t('contract.copyCmd')),
           ),
         ),
 
@@ -3389,6 +3493,35 @@ window.__ModuleLoader__.load({
                   onChange: (e) => void store.updateSession(sessionId, { enforceReadOnlyInPlan: e.target.checked }),
                 }),
               ),
+              h('div', { className: 'dsho-switch' },
+                h('span', null, t('policy.contractMode')),
+                h('select', {
+                  className: 'dsho-select',
+                  style: { width: 'auto', minWidth: 138 },
+                  value: eff.contractMode || 'off',
+                  onChange: (e) => void store.updateSession(sessionId, { contractMode: e.target.value }),
+                },
+                h('option', { value: 'off' }, t('policy.contractOff')),
+                h('option', { value: 'record' }, t('policy.contractRecord')),
+                h('option', { value: 'on' }, t('policy.contractOn')),
+                ),
+              ),
+              h('label', { className: 'dsho-switch' },
+                h('span', null, t('policy.stopTurnOnGuard')),
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.stopTurnOnGuardViolation),
+                  onChange: (e) => void store.updateSession(sessionId, { stopTurnOnGuardViolation: e.target.checked }),
+                }),
+              ),
+              h('label', { className: 'dsho-switch' },
+                h('span', null, t('policy.hideToolsInPlan')),
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.hideDisallowedToolsInPlan),
+                  onChange: (e) => void store.updateSession(sessionId, { hideDisallowedToolsInPlan: e.target.checked }),
+                }),
+              ),
               h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', marginTop: 6, gap: 6, flexWrap: 'wrap' } },
                 h('button', {
                   type: 'button',
@@ -3414,6 +3547,9 @@ window.__ModuleLoader__.load({
                     reviewEverySteps: eff.reviewEverySteps,
                     finalReview: eff.finalReview,
                     enforceReadOnlyInPlan: eff.enforceReadOnlyInPlan,
+                    contractMode: eff.contractMode || 'off',
+                    stopTurnOnGuardViolation: Boolean(eff.stopTurnOnGuardViolation),
+                    hideDisallowedToolsInPlan: Boolean(eff.hideDisallowedToolsInPlan),
                     requireUserApproval: eff.requireUserApproval,
                   }, t('saved.global')),
                 }, t('saveGlobal')),
@@ -3554,6 +3690,12 @@ window.__ModuleLoader__.load({
             ),
           ),
           snap.error && h('div', { className: 'dsho-err' }, snap.error),
+          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner' },
+            t('storage.writeFailureWarn', {
+              failures: snap.storageHealth?.writeFailures || 0,
+              corrupt: (snap.storageHealth?.contractCorruptCount || 0) + (snap.storageHealth?.quotaCorruptBackup ? 1 : 0),
+              error: snap.storageHealth?.lastWriteError || '—',
+            })),
           tab === 'sessions' && snap.telemetryError && h('div', { className: 'dsho-err' },
             t('sessions.telemetryError', { error: snap.telemetryError })),
           snap.flash && h('div', { className: 'dsho-flash' }, snap.flash.text),
@@ -3760,6 +3902,35 @@ window.__ModuleLoader__.load({
                     checked: Boolean(g.blockShellInPlan),
                     onChange: (e) => void store.updateGlobal({ blockShellInPlan: e.target.checked }, t('saved.global')),
                   }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.stopTurnOnGuard'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.stopTurnOnGuardSub'))),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(g.stopTurnOnGuardViolation),
+                    onChange: (e) => void store.updateGlobal({ stopTurnOnGuardViolation: e.target.checked }, t('saved.global')),
+                  }),
+                ),
+                h('label', { className: 'dsho-switch' },
+                  h('span', null, t('policy.hideToolsInPlan'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.hideToolsInPlanSub'))),
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(g.hideDisallowedToolsInPlan),
+                    onChange: (e) => void store.updateGlobal({ hideDisallowedToolsInPlan: e.target.checked }, t('saved.global')),
+                  }),
+                ),
+                h('div', { className: 'dsho-switch' },
+                  h('span', null, t('policy.contractMode'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.contractModeSub'))),
+                  h('select', {
+                    className: 'dsho-select',
+                    style: { width: 'auto', minWidth: 168 },
+                    value: g.contractMode || 'off',
+                    onChange: (e) => void store.updateGlobal({ contractMode: e.target.value }, t('saved.global')),
+                  },
+                  h('option', { value: 'off' }, t('policy.contractOff')),
+                  h('option', { value: 'record' }, t('policy.contractRecord')),
+                  h('option', { value: 'on' }, t('policy.contractOn')),
+                  ),
                 ),
                 h('label', { className: 'dsho-switch' },
                   h('span', null, t('policy.requireApproval'), h('div', { className: 'dsho-sub', style: { fontSize: 11 } }, t('policy.requireApprovalSub'))),

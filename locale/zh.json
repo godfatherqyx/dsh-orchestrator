@@ -308,6 +308,22 @@
     "policy.budgetPlannerSteps": "单会话 Planner 软步数上限（0 = 关闭）",
     "overview.bestEmpirical": "实测最佳组合：{pair}（首过率 {rate} · {turns} 轮）",
     "workers.reattached": "重启已接回",
-    "workers.interrupted_restart": "重启已中断"
+    "workers.interrupted_restart": "重启已中断",
+    "policy.contractMode": "契约模式",
+    "policy.contractModeSub": "在 auto / inline 回合启用结构化方案与证据验收。",
+    "policy.contractOff": "关闭",
+    "policy.contractRecord": "仅记录（影子模式）",
+    "policy.contractOn": "开启（严格核验）",
+    "policy.stopTurnOnGuard": "越界即中止本轮",
+    "policy.stopTurnOnGuardSub": "守卫拦截违规工具调用后立即中止当前回合（下一条用户消息自动恢复）。",
+    "policy.hideToolsInPlan": "规划/终审阶段隐藏禁用工具",
+    "policy.hideToolsInPlanSub": "在只读规划与终审阶段隐藏写入类工具、CUA 工具（开启禁 Shell 时一并隐藏 Shell）。",
+    "contract.reconcileTitle": "契约账本与对账",
+    "contract.pendingAction": "有未决动作",
+    "contract.noPending": "当前无待对账的未决动作。",
+    "contract.protectedWarn": "契约账本处于只读保护状态（更高版本或损坏备份）。",
+    "contract.isolatedHint": "契约模式仅适用于 auto 与 inline；切换执行模式后方可生效。",
+    "contract.copyCmd": "复制命令",
+    "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}"
   }
 }

@@ -22,6 +22,17 @@ export class ContractStore {
     this._newerVersionSessions = new Set()
     this._corruptSessions = new Set()
     this._guardStops = new Map()
+    this.writeFailures = 0
+    this.lastWriteError = null
+  }
+
+  getHealth() {
+    return {
+      corruptSessionCount: this._corruptSessions.size,
+      newerVersionSessionCount: this._newerVersionSessions.size,
+      writeFailures: this.writeFailures,
+      lastWriteError: this.lastWriteError,
+    }
   }
 
   _fileFor(sessionId) {
@@ -154,10 +165,17 @@ export class ContractStore {
   }
 
   async _atomicWrite(file, content) {
-    await mkdir(this.dir, { recursive: true })
     const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-    await writeFile(tmp, content, 'utf8')
-    await rename(tmp, file)
+    try {
+      await mkdir(this.dir, { recursive: true })
+      await writeFile(tmp, content, 'utf8')
+      await rename(tmp, file)
+    } catch (err) {
+      await unlink(tmp).catch(() => {})
+      this.writeFailures += 1
+      this.lastWriteError = err instanceof Error ? err.message : String(err)
+      throw err
+    }
   }
 
   _atomicWriteSync(file, content) {

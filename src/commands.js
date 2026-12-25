@@ -50,20 +50,20 @@ function progressLine(progress, hasContract) {
   return `- Task progress: ${verified}/${total} verified. ${message}`
 }
 
-function readStatus(controller, sessionId, canAccessSession) {
+function readStatus(controller, sessionId, canAccessSession, ownerHostQuota = null) {
   try {
     if (typeof canAccessSession !== 'function' || canAccessSession(sessionId) !== true) return null
     const snap = controller.getSnapshot(sessionId)
     if (canAccessSession(sessionId) !== true) return null
     const progress = controller.getTaskProgress?.(sessionId, canAccessSession)
-    const text = renderStatus(controller, snap, progress)
+    const text = renderStatus(controller, snap, progress, ownerHostQuota)
     return canAccessSession(sessionId) === true ? text : null
   } catch {
     return null
   }
 }
 
-function renderStatus(controller, snap, progress) {
+function renderStatus(controller, snap, progress, ownerHostQuota = null) {
   const eff = snap.effective
   const s = snap.session
   const caps = snap.hostCapabilities || (typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null)
@@ -83,8 +83,13 @@ function renderStatus(controller, snap, progress) {
     `- Error failover: ${eff.failoverConsecutiveErrors > 0 ? `after ${eff.failoverConsecutiveErrors} consecutive errors` : 'off'}`,
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
+    `- Block shell in Plan phase: ${eff.blockShellInPlan ? 'on' : 'off'}`,
+    `- Stop turn on guard violation: ${eff.stopTurnOnGuardViolation ? 'on' : 'off'}`,
+    `- Hide disallowed tools in Plan/Review: ${eff.hideDisallowedToolsInPlan ? 'on' : 'off'}`,
     `- Contract mode: ${eff.contractMode || 'off'}`,
-    '- The host owner can view llm/stream usage in the sidebar. It is shared across sessions for the plugin lifetime and does not measure HTTP requests or costs.',
+    ownerHostQuota?.enabled
+      ? `- Host stream quota (owner): ${ownerHostQuota.used}/${ownerHostQuota.limit} used (${ownerHostQuota.remaining} remaining, ${ownerHostQuota.blocked} blocked)`
+      : '- The host owner can view llm/stream usage in the sidebar. It is shared across sessions for the plugin lifetime and does not measure HTTP requests or costs.',
   ]
   const progressText = progressLine(progress, Boolean(s?.contract))
   if (progressText) lines.push(progressText)
@@ -133,6 +138,8 @@ function renderHelp() {
     '  budget <usd|off> [plannerSteps]    Set soft per-session USD / Planner-step budget caps',
     '  failover <N|off>                   Auto-handback to Planner after N consecutive tool errors',
     '  approve <on|off>                   Toggle user approval prompt before handoff',
+    '  guard-stop <on|off>                Abort active turn immediately when a guard blocks a tool',
+    '  hide-plan-tools <on|off>           Hide disallowed mutating/CUA tools during Plan/Review',
     '  contract <off|record|on|reconcile> Set contractMode (off/record/on) or reconcile a stalled pending action',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
@@ -184,7 +191,7 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
 }
 
 /** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
-export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession: statusAccess, runtimeCostsByKey = null }) {
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession: statusAccess, runtimeCostsByKey = null, ownerHostQuota = null }) {
   const canAccessSession = statusAccess === undefined ? () => true : statusAccess
   const sessionId = agent?.id
   if (!sessionId) {
@@ -208,7 +215,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'status') {
-    const text = readStatus(controller, sessionId, statusAccess)
+    const text = readStatus(controller, sessionId, statusAccess, ownerHostQuota)
     return text === null
       ? { kind: 'error', text: 'Session status unavailable.' }
       : { kind: 'success', text }
@@ -615,6 +622,27 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return { kind: 'success', text: `User approval gate before handoff ${val}.` }
   }
 
+  if (sub === 'guard-stop') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator guard-stop <on|off>' }
+    store.updateSession(sessionId, { stopTurnOnGuardViolation: val === 'on' })
+    controller.bumpConfigGen?.(sessionId)
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    return { kind: 'success', text: `Stop turn on guard violation ${val}.` }
+  }
+
+  if (sub === 'hide-plan-tools') {
+    const val = (tokens[1] || '').toLowerCase()
+    if (val !== 'on' && val !== 'off') return { kind: 'error', text: 'Usage: /orchestrator hide-plan-tools <on|off>' }
+    store.updateSession(sessionId, { hideDisallowedToolsInPlan: val === 'on' })
+    controller.bumpConfigGen?.(sessionId)
+    controller.syncPhaseToolVisibility?.(agent)
+    const flushErr = await flushPersist()
+    if (flushErr) return { kind: 'error', text: flushErr }
+    return { kind: 'success', text: `Hide disallowed tools in Plan/Review ${val}.` }
+  }
+
   if (sub === 'mode') {
     const val = (tokens[1] || '').toLowerCase()
     if (val !== 'auto' && val !== 'inline' && val !== 'isolated') {
@@ -727,10 +755,11 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
 
   if (sub === 'reset') {
     store.resetSessionOverrides(sessionId)
+    controller.clearTurnGuardStop?.(sessionId)
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
-    const text = readStatus(controller, sessionId, statusAccess)
+    const text = readStatus(controller, sessionId, statusAccess, ownerHostQuota)
     return { kind: 'success', text: text === null ? 'Session overrides cleared.' : `Session overrides cleared.\n${text}` }
   }
 

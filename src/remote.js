@@ -25,6 +25,8 @@ export function createOrchestratorRemote({
   store,
   telemetry,
   observations = null,
+  contracts = null,
+  quotaStore = null,
   controller,
   llm,
   getAgents = () => [],
@@ -116,10 +118,32 @@ export function createOrchestratorRemote({
   function buildStorageHealth() {
     const sh = typeof store.getHealth === 'function' ? store.getHealth() : {}
     const th = typeof telemetry?.getHealth === 'function' ? telemetry.getHealth() : {}
+    const oh = typeof observations?.getHealth === 'function' ? observations.getHealth() : {}
+    const ch = typeof contracts?.getHealth === 'function' ? contracts.getHealth() : {}
+    const qh = typeof quotaStore?.getHealth === 'function' ? quotaStore.getHealth() : {}
+    const writeFailures = (sh.writeFailures || 0)
+      + (th.writeFailures || 0)
+      + (th.walWriteFailures || 0)
+      + (oh.droppedCount || 0)
+      + (ch.writeFailures || 0)
+      + (qh.writeFailures || 0)
+    const lastWriteError = sh.lastWriteError || th.lastWriteError || oh.lastError || ch.lastWriteError || qh.lastWriteError || null
     return {
       stateCorruptBackup: sh.corruptBackupPath || null,
       telemetryCorruptBackup: th.corruptBackupPath || null,
-      newerVersionDetected: Boolean(sh.newerVersionDetected || th.newerVersionDetected),
+      quotaCorruptBackup: qh.corruptBackupPath || null,
+      contractCorruptCount: ch.corruptSessionCount || 0,
+      contractNewerVersionCount: ch.newerVersionSessionCount || 0,
+      newerVersionDetected: Boolean(sh.newerVersionDetected || th.newerVersionDetected || (ch.newerVersionSessionCount || 0) > 0),
+      writeFailures,
+      lastWriteError,
+      stores: {
+        state: sh,
+        telemetry: th,
+        observations: oh,
+        contracts: ch,
+        ...(quotaStore ? { quota: qh } : {}),
+      },
     }
   }
 
@@ -451,7 +475,37 @@ export function createOrchestratorRemote({
       const taskProgress = typeof controller.getTaskProgress === 'function'
         ? controller.getTaskProgress(sessionId, canAccessSession)
         : { v: 1, stage: 'progress_unknown', verified: null, total: null, complete: null }
-      const result = { ...snap, pairEconomics, storageHealth: buildStorageHealth(), taskProgress }
+      let contractReconcile
+      if (typeof controller.inspectContractReconcile === 'function') {
+        const rec = await controller.inspectContractReconcile(sessionId).catch(() => null)
+        requireAccess()
+        if (rec && (rec.ledger || rec.readOnlyProtected)) {
+          contractReconcile = {
+            readOnlyProtected: Boolean(rec.readOnlyProtected),
+            hasPending: Boolean(rec.hasPending),
+            taskId: rec.ledger?.taskId || null,
+            generation: rec.ledger?.generation || 1,
+            contractRev: rec.ledger?.contractRev || 1,
+            workRev: rec.ledger?.workRev || 0,
+            owner: rec.ledger?.owner || 'inline',
+            workStatus: rec.ledger?.workStatus || null,
+            verificationStatus: rec.ledger?.verificationStatus || null,
+            outcome: rec.ledger?.outcome || null,
+            pendingActionId: rec.ledger?.pendingActionId || null,
+            writerStopped: Boolean(rec.writerStopped),
+            inFlightCalls: rec.inFlightCalls || 0,
+            runningWorkers: rec.runningWorkers || 0,
+            hasMatchingTerminalEvidence: Boolean(rec.hasMatchingTerminalEvidence),
+          }
+        }
+      }
+      const result = {
+        ...snap,
+        pairEconomics,
+        storageHealth: buildStorageHealth(),
+        taskProgress,
+        ...(contractReconcile ? { contractReconcile } : {}),
+      }
       requireAccess()
       return result
     }

@@ -64,6 +64,8 @@ export const POLICY_FIELDS = Object.freeze([
   { key: 'requireUserApproval', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Ask for user approval before handing off to Executor.' },
   { key: 'enforceReadOnlyInPlan', kind: 'boolean', defaultValue: true, sessionOverridable: true, doc: 'Block mutating file tools and shell writes during Planning.' },
   { key: 'blockShellInPlan', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Block all shell tools during Planning, including read-only ones.' },
+  { key: 'stopTurnOnGuardViolation', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Abort the active turn immediately when a phase or contract guard blocks a disallowed tool call (unlocks on next user turn).' },
+  { key: 'hideDisallowedToolsInPlan', kind: 'boolean', defaultValue: false, sessionOverridable: true, doc: 'Hide mutating file tools, CUA tools, and (when blockShellInPlan is true) shell tools from the visible tool catalog during read-only Planning and Final Review.' },
   { key: 'maxHandoffsPerTurn', kind: 'int', defaultValue: 20, min: 1, max: 50, sessionOverridable: true, doc: 'Circuit breaker: max Planner→Executor handoffs per turn.' },
   { key: 'compactBeforePlannerTokens', kind: 'compact', defaultValue: 120000, min: 0, minNonZero: 20000, max: 500000, sessionOverridable: true, doc: 'Pre-return compact threshold on Executor before returning to Planner; 0 = off, non-zero values clamp to 20,000–500,000.' },
   { key: 'failoverConsecutiveErrors', kind: 'int', defaultValue: 3, min: 0, max: 10, sessionOverridable: true, doc: 'Auto-handback after N consecutive Executor tool errors; 0 = off.' },
@@ -89,6 +91,7 @@ export const HOST_FIELDS = Object.freeze([
   { key: 'reviewerReasoningEffort', kind: 'string', doc: 'Host-config fallback Reviewer reasoning effort.' },
   { key: 'overridePersisted', kind: 'boolean', defaultValue: false, doc: 'Let host config override persisted global settings.' },
   { key: 'maxHostModelAttempts', kind: 'int', min: 1, max: Number.MAX_SAFE_INTEGER, doc: 'Dedicated host only: shared llm/stream attempt cap per plugin lifetime, including retries and auxiliary calls. Omit for no cap.' },
+  { key: 'persistHostQuota', kind: 'boolean', defaultValue: false, doc: 'Persist maxHostModelAttempts usage across restarts in storageDir/host-quota.json.' },
   { key: 'createOnlyTarget', kind: 'string', optional: true, doc: 'Dedicated single-task native host only: canonical local absolute path for exclusive creation. Omit to keep ordinary tool policy.' },
   { key: 'storageDir', kind: 'string', doc: 'Override the JSON storage directory (defaults to $DSH_HOME/storages/dsh-orchestrator).' },
 ])

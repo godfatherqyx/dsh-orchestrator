@@ -433,19 +433,35 @@ function extractRouteFromModel(modelLike) {
 }
 
 // One dedicated host, one plugin lifetime. Cordis owns this listener, not any Agent.
-function bindHostAttemptLimit(ctx, limit) {
+function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   // Optional Schemastery fields preserve explicit null; only omission disables the cap.
   const enabled = limit !== undefined
   if (enabled && (!Number.isSafeInteger(limit) || limit < 1)) {
     throw new TypeError('maxHostModelAttempts must be a positive safe integer')
   }
-  let used = 0
-  let blocked = 0
+  const initialUsed = enabled && quotaPersistence
+    ? (quotaPersistence.corrupt ? limit : Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number.isSafeInteger(quotaPersistence.used) ? quotaPersistence.used : 0)))
+    : 0
+  const initialBlocked = enabled && quotaPersistence && Number.isSafeInteger(quotaPersistence.blocked) && quotaPersistence.blocked > 0
+    ? quotaPersistence.blocked
+    : 0
+  let used = initialUsed
+  let blocked = initialBlocked
   let live = true
-  const events = []
+  const events = enabled && quotaPersistence && Array.isArray(quotaPersistence.events)
+    ? quotaPersistence.events
+        .filter((e) => e && (e.code === 'ADMITTED' || e.code === 'LIMIT_REJECTED') && Number.isSafeInteger(e.used) && e.used >= 0 && Number.isSafeInteger(e.blocked) && e.blocked >= 0)
+        .slice(-20)
+        .map((e) => ({ code: e.code, used: e.used, remaining: Math.max(0, limit - e.used), blocked: e.blocked }))
+    : []
   function record(code) {
     if (events.length === 20) events.shift()
-    events.push({ code, used, remaining: limit - used, blocked })
+    events.push({ code, used, remaining: Math.max(0, limit - used), blocked })
+    quotaPersistence?.onUpdate?.({
+      used,
+      blocked,
+      events: events.map((e) => ({ code: e.code, used: e.used, blocked: e.blocked })),
+    })
   }
   function admit(_options, next) {
     if (used >= limit) {
@@ -471,18 +487,24 @@ function bindHostAttemptLimit(ctx, limit) {
     readHostLlmStreamAttempts() {
       if (!live) return
       return enabled
-        ? { enabled, limit, used, remaining: limit - used, blocked }
+        ? { enabled, limit, used, remaining: Math.max(0, limit - used), blocked }
         : { enabled, limit: null, used: null, remaining: null, blocked: null }
     },
     readHostLlmStreamEvents() {
       if (live) return events.map(event => ({ ...event }))
     },
+    flush() {
+      return quotaPersistence?.flush?.() ?? Promise.resolve()
+    },
   }
 }
 
-export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, defineTool, canAccessSession, maxHostModelAttempts, createOnlyTarget, isAgentLoopRequest }) {
+export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, quotaPersistence = null, defineTool, canAccessSession, maxHostModelAttempts, createOnlyTarget, isAgentLoopRequest }) {
   // Both stream gates prepend: install the quota first so a stop never spends a slot.
-  const hostStreams = bindHostAttemptLimit(ctx, maxHostModelAttempts)
+  const hostStreams = bindHostAttemptLimit(ctx, maxHostModelAttempts, quotaPersistence)
+  if (controller && typeof controller === 'object' && !createOnlyTarget) {
+    controller._getRootTools = () => ctx.tools
+  }
   // Existing Agents may be attached immediately. Resolve the very same tool
   // objects for registration, snapshot validation and dispatch.
   const { handoffToolDef, handbackToolDef, contractToolDef, contractToolVariants } = buildToolDefinitions({ controller })
@@ -631,10 +653,14 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
   ctx.effect(() => () => {
     for (const dispose of agentHooks.values()) dispose()
     agentHooks.clear()
-    void store.flush().catch(() => {})
-    void telemetry.flush().catch(() => {})
-    void observations?.flush?.().catch(() => {})
-    void contracts?.flush?.().catch(() => {})
+    const onFlushErr = (!strict && maxHostModelAttempts === undefined)
+      ? (label) => (err) => ctx.logger?.warn?.(`[dsh-orchestrator] ${label} flush failed: ${err instanceof Error ? err.message : String(err)}`)
+      : () => () => {}
+    void store.flush().catch(onFlushErr('state'))
+    void telemetry.flush().catch(onFlushErr('telemetry'))
+    void observations?.flush?.().catch(onFlushErr('observations'))
+    void contracts?.flush?.().catch(onFlushErr('contracts'))
+    void hostStreams?.flush?.().catch(onFlushErr('quota'))
   }, 'dsh-orchestrator: cleanup')
 
   ctx.effect(() => ctx.systemPrompt.section({
@@ -655,8 +681,22 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
   ctx.effect(() => ctx.tools.guard(guard), 'dsh-orchestrator: phase tool guard')
 
   ctx.effect(() => ctx.on('tools/execute', async (exec, next) => {
-    if (!exec || !SHELL_TOOLS.has(String(exec.name || '')) || !exec.arguments || typeof exec.arguments.command !== 'string') {
+    if (!strict && controller.isTurnGuardStopped?.(exec?.agent)) {
+      const code = 'ORCHESTRATOR_GUARD_VIOLATION'
+      return { isError: true, error: { message: code, info: { name: 'OrchestratorGuard', code } },
+        content: [{ type: 'text', text: code }] }
+    }
+    const turnSignal = !strict ? controller.getTurnDispatchSignal?.(exec?.agent) : null
+    const runNext = () => {
+      if (turnSignal instanceof AbortSignal && exec?.signal instanceof AbortSignal) {
+        const original = exec.signal
+        exec.signal = AbortSignal.any([original, turnSignal])
+        return Promise.resolve().then(() => next()).finally(() => { exec.signal = original })
+      }
       return next()
+    }
+    if (!exec || !SHELL_TOOLS.has(String(exec.name || '')) || !exec.arguments || typeof exec.arguments.command !== 'string') {
+      return runNext()
     }
     // Already planned and guarded. Do not propose a second command or add
     // asynchronous advisory scans between authorization and the tool body.
@@ -664,7 +704,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       content: [{ type: 'text', text: message }] })
     const planned = controller.contractRuntime?.startPlannedCheck?.(exec)
     if (planned?.denied) return stopped(`Check paused: ${planned.denied}. Not executed. Re-plan.`)
-    if (planned) return next()
+    if (planned) return runNext()
     let iso = null
     let beforeDigests = null
     try {
@@ -687,7 +727,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       iso = null
       beforeDigests = null
     }
-    const result = await next()
+    const result = await runNext()
     try {
       if (beforeDigests && iso?.workspaceRoot && iso.reason !== 'orchestrator_disabled' && iso.reason !== 'contract_mode_inactive' && iso.reason !== 'no_session') {
         const afterScan = await scanFilesystemArtifactDigests(iso.workspaceRoot)
@@ -771,16 +811,24 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
         definitionId: 'dsh-orchestrator',
         name: 'orchestrator',
         description: 'Configure and control two-tier Planner ↔ Executor model orchestration',
-        input: { hint: '[status|on|off|mode <auto|inline|isolated>|stop-worker <id>|exec [once]|plan|pair <p> <e>|usage|slim|brief|export [json|csv]|budget <usd|off>|handback|reset|models]' },
-        handler: ({ agent, rawInput }) => handleOrchestratorCommand({
-          agent,
-          rawInput,
-          controller,
-          store,
-          llm: ctx.llm,
-          telemetry,
-          canAccessSession,
-        }),
+        input: { hint: '[status|on|off|mode <auto|inline|isolated>|stop-worker <id>|guard-stop <on|off>|hide-plan-tools <on|off>|exec [once]|plan|pair <p> <e>|usage|slim|brief|export [json|csv]|budget <usd|off>|handback|reset|models]' },
+        handler: ({ agent, rawInput }) => {
+          const inv = cmdCtx?.invocation ?? ctx?.invocation
+          const isLiveOwner = inv?.peer?.principal?.kind === 'owner'
+            && inv?.peer?.signal?.aborted === false
+            && inv?.signal?.aborted === false
+          const ownerHostQuota = isLiveOwner ? hostStreams?.readHostLlmStreamAttempts?.() || null : null
+          return handleOrchestratorCommand({
+            agent,
+            rawInput,
+            controller,
+            store,
+            llm: ctx.llm,
+            telemetry,
+            canAccessSession,
+            ownerHostQuota,
+          })
+        },
       })
     })
   }

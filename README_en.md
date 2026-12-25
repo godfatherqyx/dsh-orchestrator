@@ -12,14 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.0.0-rc.10" src="https://img.shields.io/badge/Version-1.0.0--rc.10-f59e0b?style=flat-square" alt="Version 1.0.0" />
+  <img id="Version-1.1.0" src="https://img.shields.io/badge/Version-1.1.0-3b82f6?style=flat-square" alt="Version 1.1.0" />
 </p>
 
 ---
 
-> **1.0.0-rc.10 is a separate offline candidate, not published, installed or live-tested.** Based on `6655a04`; the local `1.0.0` remains archived separately. RC10 ranks below `1.0.0` in SemVer. Do not expect an automatic upgrade. Installation is not authorized. Do not assume a release, tag or marketplace entry exists. Screenshots are repository-only. [Local package checks](docs/INSTALL.md) · [Upgrade and rollback](docs/UPGRADE-1.0.0.en.md)
->
-> **Strict file acceptance is not cleared.** Only dedicated hosts with `createOnlyTarget` get the violation lock and role-specific tool checks. Cancellation can fail and cannot undo work already started. The next gate (real DSH, in-process mock adapter, zero network), live acceptance and publication each need fresh authorization. [Changes](CHANGELOG.md) · [Stop boundaries](docs/LIMITATIONS.md#strict-file-acceptance)
+> **`dsh-orchestrator v1.1.0` is released.** This release decouples turn-scoped guard stops (`stopTurnOnGuardViolation`) and read-only tool hiding (`hideDisallowedToolsInPlan`) into ordinary mode, adds UI controls for `contractMode` and a read-only reconcile card, optional persistent host quota (`persistHostQuota`), unified 4-store health reporting, `inline` contract eligibility, and Windows `pwsh` / CLI test isolation. [Install Guide](docs/INSTALL.md) · [Config Reference](docs/CONFIG.md) · [Changelog](CHANGELOG.md) · [Limitations](docs/LIMITATIONS.md)
 
 ## Quick start
 
@@ -27,12 +25,12 @@ These are ordinary usage notes for a separately authorized, isolated setup, not 
 
 1. Open **Orchestrator** in the composer of a new conversation. Choose a Planner and Executor from the configured models and check their thinking efforts. The host must provide `remoteAccess`. Only the host owner can change global settings or prices.
 2. Enter `/orchestrator on`, then check routes and mode with `/orchestrator status`. Enabling orchestration does not enable contracts. `contractMode` defaults to `off`.
-3. For item-level verification, enter `/orchestrator mode auto`, `/orchestrator approve on` and `/orchestrator contract on` separately. On the next new task, confirm the Planner actually submitted a contract. Plan approval does not authorize file writes or shell commands.
+3. For item-level verification, toggle contract mode directly in the Control Center, composer popover, or right sidebar, or enter `/orchestrator mode auto` (or `inline`), `/orchestrator approve on` and `/orchestrator contract on`. On the next new task, confirm the Planner actually submitted a contract. Plan approval does not authorize file writes or shell commands.
 4. Example: “Condense this notice into two sentences. Keep both times, return text only and do not edit files.” Include the notice and inspect the proposal and result. Compare [Task Progress](docs/TASK-PROGRESS.en.md) in the sidebar with `/orchestrator status`. For pending actions, preview `/orchestrator contract reconcile` without options. Do not resend.
 
 ## Roles and execution paths
 
-Ordinary handoffs run in the same session (`inline`) or use `spawn` for isolated Workers (`isolated`, up to three in parallel by default). Contracts run only in eligible `auto` sessions, using `inline` or `self`, not Direct mode or isolated Workers. The ordinary features and legacy handoffs below do not expand strict-host permissions.
+Ordinary handoffs run in the same session (`inline`) or use `spawn` for isolated Workers (`isolated`, up to three in parallel by default). Contracts run in eligible `auto` or `inline` sessions (`inline` always assigns the Executor rather than `self`), not Direct mode or isolated Workers. The ordinary features and legacy handoffs below do not expand strict-host permissions.
 
 | Phase / Role | Role | Capabilities & Guardrails | Example Models |
 | :--- | :--- | :--- | :--- |
@@ -208,6 +206,7 @@ Historical rows reflect packaging time. One later RC9 reviewer-only live task wi
 
 | Plugin version | Declared DSH range | Node.js | Notes |
 |---|---|---|---|
+| `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Official release. Ordinary-mode turn-scoped guard stop (`stopTurnOnGuardViolation`), read-only tool hiding (`hideDisallowedToolsInPlan`), UI contract controls & reconcile card, optional persistent host quota (`persistHostQuota`), unified 4-store health, `inline` contract mode support, and Windows test isolation. |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Separate offline candidate. Dedicated violation lock, tool and request checks, owner-only host quota. |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Local build only. Requires `remoteAccess`. The declared range does not imply testing on every host. |
 | `v1.0.0-rc.9` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. At packaging time, RC9 was for offline review only and had not yet been live-tested. See the note above for the subsequent live run and its one-time exception. Rejects infeasible contract checks and adds two optional host fields. Still requires `remoteAccess`. |

@@ -4,16 +4,16 @@ DSH-Orchestrator routes models inside a single session (`inline`) and optionally
 
 ## Strict file acceptance
 
-### RC10 · 严格专用模式 / Dedicated strict mode
+### 严格专用模式 / Dedicated strict mode
 
-**`1.0.0-rc.10` 只有离线证据。** 以下锁停和工具约束仅由 `createOnlyTarget` 启用，常规模式或仅设额度均不启用。只考虑可信空白宿主、单主会话、串行请求、无干扰插件、无外联。须另设文件与进程隔离、只读沙箱和独立审批；该路径不限制读取、搜索及宿主内部 I/O 的范围。
+**以下强锁停和白名单约束仅由 `createOnlyTarget` 启用**，常规模式可通过 `stopTurnOnGuardViolation`（按轮次中止，下一条用户消息恢复）与 `hideDisallowedToolsInPlan`（只读阶段动态隐藏禁用工具）获得轻量防护。`createOnlyTarget` 仅考虑可信空白宿主、单主会话、串行请求、无干扰插件、无外联。须另设文件与进程隔离、只读沙箱和独立审批；该路径不限制读取、搜索及宿主内部 I/O 的范围。
 
 - **P0 · 何时停止。** 对能关联到当前有效批次的自身守卫越界、越界工具名（包括未进入工具守卫的名称）或非法文件意图，同步锁住当前插件生命周期的后续派发，并尽力调用 `agent.cancel({kind: 'hook', …})`。取消失败不解锁；不能追回已启动的操作。更早的参数校验、宿主拦截、审批拒绝或之后的排他创建冲突不一定触发锁停。不能靠人工抢停。
 - **何时算留证。** 匹配同一任务、代次和修订的契约成功落账后才有 `workStatus: paused`、`outcome: guard_violation`，保留未决动作供人工核对。`guard_stopped` 即使满数也未完成；缺证或落账失败时数量可能未知，不能据此声称已保存或结算。不得重试、重启续跑或共享账本。
 - **P1 · 何时拒绝。** 只继承原生 `read`、`glob`、`grep`、`write`，只在当前 Agent 层按实际角色提供契约；无旧交接、旧催促或子 Agent。规划批次不能借批准取得执行权。检查逐角色实际工具对象、快照、渲染后的提示及上下文，不能只改预设；禁用并移除默认 CUA 和其他额外工具。可见污染在步前拒绝；独立 schema、最终投影或工具历史漂移可能已触发 `step/start`，在流入口才拒绝，不占额度。
 - **P2 · 计数。** 两个[宿主参数](CONFIG.md#host-only-config-fields)默认均关闭。所有者可在会话侧栏查共享额度；严格入口先于额度门。只有到达额度门的尝试才按规则计数，不能还原历史请求或证明没有联网。见[验收与回退](UPGRADE-1.0.0.zh.md)。
 
-**`1.0.0-rc.10` has offline evidence only.** Only `createOnlyTarget` enables the stop and tool restrictions below, not ordinary mode or the quota alone. Assume a trusted blank host, one main session, serial requests, no interfering plugins and no external connections. Require independent filesystem and process isolation, a read-only sandbox and separate approvals. The target does not confine reads, searches or internal host I/O.
+**Strict-only scope.** Only `createOnlyTarget` enables the plugin-lifetime stop and strict native-only tool restrictions below. Ordinary mode can opt into turn-scoped stops (`stopTurnOnGuardViolation`) and dynamic read-only tool hiding (`hideDisallowedToolsInPlan`). Assume a trusted blank host, one main session, serial requests, no interfering plugins and no external connections. Require independent filesystem and process isolation, a read-only sandbox and separate approvals. The target does not confine reads, searches or internal host I/O.
 
 - **P0 · Stop scope.** For a violation detected by this guard, an off-list name (even before tool guard lookup) or an invalid file intent attributable to the live batch, synchronously lock further dispatch for this plugin lifetime and request `agent.cancel({kind: 'hook', …})`. A failed cancellation does not unlock dispatch. Started effects cannot be recalled. Earlier validation, host or approval refusals and later exclusive-create collisions need not trigger the lock. Human intervention is not a stop mechanism.
 - **Evidence.** Only a successful commit for the same task, generation and revision records `workStatus: paused`, `outcome: guard_violation`, preserving pending actions for human inspection. `guard_stopped` is incomplete even at full count. Missing evidence or a failed save can leave counts unknown; do not claim persistence or settlement. No retries, restart-to-resume or shared ledgers.

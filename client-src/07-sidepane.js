@@ -112,6 +112,7 @@
       const sess = sessSnap?.session || null
       const quota = isValidDetail && sess?.sessionId === sessionId && store.getState().sessionSnapshots[sessionId] === sessSnap
         ? normalizeHostQuota(sessSnap) : null
+      const contractReconcile = isValidDetail ? (sessSnap?.contractReconcile || null) : null
       const detail = (sessionId && isValidDetail) ? snap.telemetryDetails[sessionId] : null
       const tel = detail?.summary || null
       const sv = detail?.savings || null
@@ -256,6 +257,73 @@
             className: 'dsho-btn sm primary',
             onClick: () => void store.compactSession(sessionId),
           }, t('slim.btn')),
+          ),
+          isValidDetail && sess && sessionId && h('div', { style: { marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16))' } },
+            h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: 11.5, fontWeight: 600 } }, t('policy.contractMode')),
+              h('select', {
+                className: 'dsho-select',
+                style: { width: 'auto', minWidth: 120, fontSize: 11.5, padding: '2px 6px' },
+                value: eff.contractMode || 'off',
+                onChange: (e) => void store.updateSession(sessionId, { contractMode: e.target.value }),
+              },
+              h('option', { value: 'off' }, t('policy.contractOff')),
+              h('option', { value: 'record' }, t('policy.contractRecord')),
+              h('option', { value: 'on' }, t('policy.contractOn')),
+              ),
+            ),
+            eff.executionMode === 'isolated' && eff.contractMode === 'on' && h('p', {
+              className: 'dsho-sub',
+              style: { fontSize: 11, marginTop: 4, marginBottom: 0, color: 'var(--color-amber-500,#f59e0b)' },
+            }, t('contract.isolatedHint')),
+            h('div', { className: 'dsho-row', style: { gap: 10, flexWrap: 'wrap', marginTop: 6, fontSize: 11 } },
+              h('label', { className: 'dsho-row', style: { gap: 4, cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.stopTurnOnGuardViolation),
+                  onChange: (e) => void store.updateSession(sessionId, { stopTurnOnGuardViolation: e.target.checked }),
+                }),
+                t('policy.stopTurnOnGuard'),
+              ),
+              h('label', { className: 'dsho-row', style: { gap: 4, cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(eff.hideDisallowedToolsInPlan),
+                  onChange: (e) => void store.updateSession(sessionId, { hideDisallowedToolsInPlan: e.target.checked }),
+                }),
+                t('policy.hideToolsInPlan'),
+              ),
+            ),
+          ),
+        ),
+
+        contractReconcile && h('section', { className: 'dsho-card' },
+          h('h3', null, t('contract.reconcileTitle'),
+            contractReconcile.hasPending && h('span', { className: 'dsho-badge warn' }, t('contract.pendingAction')),
+          ),
+          contractReconcile.readOnlyProtected && h('div', { className: 'dsho-warn-banner', style: { marginBottom: 6, fontSize: 11 } },
+            t('contract.protectedWarn')),
+          contractReconcile.taskId && h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', overflowWrap: 'anywhere' } },
+            `${contractReconcile.taskId} · gen=${contractReconcile.generation} · cRev=${contractReconcile.contractRev} · wRev=${contractReconcile.workRev} · ${contractReconcile.workStatus || '—'}/${contractReconcile.verificationStatus || '—'}`),
+          contractReconcile.hasPending && h('div', { className: 'dsho-sub dsho-mono', style: { fontSize: 11, marginTop: 4, overflowWrap: 'anywhere' } },
+            `pending=${contractReconcile.pendingActionId || '—'} · writerStopped=${String(contractReconcile.writerStopped)} · inFlight=${contractReconcile.inFlightCalls} · workers=${contractReconcile.runningWorkers}`),
+          !contractReconcile.hasPending && !contractReconcile.readOnlyProtected && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4 } },
+            t('contract.noPending')),
+          h('div', { className: 'dsho-row', style: { marginTop: 6, justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' } },
+            h('code', { className: 'dsho-mono', style: { fontSize: 10.5, opacity: 0.85 } },
+              contractReconcile.hasPending && contractReconcile.writerStopped
+                ? `/orchestrator contract reconcile ${contractReconcile.hasMatchingTerminalEvidence ? '--settle' : '--abandon'} --task "${contractReconcile.taskId}" --gen ${contractReconcile.generation} --action "${contractReconcile.pendingActionId}"`
+                : '/orchestrator contract reconcile'),
+            typeof navigator !== 'undefined' && navigator?.clipboard?.writeText && h('button', {
+              type: 'button',
+              className: 'dsho-btn sm',
+              onClick: () => {
+                const cmd = contractReconcile.hasPending && contractReconcile.writerStopped
+                  ? `/orchestrator contract reconcile ${contractReconcile.hasMatchingTerminalEvidence ? '--settle' : '--abandon'} --task "${contractReconcile.taskId}" --gen ${contractReconcile.generation} --action "${contractReconcile.pendingActionId}"`
+                  : '/orchestrator contract reconcile'
+                void navigator.clipboard.writeText(cmd).catch(() => {})
+              },
+            }, t('contract.copyCmd')),
           ),
         ),
 

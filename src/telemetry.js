@@ -490,6 +490,9 @@ export class TelemetryStore {
     this.corruptBackupPath = null
     this.newerVersionDetected = false
     this.walReplayedCount = 0
+    this.writeFailures = 0
+    this.walWriteFailures = 0
+    this.lastWriteError = null
   }
 
   getHealth() {
@@ -497,6 +500,9 @@ export class TelemetryStore {
       corruptBackupPath: this.corruptBackupPath,
       newerVersionDetected: this.newerVersionDetected,
       walReplayedCount: this.walReplayedCount,
+      writeFailures: this.writeFailures,
+      walWriteFailures: this.walWriteFailures,
+      lastWriteError: this.lastWriteError,
     }
   }
 
@@ -688,7 +694,10 @@ export class TelemetryStore {
       await appendFile(this.walPath, line, 'utf8')
     })
     this._writeQueue = p
-    p.catch(() => {})
+    p.catch((err) => {
+      this.walWriteFailures += 1
+      this.lastWriteError = err instanceof Error ? err.message : String(err)
+    })
     return p
   }
 
@@ -810,13 +819,15 @@ export class TelemetryStore {
 
   async _atomicWrite(payload) {
     const dir = dirname(this.filePath)
-    await mkdir(dir, { recursive: true })
     const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
-    await writeFile(tmpPath, payload, 'utf8')
     try {
+      await mkdir(dir, { recursive: true })
+      await writeFile(tmpPath, payload, 'utf8')
       await rename(tmpPath, this.filePath)
     } catch (err) {
       await unlink(tmpPath).catch(() => {})
+      this.writeFailures += 1
+      this.lastWriteError = err instanceof Error ? err.message : String(err)
       throw err
     }
   }

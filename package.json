@@ -1,6 +1,6 @@
 {
   "name": "dsh-orchestrator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Two-tier Planner ↔ Executor model orchestrator for DeepSeek Harness with thinking effort control, KV-cache preservation, and quantified savings.",
   "license": "MIT",

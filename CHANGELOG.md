@@ -2,6 +2,24 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.0 (2026-12-25)
+
+正式发布 `dsh-orchestrator@1.1.0`：把严格模式的按轮次强停与工具隔离解耦下放给常规模式，补齐 UI/CLI 可用性、持久化宿主额度、四存储健康汇总、`inline` 契约支持与 Windows 测试隔离，并全面更新对外文档。
+
+- **普通模式按轮次强停（`stopTurnOnGuardViolation`）与工具隐藏（`hideDisallowedToolsInPlan`）**：新增两项会话可覆盖策略（默认 `false`），可通过 UI 或 `/orchestrator guard-stop <on|off>`、`/orchestrator hide-plan-tools <on|off>` 开启。越界拦截后仅中止当前回合（取消排队调用、阻断后续步），下一条用户消息自动恢复，无需重启宿主；规划/终审阶段动态隐藏写入类与 CUA 工具（开启 `blockShellInPlan` 时一并隐藏 Shell），同时保留 `run_code` 不传入 `tools.restrict` 并在 Prompt 装配层过滤。专用 `createOnlyTarget` 严格路径保持 RC10 语义不变。
+- **UI 与 CLI 可用性提升**：控制中心、输入框弹窗与右侧边栏均新增 `contractMode`（`off`/`record`/`on`）、`stopTurnOnGuardViolation` 与 `hideDisallowedToolsInPlan` 开关；右侧边栏新增只读 **契约账本与对账（Contract Ledger & Reconcile）** 卡片（支持一键复制对账 CLI 命令）；`/orchestrator status` 针对通过复核的 Owner 显示共享 `llm/stream` 额度摘要。
+- **可选持久化宿主额度（`persistHostQuota`）与四存储健康汇总**：新增 `HostQuotaStore`（`<storageDir>/host-quota.json`），启用后跨重启保留 `used`/`blocked`/事件并在账本损坏时 fail-closed；统一 `store` / `telemetry` / `observations` / `contracts`（及可选 `quota`）的 `getHealth()` 与写入失败计数，并在卸载清理时输出警告日志（严格/限额测试模式保持零数字脱敏）。
+- **拓宽契约模式与跨平台支持**：`contractMode: "on"` 现支持 `executionMode: "inline"`（固定由执行者承接）；`inspectReconcile` 合并隔离 Worker 修改文件统计；`prepareBashIsolation` 新增 Windows（`win32`）`pwsh` 原生环境变量与纯 CLI 旗标（`pytest`/`jest`/`vitest`/`c8`/`nyc`/`eslint`）隔离支持。
+- **文档全面升级**：清理 `README.md`、`README_en.md`、`docs/INSTALL.md`、`docs/DETAIL.md`、`docs/CONFIG.md` 中的历史 `1.0.0-rc.10` 内部审阅警告，切换为正式 `v1.1.0` 安装与使用指南。
+
+Official release of `dsh-orchestrator@1.1.0`: brings turn-scoped guard stops and read-only tool hiding into ordinary mode, adds UI/CLI controls, optional persistent host quota, unified 4-store health reporting, `inline` contract eligibility, Windows test isolation, and refreshed user-facing documentation.
+
+- **Ordinary-mode guard stop (`stopTurnOnGuardViolation`) & tool hiding (`hideDisallowedToolsInPlan`)**: Two new session-overridable booleans (default `false`), controllable via UI or `/orchestrator guard-stop <on|off>` and `/orchestrator hide-plan-tools <on|off>`. Guard violations abort only the active turn (cancelling queued calls and blocking subsequent steps) and unlock automatically on the next user turn without restarting the host. Read-only Planning/Review dynamically hides mutating and CUA tools (plus shell tools when `blockShellInPlan` is enabled), skipping reserved `run_code` in `tools.restrict` while filtering it in prompt assembly. Dedicated `createOnlyTarget` strict mode stays untouched.
+- **UI & CLI usability**: Added `contractMode` (`off`/`record`/`on`), `stopTurnOnGuardViolation`, and `hideDisallowedToolsInPlan` controls to Control Center, composer popover, and right sidebar; added read-only **Contract Ledger & Reconcile** sidebar card with copyable CLI command; `/orchestrator status` displays shared `llm/stream` quota for verified live owners.
+- **Optional persistent host quota (`persistHostQuota`) & 4-store health**: Added `HostQuotaStore` (`<storageDir>/host-quota.json`) persisting `used`/`blocked`/events across restarts and failing closed on corruption; unified `getHealth()` and write-failure counters across `store`, `telemetry`, `observations`, `contracts`, and optional `quota`, with non-silent flush warnings in ordinary mode.
+- **Broader contract mode & Windows isolation**: `contractMode: "on"` now supports `executionMode: "inline"` (always assigned to Executor); `inspectReconcile` surfaces isolated Worker file/OOB counts; `prepareBashIsolation` adds Windows (`win32`) `pwsh` env preambles and pure CLI-flag isolation for `pytest`/`jest`/`vitest`/`c8`/`nyc`/`eslint`.
+- **Documentation refresh**: Replaced stale `1.0.0-rc.10` internal candidate banners across `README.md`, `README_en.md`, `docs/INSTALL.md`, `docs/DETAIL.md`, and `docs/CONFIG.md` with official `v1.1.0` guidance.
+
 ## 1.0.0 (2026-12-25)
 
 正式发布 `dsh-orchestrator@1.0.0`（基于 RC10 验证通过的最终代码，基点 `6655a04`）。
