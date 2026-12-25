@@ -125,6 +125,7 @@ export function createOrchestratorRemote({
     const stateCorruptDetected = Boolean(sh.corruptBackupPath)
     const telemetryCorruptDetected = Boolean(th.corruptBackupPath)
     const quotaCorruptDetected = Boolean(qh.corrupt || qh.corruptBackupPath)
+    const quotaWriteFaultDetected = Boolean(qh.writeFault)
     const contractCorruptCount = ch.corruptSessionCount || 0
     const contractNewerVersionCount = ch.newerVersionSessionCount || 0
     const newerVersionDetected = Boolean(sh.newerVersionDetected || th.newerVersionDetected || contractNewerVersionCount > 0)
@@ -136,10 +137,11 @@ export function createOrchestratorRemote({
       + (qh.writeFailures || 0)
     const lastWriteError = sh.lastWriteError || th.lastWriteError || oh.lastError || ch.lastWriteError || qh.lastWriteError || null
     const summary = {
-      healthy: !stateCorruptDetected && !telemetryCorruptDetected && !quotaCorruptDetected && contractCorruptCount === 0 && !newerVersionDetected && writeFailures === 0,
+      healthy: !stateCorruptDetected && !telemetryCorruptDetected && !quotaCorruptDetected && !quotaWriteFaultDetected && contractCorruptCount === 0 && !newerVersionDetected && writeFailures === 0,
       stateCorruptDetected,
       telemetryCorruptDetected,
       quotaCorruptDetected,
+      quotaWriteFaultDetected,
       contractCorruptCount,
       contractNewerVersionCount,
       newerVersionDetected,

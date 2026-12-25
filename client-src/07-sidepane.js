@@ -56,9 +56,10 @@
     function HostStreamQuota({ quota, t }) {
       const { hostLlmStreamAttempts: counts, hostLlmStreamEvents: events } = quota
       const { enabled, used, limit, remaining, blocked } = counts
+      const isFaultLocked = enabled && remaining === 0 && used < limit
       return h('section', { className: 'dsho-card', style: { minWidth: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' } },
         h('h3', { style: { flexWrap: 'wrap', marginBottom: enabled ? 4 : 0 } }, t('quota.title'),
-          (!enabled || remaining === 0) && h('strong', null, t(enabled ? 'quota.exhausted' : 'quota.unlimited'))),
+          (!enabled || remaining === 0) && h('strong', null, t(!enabled ? 'quota.unlimited' : (isFaultLocked ? 'quota.locked' : 'quota.exhausted')))),
         enabled && h('div', null, t('quota.counts', { used, limit, remaining, blocked })),
         enabled && h('p', { className: 'dsho-sub' }, t('quota.scope')),
         enabled && h('details', { style: { marginTop: 6 } },
@@ -66,10 +67,16 @@
           h('p', { className: 'dsho-sub' }, t('quota.rules')),
           h('p', { className: 'dsho-sub' }, t('quota.retention')),
           events.length > 0 && h('ul', { style: { paddingInlineStart: '1.25em', margin: '6px 0 0' } },
-            events.map(event => h('li', { key: `${event.used}:${event.blocked}` }, t('quota.event', {
-              result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
-              used: event.used, remaining: event.remaining, blocked: event.blocked,
-            }))),
+            events.map((event, idx) => {
+              const historical = event.remaining !== Math.max(0, limit - event.used)
+                && !(isFaultLocked && event.code === 'LIMIT_REJECTED')
+              const text = t('quota.event', {
+                result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
+                used: event.used, remaining: event.remaining, blocked: event.blocked,
+              })
+              return h('li', { key: `${idx}:${event.code}:${event.used}:${event.blocked}` },
+                historical ? `${text} · ${t('quota.historical')}` : text)
+            }),
           ),
         ),
       )

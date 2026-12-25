@@ -12,12 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.1.1" src="https://img.shields.io/badge/Version-1.1.1-3b82f6?style=flat-square" alt="Version 1.1.1" />
+  <img id="Version-1.1.2" src="https://img.shields.io/badge/Version-1.1.2-3b82f6?style=flat-square" alt="Version 1.1.2" />
 </p>
 
 ---
 
-> **`dsh-orchestrator v1.1.1` 已发布。** 修复了 v1.1.0 代码审查发现的全部 5 项 P1 与 3 项 P2 问题：`inline` 模式 `checkPlanGate` 守卫一致性、全部契约拒绝分支联动 `stopTurnOnGuardViolation`、全阶段切换工具可见性同步与严格模式初始化顺序、宿主额度账本损坏跨重启持久锁定与同步写入、Windows 带空格/中文路径预绑定隔离及冻结参数诚实校验、审批期 `executionMode`/`configGen` 失效、`inspectReconcile` Isolated Worker 明细及非 Owner `storageHealth` 白名单脱敏。[变更日志](CHANGELOG.md) · [安装指南](docs/INSTALL.md) · [配置参考](docs/CONFIG.md)
+> **`dsh-orchestrator v1.1.2` 已发布。** 铆定[项目目标与取舍原则](docs/strategy/PROJECT-GOALS.zh.md)，并完成 [v1.1.1 评审附录 A](docs/strategy/Review-v1.1.1.zh.md) 的四组修复：变更任务禁止仅凭 `before` 基线结案并收紧完成摘要表述、修复严格模式首步初始化顺序与返回规划前工具快照同步、统一检查计划与回执命令身份（含模拟 Windows 仅 `pwsh` 路径与 POSIX/Windows `pytest` 幂等隔离）、拆分宿主额度 `writeFault` 锁与用量计数并修复动态调限后的侧栏显示。[变更日志](CHANGELOG.md) · [安装指南](docs/INSTALL.md) · [配置参考](docs/CONFIG.md)
 
 ## 快速上手
 
@@ -206,7 +206,8 @@ flowchart LR
 
 | 插件版本 | 声明的 DSH 范围 | Node.js | 备注 |
 |---|---|---|---|
-| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 缺陷修复版。修复 5 项 P1 与 3 项 P2：`inline` `checkPlanGate` 强拦截、全拒绝分支强停、全生命周期工具可见性同步、额度账本损坏持久锁定与同步落盘、Windows 预绑定隔离与诚实冻结校验、审批配置锁定、Worker 对账明细与非 Owner `storageHealth` 白名单。 |
+| `v1.1.2` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 铆定[项目目标](docs/strategy/PROJECT-GOALS.zh.md)与 PR 取舍模板；修复 PR 1–4：变更任务要求有效 `after` 证据并收紧摘要表述、严格模式首步与返回规划前工具快照同步、统一检查计划与回执命令身份（含模拟 Windows `pwsh` 与 `pytest` 幂等隔离）、额度 `writeFault` 与 `used` 解耦及动态调限侧栏显示。 |
+| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 缺陷修复版。修复 `inline` `checkPlanGate` 守卫、多个契约拒绝分支强停、阶段切换工具可见性同步、额度账本损坏持久锁定与同步落盘、Windows 预绑定隔离辅助函数、审批配置锁定、Worker 对账明细与非 Owner `storageHealth` 白名单。 |
 | `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 正式版。普通模式按轮次越界强停（`stopTurnOnGuardViolation`）与规划/终审工具隐藏（`hideDisallowedToolsInPlan`）、UI 契约开关与对账卡片、可选持久化宿主额度（`persistHostQuota`）、四存储健康汇总、`inline` 契约支持与 Windows 测试隔离。 |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独立离线候选。专用越界锁停、工具与请求核查、所有者可见的宿主额度。 |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 仅本地构建。需要 `remoteAccess`，声明范围不代表已逐一实测。 |

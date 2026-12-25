@@ -210,6 +210,8 @@ window.__ModuleLoader__.load({
       "quota.title": "Host llm/stream attempt limit",
       "quota.unlimited": "Unlimited",
       "quota.exhausted": "Exhausted",
+      "quota.locked": "Locked",
+      "quota.historical": "historical cap",
       "quota.counts": "Used {used} of {limit} · Remaining {remaining} · Blocked {blocked}",
       "quota.scope": "All sessions share this limit for the lifetime of the plugin.",
       "quota.events": "Counting rules and recent events ({count})",
@@ -532,6 +534,8 @@ window.__ModuleLoader__.load({
       "quota.title": "宿主 llm/stream 尝试额度",
       "quota.unlimited": "未启用",
       "quota.exhausted": "已用尽",
+      "quota.locked": "已故障锁定",
+      "quota.historical": "历史上限记录",
       "quota.counts": "已用 {used} / 上限 {limit} · 剩余 {remaining} · 已拦截 {blocked} 次",
       "quota.scope": "所有会话在本次插件生命周期内共享额度。",
       "quota.events": "计数规则与最近事件（{count} 条）",
@@ -1328,24 +1332,37 @@ window.__ModuleLoader__.load({
       if (!exact(counts, ['enabled', 'limit', 'used', 'remaining', 'blocked']) || !Array.isArray(events)
         || events.length > 20 || Reflect.ownKeys(events).length !== events.length + 1) return null
       const { enabled, limit, used, remaining, blocked } = counts
+      const health = ownData(st, 'storageHealth')
+      const faultLocked = Boolean(
+        health && typeof health === 'object'
+        && (ownData(health, 'quotaCorruptDetected') === true || ownData(health, 'quotaWriteFaultDetected') === true),
+      )
       if (enabled === false) {
         if (events.length || [limit, used, remaining, blocked].some(n => n !== null)) return null
       } else if (enabled !== true || !Number.isSafeInteger(limit) || limit < 1
-        || !Number.isSafeInteger(used) || used < 0 || used > limit || remaining !== limit - used
-        || !Number.isSafeInteger(blocked) || blocked < 0 || (blocked > 0 && remaining !== 0)
-        || events.length !== Math.min(20, used + blocked)) return null
+        || !Number.isSafeInteger(used) || used < 0
+        || !Number.isSafeInteger(remaining) || remaining !== (faultLocked ? 0 : Math.max(0, limit - used))
+        || !Number.isSafeInteger(blocked) || blocked < 0
+        || (faultLocked ? events.length > Math.min(20, used + blocked) : events.length !== Math.min(20, used + blocked))) return null
 
-      // Walk the bounded tail backwards: rejections can only follow all admissions.
+      // Walk the bounded tail backwards by each event's actual type so dynamic limit
+      // changes (e.g. 2 -> 4 -> 2) and fault-locked states remain accurate.
       const recent = []
       let admitted = used, rejected = blocked
       for (let i = events.length - 1; i >= 0; i--) {
         const event = ownData(events, i)
-        const code = rejected > 0 ? 'LIMIT_REJECTED' : 'ADMITTED'
-        if (!exact(event, ['code', 'used', 'remaining', 'blocked']) || event.code !== code
-          || event.used !== admitted || event.remaining !== limit - admitted || event.blocked !== rejected) return null
-        recent[i] = { code, used: admitted, remaining: limit - admitted, blocked: rejected }
-        if (rejected > 0) rejected--
-        else admitted--
+        if (!exact(event, ['code', 'used', 'remaining', 'blocked'])) return null
+        const { code, remaining: evRem } = event
+        if ((code !== 'ADMITTED' && code !== 'LIMIT_REJECTED') || !Number.isSafeInteger(evRem) || evRem < 0) return null
+        if (event.used !== admitted || event.blocked !== rejected) return null
+        if (code === 'LIMIT_REJECTED') {
+          if (rejected < 1 || evRem !== 0) return null
+          rejected--
+        } else {
+          if (admitted < 1) return null
+          admitted--
+        }
+        recent[i] = { code, used: event.used, remaining: evRem, blocked: event.blocked }
       }
       return { hostLlmStreamAttempts: { enabled, limit, used, remaining, blocked }, hostLlmStreamEvents: recent }
     }
@@ -2763,9 +2780,10 @@ window.__ModuleLoader__.load({
     function HostStreamQuota({ quota, t }) {
       const { hostLlmStreamAttempts: counts, hostLlmStreamEvents: events } = quota
       const { enabled, used, limit, remaining, blocked } = counts
+      const isFaultLocked = enabled && remaining === 0 && used < limit
       return h('section', { className: 'dsho-card', style: { minWidth: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' } },
         h('h3', { style: { flexWrap: 'wrap', marginBottom: enabled ? 4 : 0 } }, t('quota.title'),
-          (!enabled || remaining === 0) && h('strong', null, t(enabled ? 'quota.exhausted' : 'quota.unlimited'))),
+          (!enabled || remaining === 0) && h('strong', null, t(!enabled ? 'quota.unlimited' : (isFaultLocked ? 'quota.locked' : 'quota.exhausted')))),
         enabled && h('div', null, t('quota.counts', { used, limit, remaining, blocked })),
         enabled && h('p', { className: 'dsho-sub' }, t('quota.scope')),
         enabled && h('details', { style: { marginTop: 6 } },
@@ -2773,10 +2791,16 @@ window.__ModuleLoader__.load({
           h('p', { className: 'dsho-sub' }, t('quota.rules')),
           h('p', { className: 'dsho-sub' }, t('quota.retention')),
           events.length > 0 && h('ul', { style: { paddingInlineStart: '1.25em', margin: '6px 0 0' } },
-            events.map(event => h('li', { key: `${event.used}:${event.blocked}` }, t('quota.event', {
-              result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
-              used: event.used, remaining: event.remaining, blocked: event.blocked,
-            }))),
+            events.map((event, idx) => {
+              const historical = event.remaining !== Math.max(0, limit - event.used)
+                && !(isFaultLocked && event.code === 'LIMIT_REJECTED')
+              const text = t('quota.event', {
+                result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
+                used: event.used, remaining: event.remaining, blocked: event.blocked,
+              })
+              return h('li', { key: `${idx}:${event.code}:${event.used}:${event.blocked}` },
+                historical ? `${text} · ${t('quota.historical')}` : text)
+            }),
           ),
         ),
       )

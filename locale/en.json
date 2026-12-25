@@ -198,6 +198,8 @@
     "quota.title": "Host llm/stream attempt limit",
     "quota.unlimited": "Unlimited",
     "quota.exhausted": "Exhausted",
+    "quota.locked": "Locked",
+    "quota.historical": "historical cap",
     "quota.counts": "Used {used} of {limit} · Remaining {remaining} · Blocked {blocked}",
     "quota.scope": "All sessions share this limit for the lifetime of the plugin.",
     "quota.events": "Counting rules and recent events ({count})",

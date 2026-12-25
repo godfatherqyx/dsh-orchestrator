@@ -733,7 +733,7 @@ export function projectContractStatusSummary(input = {}) {
       complete: true,
       next: STATUS_NEXT.NONE,
       nextActors: [],
-      reasonCodes: ['all_requirements_verified'],
+      reasonCodes: ['declared_contract_items_verified'],
     })
   }
   return freezePayload({

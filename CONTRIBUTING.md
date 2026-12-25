@@ -2,6 +2,16 @@
 
 Thanks for helping improve DSH-Orchestrator. This plugin stays deliberately focused: it routes models inside one session (`inline`) and optionally dispatches lightweight `maxDepth: 1` Isolated Workers via DSH's native `ctx.subagents` (`spawn`), without building worktrees or an external task ledger. Please keep changes aligned with that scope.
 
+## Project goals & PR tradeoff check
+
+All prioritization, default routing decisions, and feature proposals follow [docs/strategy/PROJECT-GOALS.zh.md](docs/strategy/PROJECT-GOALS.zh.md): **help cheaper models succeed more often and bring in expensive models only when worth the cost**.
+
+- **Reproducible correctness, permission, quota, or irreversible-side-effect bugs**: fix directly with regression tests. Do not wait for benchmark experiments.
+- **Changes adding model calls, user steps, or ongoing maintenance cost**: answer these three questions in the issue/PR before moving into default paths:
+  1. For **which task class** does a recurring failure or wasted budget happen?
+  2. Compared with **the cheapest viable baseline** (including low-cost direct run and on-demand continuation; "no orchestration needed" is a valid outcome), what extra correct deliveries or savings does this change target?
+  3. How will it be **independently verified**, what is the budget cap, and what result triggers stopping or rolling back?
+
 ## Development setup
 
 - Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.4.0-0`.

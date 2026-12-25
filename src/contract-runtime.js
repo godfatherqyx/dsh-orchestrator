@@ -27,9 +27,10 @@ import {
   matchVerifyCommand,
   MUTATING_TOOLS,
   SHELL_TOOLS,
+  trimShellSpaces,
 } from './protocol.js'
 import { extractModifiedFilePaths, normalizeFilePath } from './workers.js'
-import { checkDispatch, checkPlanDrift, CommandChangeDenied, needsCheckBinding, prepareCheckPlan } from './check-plan.js'
+import { checkDispatch, checkPlanDrift, CommandChangeDenied, needsCheckBinding, prepareCheckPlan, requiresLiteralCommand } from './check-plan.js'
 
 const REVIEW_QUESTION_ID = 'orchestrator-plan-review'
 const APPROVE_LABEL = 'Approve'
@@ -39,8 +40,10 @@ import {
   detectRequestedArtifacts,
   evaluateRequestedDeliverables,
   IsolationRootError,
+  planIsolatedCheckCommand,
   scanFilesystemArtifactDigests,
 } from './artifact-isolation.js'
+import { validateContractVerifyCommand } from './protocol.js'
 const COVERAGE_FLAG_RE = /(?:^|\s)(?:--coverage\b|--cov\b|nyc\b)/i
 
 // A dispatch belongs to one live contract object. Neither its capability nor
@@ -182,36 +185,115 @@ export class ContractRuntime {
   // A session override or a later registration must not restore it.
   disableCheckShell() { this.#shellDisabled = true }
 
-  #preferredCheckShell(agent, bashOnly = false) {
+  #allowedCheckShells(controlledOnly = false) {
+    if (!controlledOnly) return SHELL_TOOLS
+    return (this.controller.platform || process.platform) === 'win32'
+      ? ['bash', 'pwsh']
+      : ['bash']
+  }
+
+  #probeTool(agent, name) {
+    const probe = typeof this.controller.probeAgentToolUnrestricted === 'function'
+      ? (n) => this.controller.probeAgentToolUnrestricted(agent, n)
+      : (n) => agent?.ctx?.tools?.get?.(n, agent)
+    return probe(name)
+  }
+
+  #preferredCheckShell(agent, controlledOnly = false) {
     const platform = this.controller.platform || process.platform
     try {
-      const tools = agent?.ctx?.tools
-      if (typeof tools?.get !== 'function') return 'bash'
-      const hasBash = tools.get('bash', agent)?.name === 'bash'
-      const hasPwsh = tools.get('pwsh', agent)?.name === 'pwsh'
-      if (platform === 'win32' && hasPwsh && (!bashOnly || !hasBash)) return 'pwsh'
-      if (!hasBash && hasPwsh && !bashOnly) return 'pwsh'
+      const hasBash = this.#probeTool(agent, 'bash')?.name === 'bash'
+      const hasPwsh = this.#probeTool(agent, 'pwsh')?.name === 'pwsh'
+      if (platform === 'win32' && hasPwsh && !hasBash) return 'pwsh'
+      if (!hasBash && hasPwsh && !controlledOnly) return 'pwsh'
     } catch { /* fallback to bash */ }
     return 'bash'
   }
 
-  #hasCheckShell(agent, owner, bashOnly = false) {
+  #hasCheckShell(agent, owner, controlledOnly = false) {
     if (this.#shellDisabled) return false
     try {
       // Self execution stays in Planning; inline runs in Execution. Re-read
       // policy after async boundaries rather than trusting the original plan.
       if (owner === 'self' && this.store.getEffective(agent.id).blockShellInPlan) return false
-      const probe = typeof this.controller.probeAgentToolUnrestricted === 'function'
-        ? (name) => this.controller.probeAgentToolUnrestricted(agent, name)
-        : (name) => agent.ctx.tools.get(name, agent)
-      for (const name of SHELL_TOOLS) {
-        // A controlled ExecutionPlan can only use foreground Bash.
-        if (bashOnly && name !== 'bash') continue
-        const tool = probe(name)
+      for (const name of this.#allowedCheckShells(controlledOnly)) {
+        const tool = this.#probeTool(agent, name)
         if (tool?.name === name && tool.enabled !== false && tool.disabled !== true) return true
       }
     } catch { /* Missing or failed scoped lookup is not evidence of capability. */ }
     return false
+  }
+
+  #planRunnerChecksBeforeBind({ checks = [], verifyCommand = null, userText = '', requested, workspaceRoot = '', sessionId, agent, onControlled = null }) {
+    if (requested?.coverage && requested?.cache && requested?.coverageScope !== 'exact') {
+      return { checks, verifyCommand, plannedChecks: [], advisoryText: '' }
+    }
+    const platform = this.controller.platform || process.platform
+    const shell = this.#preferredCheckShell(agent, false)
+    let cachedIsoRoot = null
+    const resolveIsoRoot = () => {
+      if (!cachedIsoRoot) cachedIsoRoot = this.controller.artifactIsolation.getSessionRoot(sessionId, workspaceRoot)
+      return cachedIsoRoot
+    }
+    const plannedChecks = []
+    const nextChecks = checks.map((c) => {
+      if (!c?.command) return c
+      const plan = planIsolatedCheckCommand(c.command, {
+        workdir: c.cwd ? resolve(workspaceRoot || '.', c.cwd) : (workspaceRoot || ''),
+        getIsoRoot: resolveIsoRoot,
+        requested,
+        platform,
+        shell,
+      })
+      if (!plan.planned) return c
+      if (requiresLiteralCommand(userText, c.command)) {
+        onControlled?.()
+        throw new CommandChangeDenied()
+      }
+      if (!validateContractVerifyCommand(plan.command).ok) return c
+      plannedChecks.push({
+        checkId: c.id,
+        shell,
+        cwd: c.cwd || null,
+        originalCommand: c.command,
+        command: plan.command,
+        runner: plan.runner,
+        kind: plan.kind,
+      })
+      return { ...c, command: plan.command }
+    })
+    let nextVerifyCommand = verifyCommand
+    if (verifyCommand) {
+      const plan = planIsolatedCheckCommand(verifyCommand, {
+        workdir: workspaceRoot || '',
+        getIsoRoot: resolveIsoRoot,
+        requested,
+        platform,
+        shell,
+      })
+      if (plan.planned) {
+        if (requiresLiteralCommand(userText, verifyCommand)) {
+          onControlled?.()
+          throw new CommandChangeDenied()
+        }
+        if (validateContractVerifyCommand(plan.command).ok) {
+          plannedChecks.push({
+            checkId: '__repo_regression__',
+            shell,
+            cwd: null,
+            originalCommand: verifyCommand,
+            command: plan.command,
+            runner: plan.runner,
+            kind: plan.kind,
+          })
+          nextVerifyCommand = plan.command
+        }
+      }
+    }
+    const advisoryText = plannedChecks.length > 0
+      ? ` | Isolation plan (${plannedChecks[0].checkId}): use \`${plannedChecks[0].command}\` to isolate unrequested/extra artifacts while preserving thresholds.`
+      : ''
+    return { checks: nextChecks, verifyCommand: nextVerifyCommand, plannedChecks, advisoryText }
   }
 
   get store() { return this.controller.store }
@@ -487,6 +569,7 @@ export class ContractRuntime {
       rt.plannerSelfExecuting = false
       state.updatedAt = Date.now()
       this.controller._trySelectModel(agent, effective.planner)
+      this.controller.syncSessionPhaseTools?.(sessionId, agent)
       this.store.scheduleSave()
     }
     return { kind: 'reject', reason: 'contract_spin_paused' }
@@ -517,6 +600,7 @@ export class ContractRuntime {
         state.executorStepsSinceReview = 0
         rt.plannerSelfExecuting = false
         state.updatedAt = Date.now()
+        this.controller.syncSessionPhaseTools?.(sessionId)
         this.store.scheduleSave()
         return { kind: 'reject', reason: 'contract_spin_paused' }
       }
@@ -605,6 +689,7 @@ export class ContractRuntime {
         state.updatedAt = Date.now()
         const liveAgent = this._agents.get(sessionId)
         if (liveAgent) this.controller._trySelectModel(liveAgent, effective.planner)
+        this.controller.syncSessionPhaseTools?.(sessionId, liveAgent)
         this.store.scheduleSave()
       }
     }
@@ -661,6 +746,7 @@ export class ContractRuntime {
             taskId: rt.contract?.taskId || null,
             generation: rt.contract?.generation || 1,
           }
+          this.controller.syncSessionPhaseTools?.(sessionId, liveAgent)
           this.store.scheduleSave()
         } else {
           rt.contractSpinPauseRequired = true
@@ -1211,7 +1297,11 @@ export class ContractRuntime {
       }
     }
 
-    let summary = tracker.summarize()
+    let summary = tracker.summarize({
+      latestReview: rt.contractLatestReview,
+      contractRev: contract.contractRev,
+      workRev: contract.workRev,
+    })
     const ledger = this.contracts ? await this.contracts.readCommitted(sessionId) : null
     if (stopped()) return false
     const finishPause = (delivery = null) => {
@@ -1542,6 +1632,7 @@ export class ContractRuntime {
             rt.plannerSelfExecuting = false
             state.updatedAt = Date.now()
             this.controller._trySelectModel(agent, effective.planner)
+            this.controller.syncSessionPhaseTools?.(sessionId, agent)
           }
           this.store.scheduleSave()
           return false
@@ -1560,6 +1651,7 @@ export class ContractRuntime {
         rt.plannerSelfExecuting = false
         state.updatedAt = Date.now()
         this.controller._trySelectModel(agent, effective.planner)
+        this.controller.syncSessionPhaseTools?.(sessionId, agent)
         this.store.scheduleSave()
       }
       return false
@@ -1803,7 +1895,7 @@ export class ContractRuntime {
     if ((done || partial) && approved && (saved !== true || !approvalCurrent())) {
       rt.contractLatestReview = null
       await this.persistState(sessionId, rt, { artifactVerdict, workStatus: 'paused',
-        verificationStatus: tracker.summarize().verifiedCount > 0 ? 'partial' : 'unverified',
+        verificationStatus: tracker.summarize({ contractRev: contract.contractRev, workRev: contract.workRev }).verifiedCount > 0 ? 'partial' : 'unverified',
         riskIds: [saved === true ? 'review_evidence_changed' : 'review_persist_failed'], outcome: 'pause' }).catch(() => false)
       if (!ownsSettlement()) return false
       saved = false
@@ -2158,8 +2250,9 @@ export class ContractRuntime {
     rt.contractTracker = contractTracker
     rt.contractStepHadProgress = true
     this.observePlan(plan, effective, 'bound', source)
+    const shellLabel = plan.shell === 'pwsh' ? 'foreground PowerShell (pwsh)' : 'foreground Bash'
     return { ok: true, action: 'bind', taskId: plan.taskId, contractRev: plan.contractRev, workRev, owner,
-      summary: `Bound ${plan.checkId}. Use only ExecutionPlan.command verbatim in foreground Bash at ExecutionPlan.cwd after edits. Stop on denial.${planText}` }
+      summary: `Bound ${plan.checkId}. Use only ExecutionPlan.command verbatim in ${shellLabel} at ExecutionPlan.cwd after edits. Stop on denial.${planText}` }
   }
 
   async executeContract(args, exec) {
@@ -2257,19 +2350,47 @@ export class ContractRuntime {
           if (rt.bindingCheckPlan === scope) rt.bindingCheckPlan = null
         }
       }
-      // Resolve any required root before replacing checks or persisting a binding.
+      // Resolve any required root and plan final isolated commands BEFORE persisting or asking approval.
       let bindIsolationAdvice
+      let bindGate = null
+      let plannedBind = { checks: res.contract.checks, plannedChecks: [], advisoryText: '' }
       try {
-        bindIsolationAdvice = adviseContractArtifactIsolation({
-          checks: res.contract.checks.filter(c => res.boundIds.includes(c.id)),
-          workdir: rt.workspaceRoot || '',
-          getIsoRoot: () => this.controller.artifactIsolation.getSessionRoot(sessionId, rt.workspaceRoot),
-          requested: detectRequestedArtifacts({ userText: rt.lastUserText || '', summary: rt.contract.summary,
-            plan: rt.contract.plan, writeTargets: rt.contract.writeTargets, items: rt.contract.items }),
-          baselineDigests: rt.contract.artifactBaseline?.digests,
-          platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, false),
+        const bindReq = detectRequestedArtifacts({ userText: rt.lastUserText || '', summary: rt.contract.summary,
+          plan: rt.contract.plan, writeTargets: rt.contract.writeTargets, items: rt.contract.items })
+        const newlyBoundIds = new Set(res.boundIds)
+        const targetChecks = res.contract.checks.filter((c) => newlyBoundIds.has(c.id))
+        plannedBind = this.#planRunnerChecksBeforeBind({
+          checks: targetChecks,
+          userText: rt.lastUserText || '',
+          requested: bindReq,
+          workspaceRoot: rt.workspaceRoot || '',
+          sessionId,
+          agent,
+          onControlled: () => { rt.checkPlanGate = { plan: null } },
         })
-      } catch (err) { return this.pauseIsolation(rt, err, 'bind') }
+        if (plannedBind.plannedChecks.length > 0) {
+          const rewrittenById = new Map(plannedBind.checks.map((c) => [c.id, c]))
+          res.contract = {
+            ...res.contract,
+            checks: res.contract.checks.map((c) => rewrittenById.get(c.id) || c),
+            plannedChecks: [
+              ...(Array.isArray(rt.contract.plannedChecks) ? rt.contract.plannedChecks.filter((p) => !newlyBoundIds.has(p.checkId)) : []),
+              ...plannedBind.plannedChecks,
+            ],
+          }
+          if (effective.requireUserApproval) {
+            bindGate = { plan: null }
+            rt.checkPlanGate = bindGate
+            const route = scope.owner === 'self' ? effective.planner : effective.executor
+            const err = await this.askCheckApproval(res.contract, scope.owner, route, plannedBind.advisoryText, exec, rt)
+            if (err) return { ok: false, action: 'bind', error: err }
+          }
+        }
+        bindIsolationAdvice = { advisoryText: plannedBind.advisoryText }
+      } catch (err) {
+        if (err instanceof IsolationRootError) return this.pauseIsolation(rt, err, 'bind')
+        return { ok: false, action: 'bind', error: err instanceof CommandChangeDenied ? err.message : 'Cannot confirm a safe isolated check command.' }
+      }
       if (res.boundIds.length > 0) {
         const { contractTracker: tracker, userTurnSeq, configGen } = rt
         const before = this.contracts?.getCached?.(sessionId)
@@ -2298,6 +2419,7 @@ export class ContractRuntime {
           }
           rt.contract = res.contract
           tracker.checks = checks
+          if (bindGate && rt.checkPlanGate === bindGate) rt.checkPlanGate = null
           rt.contractStepHadProgress = true
         } finally {
           if (rt.bindingCheckPlan === scope) rt.bindingCheckPlan = null
@@ -2634,7 +2756,12 @@ export class ContractRuntime {
       return { ok: false, action: 'submit', error: `Contract submit rejected (ineligible: ${elig.reasons.join(', ')}).` }
     }
 
-    const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract })
+    const hasPriorWrites = Boolean(
+      (rt.modifiedFiles?.size || 0) > 0
+      || (rt.plannerSelfModifiedFiles?.size || 0) > 0
+      || (rt.contract?.workRev || 0) > 0,
+    )
+    const val = validateContractSubmit(args, { userText: rt.lastUserText, existingContract: rt.contract, hasPriorWrites })
     const needsShell = val.ok ? Boolean(val.contract.checks.length || val.contract.verifyCommand)
       : Boolean(args.checks?.length || args.verify?.length || args.verifyCommand)
     let owner = null, bashOnly = false
@@ -2839,8 +2966,39 @@ export class ContractRuntime {
       return { ok: false, action: 'submit', error: 'A confirmed test plan is required. Do not substitute an unplanned command.' }
     }
     if (executionPlan) this.observePlan(executionPlan, effective, 'planned', { callId: exec.callId })
+    let plannedRunnerChecks = null
+    if (!executionPlan && !awaitingCheckPlan) {
+      try {
+        plannedRunnerChecks = this.#planRunnerChecksBeforeBind({
+          checks: val.contract.checks,
+          verifyCommand: val.contract.verifyCommand,
+          userText: artifactIntent,
+          requested: requestedArtifactsSubmit,
+          workspaceRoot: rt.workspaceRoot || '',
+          sessionId,
+          agent,
+          onControlled,
+        })
+        if (plannedRunnerChecks.plannedChecks.length > 0) {
+          submitToken.gate = { plan: null }
+          rt.checkPlanGate = submitToken.gate
+          val.contract = {
+            ...val.contract,
+            checks: plannedRunnerChecks.checks,
+            verifyCommand: plannedRunnerChecks.verifyCommand,
+            plannedChecks: plannedRunnerChecks.plannedChecks,
+          }
+        }
+      } catch (err) {
+        if (err instanceof IsolationRootError) return this.pauseIsolation(rt, err, 'submit')
+        if (err?.message === SHELL_UNAVAILABLE) return { ok: false, action, error: SHELL_UNAVAILABLE }
+        return { ok: false, action: 'submit', error: err instanceof CommandChangeDenied ? err.message
+          : 'Cannot confirm a safe test plan. Keep planning; do not run the original command.' }
+      }
+    }
     const scopeOnly = '\nScope only. No shell permission until the final test plan is bound and confirmed.'
-    const planText = executionPlan ? `\nExecutionPlan: ${JSON.stringify(executionPlan)}` : awaitingCheckPlan ? scopeOnly : ''
+    const preIsolationText = plannedRunnerChecks?.advisoryText || ''
+    const planText = executionPlan ? `\nExecutionPlan: ${JSON.stringify(executionPlan)}` : awaitingCheckPlan ? scopeOnly : preIsolationText
     if (effective.requireUserApproval) {
       if (!shellReady()) return { ok: false, action, error: SHELL_UNAVAILABLE }
       const error = await this.askCheckApproval(val.contract, owner, targetRoute, planText, exec, rt, awaitingCheckPlan, ownsAttempt)
@@ -2885,14 +3043,18 @@ export class ContractRuntime {
     if (!validateSubmitContext(owner).ok) return { ok: false, action: 'submit', error: 'Context changed during baseline scan.' }
     let isolationAdvice
     if (!executionPlan) {
-      try {
-        isolationAdvice = adviseContractArtifactIsolation({
-          checks: val.contract.checks, verifyCommand: val.contract.verifyCommand, workdir: rt.workspaceRoot || '',
-          getIsoRoot: () => this.controller.artifactIsolation.getSessionRoot(sessionId, rt.workspaceRoot),
-          requested: requestedArtifactsSubmit, baselineDigests: baselineFs.digests,
-          platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, false),
-        })
-      } catch (err) { return this.pauseIsolation(rt, err, 'submit') }
+      if (plannedRunnerChecks) {
+        isolationAdvice = { advisoryText: plannedRunnerChecks.advisoryText || '' }
+      } else {
+        try {
+          isolationAdvice = adviseContractArtifactIsolation({
+            checks: val.contract.checks, verifyCommand: val.contract.verifyCommand, workdir: rt.workspaceRoot || '',
+            getIsoRoot: () => this.controller.artifactIsolation.getSessionRoot(sessionId, rt.workspaceRoot),
+            requested: requestedArtifactsSubmit, baselineDigests: baselineFs.digests,
+            platform: this.controller.platform || process.platform, shell: this.#preferredCheckShell(agent, false),
+          })
+        } catch (err) { return this.pauseIsolation(rt, err, 'submit') }
+      }
     }
 
     let settledPendingRecord = null
@@ -3092,7 +3254,8 @@ export class ContractRuntime {
     }
     rt.contract = contract
     if (executionPlan) rt.checkPlanGate = { plan: executionPlan }
-    if (awaitingCheckPlan) rt.checkPlanGate = { scopeOnly: true }
+    else if (awaitingCheckPlan) rt.checkPlanGate = { scopeOnly: true }
+    else if (submitToken.gate && rt.checkPlanGate === submitToken.gate) rt.checkPlanGate = null
     if (executionPlan || awaitingCheckPlan) rt.contractApprovalInvalid = false
     rt.checkDispatch = null
     rt.contractTracker = tracker
@@ -3150,9 +3313,10 @@ export class ContractRuntime {
     const coverageAdvisory = hasCoverageFlag && !coverageRequested
       ? ' | Advisory: avoid --coverage/--cov unless requested, or remove untracked coverage artifacts before concluding.'
       : ''
+    const submitShellLabel = executionPlan?.shell === 'pwsh' ? 'foreground PowerShell (pwsh)' : 'foreground Bash'
     const submitGuidance = executionPlan
-      ? `Use only ExecutionPlan.command verbatim in foreground Bash at ExecutionPlan.cwd after edits. Do not run originalCommand. Stop on denial.${planText}`
-      : `${formatContractSubmitGuidance(contract)}${coverageAdvisory}${isolationAdvice.advisoryText || ''}${planText}`
+      ? `Use only ExecutionPlan.command verbatim in ${submitShellLabel} at ExecutionPlan.cwd after edits. Do not run originalCommand. Stop on denial.${planText}`
+      : `${formatContractSubmitGuidance(contract)}${coverageAdvisory}${isolationAdvice.advisoryText || ''}`
 
     if (owner === 'self') {
       rt.plannerSelfExecuting = true

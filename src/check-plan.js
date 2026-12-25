@@ -89,10 +89,18 @@ const literalCommandRules = [
   adjacent(forbid, /在/, /(?:npm test|(?:原|测试)?命令)/, /(?:之?后|后面)/, append, args),
 ]
 
-function requiresLiteralCommand(userText) {
+export function requiresLiteralCommand(userText, originalCommand = '') {
   const text = String(userText || '').normalize('NFKC').toLowerCase()
     .replace(/[‘’]/g, "'").replace(/[`"“”]|(?<!\w)'|'(?!\w)/g, '').replace(/\s+/g, ' ')
-  return literalCommandRules.some(rule => rule.test(text))
+  if (literalCommandRules.some(rule => rule.test(text))) return true
+  const cmd = String(originalCommand || '').normalize('NFKC').trim().toLowerCase()
+  if (cmd && cmd !== 'npm test') {
+    const escaped = cmd.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?:verbatim|exactly|as[- ](?:is|written|given|provided)|原样|原封不动|逐字)[^.,;。，；\\n]{0,16}${escaped}|${escaped}[^.,;。，；\\n]{0,16}(?:verbatim|exactly|as[- ](?:is|written|given|provided)|unchanged|unmodified|原样|原封不动|逐字|不变)`).test(text)) {
+      return true
+    }
+  }
+  return false
 }
 
 export class CommandChangeDenied extends Error {

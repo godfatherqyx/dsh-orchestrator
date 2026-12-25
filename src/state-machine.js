@@ -1305,7 +1305,7 @@ export class OrchestratorController {
     }
   }
 
-  onAgentCreated(agent) {
+  onAgentCreated(agent, options = {}) {
     if (!agent) return
     const sessionId = agent.id
     if (this.isSubagentSession(agent)) return
@@ -1323,6 +1323,7 @@ export class OrchestratorController {
     }
     this.#retiredSessions.delete(agent.session)
     this._agents.set(sessionId, agent)
+    if (options?.strict) this.bindStrictAgent(agent)
     this._runtimeFor(sessionId)
     this._captureWorkspaceRoot(sessionId, agent)
     const effective = this.store.getEffective(sessionId)
@@ -1330,6 +1331,7 @@ export class OrchestratorController {
       const state = this.store.ensureSession(sessionId)
       state.entered = true
       this.syncAgentModelForPhase(agent)
+      this.syncPhaseToolVisibility(agent)
       this.store.scheduleSave()
     }
   }
@@ -1459,6 +1461,7 @@ export class OrchestratorController {
       state.entered = true
       state.updatedAt = Date.now()
       this._trySelectModel(agent, effective.executor)
+      this.syncPhaseToolVisibility(agent)
       this.store.scheduleSave()
       return
     }
@@ -1473,6 +1476,7 @@ export class OrchestratorController {
       }
       const resumeRoute = rt.activeExecutorRoute || effective.executor
       this._trySelectModel(agent, resumeRoute)
+      this.syncPhaseToolVisibility(agent)
       this.store.scheduleSave()
       return
     }
@@ -1509,6 +1513,7 @@ export class OrchestratorController {
     rt.scheduledReviewAfterStep = null
 
     this._trySelectModel(agent, effective.planner)
+    this.syncPhaseToolVisibility(agent)
     this.store.scheduleSave()
   }
 
@@ -2346,6 +2351,7 @@ export class OrchestratorController {
       toModel: formatRoute(effective.planner),
       summary: `Checkpoint after ${stepsCompleted} step(s)`,
     })
+    this.syncSessionPhaseTools(sessionId)
     this.store.scheduleSave()
   }
 
@@ -2480,6 +2486,7 @@ export class OrchestratorController {
     rt.plannerSelfModifiedFiles.clear()
     rt.plannerSelfScopeWarned = false
     this._plannerSelfEpoch.set(rt, Symbol())
+    if (state?.sessionId) this.syncSessionPhaseTools(state.sessionId)
     rt.executedSelfInTurn = false
     rt.hadContractInTurn = false
     rt.hadContractLocalFixInTurn = false
@@ -3135,7 +3142,28 @@ export class OrchestratorController {
       },
     })
     if (denial) return deny(denial)
-    if (!planned) return undefined
+    if (!planned) {
+      const plannedChecks = Array.isArray(contract?.plannedChecks) ? contract.plannedChecks : []
+      if (plannedChecks.length > 0 && SHELL_TOOLS.has(execution.name)) {
+        const rawCmd = extractShellCommand(toolArgs)
+        const trimmedRaw = typeof rawCmd === 'string' ? trimShellSpaces(rawCmd) : ''
+        for (const p of plannedChecks) {
+          if (p.originalCommand && p.originalCommand !== p.command && trimmedRaw === trimShellSpaces(p.originalCommand)) {
+            return deny({
+              reason: `CONTRACT_NOT_EXECUTED: Run the bound isolated command for check "${p.checkId}" instead of the un-isolated original command.`,
+              info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' },
+            })
+          }
+          if (p.shell && execution.name !== p.shell && trimmedRaw === trimShellSpaces(p.command)) {
+            return deny({
+              reason: `CONTRACT_NOT_EXECUTED: Check "${p.checkId}" must be executed via "${p.shell}", not "${execution.name}".`,
+              info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' },
+            })
+          }
+        }
+      }
+      return undefined
+    }
     return deny(this.contractRuntime.guardPlannedCheck(execution, rt, effective))
   }
 

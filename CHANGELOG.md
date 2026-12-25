@@ -2,9 +2,29 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.2 (2026-12-25)
+
+铆定[项目目标与取舍原则](docs/strategy/PROJECT-GOALS.zh.md)（并随仓库保留 [v1.1.1 评审](docs/strategy/Review-v1.1.1.zh.md) 与 [repro-v111.mjs](docs/strategy/repro-v111.mjs)），落实附录 A 四组确定性修复与 CI 回归测试：
+
+- **PR 1 · 结案证据与诚实摘要**：`validateContractSubmit` 统一拦截变更任务仅引用 `before` 基线检查的提交（显式与紧凑模式）；`EvidenceTracker.summarize()` 在结算时强制校验 `workRev` 并在变更任务缺失 `after` 检查时返回 `missing`；`decision.js` 与 `status-summary.js` 不再无条件宣称 `all_requirements_verified` / `and regression`，未配置回归时如实标明。
+- **PR 2 · 角色与工具快照同步**：`attachAgent` 将 `strict` 传入 `onAgentCreated(agent, { strict })`，在身份登记后、首次工具同步前标记严格代理（修复 `strict + hideDisallowedToolsInPlan: true` 首步 `ORCHESTRATOR_UNCONFIRMED_SURFACE`）；`onAgentCreated`、`onInboxClaimed`、`step/end` 检查点、`_finalizeTurn` 及 `contract-runtime` 返回规划路径均在 `pre-step` 快照捕获前同步 `tools.restrict`。
+- **PR 3 · 单一检查命令身份（含模拟 Windows `pwsh`）**：打通模拟 `win32` 仅 `pwsh` 的受控检查能力探测与计划生成；`ArtifactIsolationManager` 预创建 `pytest_tmp`，POSIX 与 Windows `pytest` 隔离均使用幂等 CLI 旗标并支持空格与中文路径；`executeSubmit` 与晚绑定 `action: 'bind'` 均在审批/绑定前完成命令改写（尊重原样执行约束），守卫阻止回退执行未隔离原命令，使建议、守卫与回执记证共享同一命令身份。
+- **PR 4 · 额度故障锁与动态调限显示**：`HostQuotaStore` 与 `bindHostAttemptLimit` 将持久化 `writeFault` 与 `used` 解耦，写入失败回滚 `used` 并保持锁定，仅在 `quotaUncommitted` 且 `verifyPersisted` 核验盘面一致时允许恢复；`storageHealth` 增加 `quotaWriteFaultDetected`；客户端 `normalizeHostQuota` 按事件真实类型逆推计数并兼容动态调限（`2 -> 4 -> 2`），侧栏区分故障锁定与历史上限记录。
+- **治理与门禁**：更新 `CONTRIBUTING.md`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/feature_request.yml` 接入项目目标与三项 PR 取舍问题，由 `scripts/check-docs.mjs` 强制校验。
+- **验证边界**：Windows `pwsh`-only 路径为模拟 `win32` 测试验证，尚未进行 Windows 实机端到端验证。
+
+Anchors [project goals and tradeoff rules](docs/strategy/PROJECT-GOALS.zh.md) (alongside [Review-v1.1.1.zh.md](docs/strategy/Review-v1.1.1.zh.md) and [repro-v111.mjs](docs/strategy/repro-v111.mjs)) and ships the four Appendix A deterministic fixes with CI regression tests:
+
+- **PR 1 · Settlement evidence & honest summaries**: `validateContractSubmit` rejects mutating tasks whose machine-verified items only reference `before` checks across both explicit and compact inputs; `EvidenceTracker.summarize()` enforces `workRev` and returns `missing` when a mutating task lacks an `after` check; `decision.js` and `status-summary.js` replace unconditional `all_requirements_verified` / `and regression` wording with evidence-scoped summaries.
+- **PR 2 · Atomic role & tool snapshot sync**: `attachAgent` passes `{ strict }` into `onAgentCreated` so strict agents are marked after live registration and before initial tool sync (fixing `ORCHESTRATOR_UNCONFIRMED_SURFACE` on step 1 when `hideDisallowedToolsInPlan: true`); returns to `planning` in `onInboxClaimed`, scheduled checkpoints, `_finalizeTurn`, and `contract-runtime` sync `tools.restrict` immediately before the next step snapshot is captured.
+- **PR 3 · Single check command identity (incl. simulated Windows `pwsh`)**: Enables simulated `win32` `pwsh`-only capability probing and controlled check plans; adds `pytest_tmp` and idempotent space/Unicode-safe POSIX/Windows `pytest` isolation flags; runs command rewriting before approval/binding in both `submit` and late `bind` (honoring literal-command constraints) while guarding against un-isolated raw fallback commands so guidance, guards, and receipts share one command identity.
+- **PR 4 · Quota fault lock & dynamic-limit UI projection**: Separates `writeFault` from `used` in `HostQuotaStore` and `bindHostAttemptLimit`, rolling back `used` on persistence failures and recovering only when `quotaUncommitted` plus `verifyPersisted` confirm an intact ledger; exposes `quotaWriteFaultDetected` in `storageHealth`; updates `normalizeHostQuota` to walk events by their actual `code` so dynamic limit changes (`2 -> 4 -> 2`) stay visible, with locked/historical labels in the sidebar.
+- **Governance & checks**: Links `docs/strategy/PROJECT-GOALS.zh.md` and the 3-part tradeoff check in `CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`, and `.github/ISSUE_TEMPLATE/feature_request.yml`, enforced by `scripts/check-docs.mjs`.
+- **Verification scope**: Windows `pwsh`-only paths are verified in simulated `win32` automated tests; live Windows host E2E remains separately scoped.
+
 ## 1.1.1 (2026-12-25)
 
-修复 `v1.1.0` 代码审查发现的全部 **5 项 P1** 与 **3 项 P2** 问题，并新增完整执行链路集成回归测试。
+针对 `v1.1.0` 代码审查发现的 P1/P2 问题进行第一轮修复并补充回归测试（后续复核见 `v1.1.2`）：
 
 - **P1 #1 · `inline` 模式 `checkPlanGate` 一致性**：抽取 `isContractExecutionModeSupported()` 统一契约执行模式判断；`checkGuard` 对已建立但尚未授权的 `checkPlanGate` 不再限定 `executionMode === 'auto'`，确保 `inline` 模式下被拒绝的原测试命令同样硬拦截。
 - **P1 #2 · `stopTurnOnGuardViolation` 全拒绝分支覆盖**：将 `checkGuard` 内全部活跃会话拒绝分支（`checkPlanGate`、`awaitingCheckPlan`、`isContractPathActive`、`checkToolGuard`、`guardPlannedCheck`）及 `tools/execute` 的 `planned.denied` / `IsolationRootError` 统一收口到 `triggerOrdinaryTurnGuardStop()`。
@@ -15,7 +35,7 @@ All notable changes to DSH-Orchestrator are documented here. Versions follow sem
 - **P2 #2 · Worker 对账明细修复**：`inspectReconcile` 由不存在的 `listForSession` 改为 `listForParent`，完整汇总修改文件与越界文件。
 - **P2 #3 · 非 Owner `storageHealth` 白名单脱敏**：`buildStorageHealth()` 与 `exportReport` 仅对通过双信号复核的宿主 Owner 返回存储路径、备份路径、`stores` 详情和原始错误信息；普通会话调用者仅收到布尔/计数摘要。
 
-Fixes all **5 P1** and **3 P2** findings from the `v1.1.0` code review, with full execution-chain regression tests.
+Addresses P1/P2 findings from the `v1.1.0` code review with regression tests (follow-up gaps resolved in `v1.1.2`):
 
 - **P1 #1 · `inline` `checkPlanGate` parity**: Extracted `isContractExecutionModeSupported()` across `contract.js`, `contract-runtime.js`, and `check-plan.js`; `checkGuard` enforces any live `checkPlanGate` regardless of `auto` vs `inline`.
 - **P1 #2 · Complete `stopTurnOnGuardViolation` coverage**: Routed every active-session denial in `checkGuard` and `tools/execute` (`planned.denied` / `IsolationRootError`) through `triggerOrdinaryTurnGuardStop()`.

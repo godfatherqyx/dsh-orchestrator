@@ -439,37 +439,49 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   if (enabled && (!Number.isSafeInteger(limit) || limit < 1)) {
     throw new TypeError('maxHostModelAttempts must be a positive safe integer')
   }
-  const initialUsed = enabled && quotaPersistence
-    ? (quotaPersistence.corrupt ? limit : Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Number.isSafeInteger(quotaPersistence.used) ? quotaPersistence.used : 0)))
+  const initialUsed = enabled && quotaPersistence && Number.isSafeInteger(quotaPersistence.used) && quotaPersistence.used >= 0
+    ? Math.min(Number.MAX_SAFE_INTEGER, quotaPersistence.used)
     : 0
   const initialBlocked = enabled && quotaPersistence && Number.isSafeInteger(quotaPersistence.blocked) && quotaPersistence.blocked > 0
     ? quotaPersistence.blocked
     : 0
   let used = initialUsed
   let blocked = initialBlocked
+  let corruptLocked = Boolean(enabled && quotaPersistence?.corrupt)
+  let writeFault = Boolean(enabled && quotaPersistence?.writeFault)
+  let writeFaultReason = enabled && typeof quotaPersistence?.writeFaultReason === 'string' ? quotaPersistence.writeFaultReason : null
+  let uncommittedFault = false
   let live = true
+  const currentRemaining = () => (corruptLocked || writeFault) ? 0 : Math.max(0, limit - used)
   const events = enabled && quotaPersistence && Array.isArray(quotaPersistence.events)
     ? quotaPersistence.events
         .filter((e) => e && (e.code === 'ADMITTED' || e.code === 'LIMIT_REJECTED') && Number.isSafeInteger(e.used) && e.used >= 0 && Number.isSafeInteger(e.blocked) && e.blocked >= 0)
         .slice(-20)
-        .map((e) => ({ code: e.code, used: e.used, remaining: Math.max(0, limit - e.used), blocked: e.blocked }))
+        .map((e) => {
+          const evRem = Number.isSafeInteger(e.remaining) && e.remaining >= 0
+            ? (e.code === 'LIMIT_REJECTED' ? 0 : e.remaining)
+            : (e.code === 'LIMIT_REJECTED' ? 0 : Math.max(0, limit - e.used))
+          return { code: e.code, used: e.used, remaining: evRem, blocked: e.blocked }
+        })
     : []
-  function record(code) {
+  function record(code, evRemaining = currentRemaining()) {
     if (events.length === 20) events.shift()
-    events.push({ code, used, remaining: Math.max(0, limit - used), blocked })
+    events.push({ code, used, remaining: code === 'LIMIT_REJECTED' ? 0 : evRemaining, blocked })
   }
   function persistCurrent(strictThrow = false) {
-    if (!quotaPersistence?.onUpdate) return true
+    if (!quotaPersistence?.onUpdate) return { ok: true }
     try {
       quotaPersistence.onUpdate({
         used,
         blocked,
-        events: events.map((e) => ({ code: e.code, used: e.used, blocked: e.blocked })),
+        writeFault,
+        writeFaultReason,
+        events: events.map((e) => ({ code: e.code, used: e.used, remaining: e.remaining, blocked: e.blocked })),
       })
-      return true
-    } catch {
-      if (strictThrow) return false
-      return true
+      return { ok: true }
+    } catch (err) {
+      if (strictThrow) return { ok: false, err }
+      return { ok: true }
     }
   }
   function limitError() {
@@ -477,9 +489,29 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     return Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
   }
   function admit(_options, next) {
+    if (corruptLocked) {
+      blocked++
+      record('LIMIT_REJECTED', 0)
+      persistCurrent(false)
+      throw limitError()
+    }
+    if (writeFault) {
+      const canRecover = uncommittedFault
+        && typeof quotaPersistence?.verifyPersisted === 'function'
+        && quotaPersistence.verifyPersisted(used) === true
+      if (!canRecover) {
+        blocked++
+        record('LIMIT_REJECTED', 0)
+        persistCurrent(false)
+        throw limitError()
+      }
+      writeFault = false
+      writeFaultReason = null
+      uncommittedFault = false
+    }
     if (used >= limit) {
       blocked++
-      record('LIMIT_REJECTED')
+      record('LIMIT_REJECTED', 0)
       persistCurrent(false)
       throw limitError()
     }
@@ -488,17 +520,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     const prevEventsLen = events.length
     const prevFirst = events.length === 20 ? events[0] : null
     used++
-    record('ADMITTED')
-    if (!persistCurrent(true)) {
-      // Fail closed if durable quota persistence fails before upstream dispatch.
+    record('ADMITTED', Math.max(0, limit - used))
+    const saved = persistCurrent(true)
+    if (!saved.ok) {
+      // Fail closed without inflating `used` when persistence fails before upstream dispatch.
       if (prevFirst) {
         events.pop()
         events.unshift(prevFirst)
       } else {
         events.length = prevEventsLen
       }
-      used = Math.max(prevUsed, limit)
+      used = prevUsed
+      writeFault = true
+      const rawCode = saved.err?.code
+      writeFaultReason = typeof rawCode === 'string' && /^[A-Z_]+$/.test(rawCode) ? rawCode : 'WRITE_FAILED'
+      uncommittedFault = Boolean(saved.err?.quotaUncommitted === true && typeof quotaPersistence?.verifyPersisted === 'function')
       blocked++
+      record('LIMIT_REJECTED', 0)
       throw limitError()
     }
     return next()
@@ -515,7 +553,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     readHostLlmStreamAttempts() {
       if (!live) return
       return enabled
-        ? { enabled, limit, used, remaining: Math.max(0, limit - used), blocked }
+        ? { enabled, limit, used, remaining: currentRemaining(), blocked }
         : { enabled, limit: null, used: null, remaining: null, blocked: null }
     },
     readHostLlmStreamEvents() {
@@ -579,8 +617,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       return
     }
     const disposers = []
-    if (strict) controller.bindStrictAgent?.(agent)
-    controller.onAgentCreated(agent)
+    controller.onAgentCreated(agent, { strict: Boolean(strict) })
     disposers.push(agent.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
       if (!strict?.stopped) controller.onInboxClaimed(target, message, turn)
     }))

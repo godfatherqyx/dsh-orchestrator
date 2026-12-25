@@ -210,6 +210,17 @@ for (const locale of ['en', 'zh']) {
   if (!existsSync(join(ROOT, meta.detail))) errors.push(`${file} meta.detail points to missing file: ${meta.detail}`)
 }
 
+// 4. project goals governance anchor
+const goalsDoc = 'docs/strategy/PROJECT-GOALS.zh.md'
+if (!existsSync(join(ROOT, goalsDoc))) {
+  errors.push(`missing project goals doc: ${goalsDoc}`)
+}
+for (const doc of ['CONTRIBUTING.md', '.github/PULL_REQUEST_TEMPLATE.md', '.github/ISSUE_TEMPLATE/feature_request.yml', 'README.md']) {
+  if (!existsSync(join(ROOT, doc)) || !read(doc).includes('PROJECT-GOALS.zh.md')) {
+    errors.push(`${doc} must reference ${goalsDoc}`)
+  }
+}
+
 if (errors.length > 0) {
   console.error('check-docs failed:')
   for (const e of errors) console.error(`  - ${e}`)

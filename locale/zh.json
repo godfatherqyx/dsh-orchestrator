@@ -198,6 +198,8 @@
     "quota.title": "宿主 llm/stream 尝试额度",
     "quota.unlimited": "未启用",
     "quota.exhausted": "已用尽",
+    "quota.locked": "已故障锁定",
+    "quota.historical": "历史上限记录",
     "quota.counts": "已用 {used} / 上限 {limit} · 剩余 {remaining} · 已拦截 {blocked} 次",
     "quota.scope": "所有会话在本次插件生命周期内共享额度。",
     "quota.events": "计数规则与最近事件（{count} 条）",

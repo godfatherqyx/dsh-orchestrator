@@ -356,12 +356,15 @@ export function decide(snapshot = {}) {
     }
   }
 
-  // Priority 10: All required items + regression passed, risks cleared, review satisfied, no in-flight writes
+  // Priority 10: All declared items (+ configured regression, if any) passed, risks cleared, review satisfied, no in-flight writes
+  const regressionVerified = snapshot.hasRegressionCommand && snapshot.regressionStatus === 'passed'
   return {
     action: 'deliver_done',
     actor: owner,
-    reasonCodes: ['all_requirements_verified'],
+    reasonCodes: [regressionVerified ? 'declared_items_and_regression_verified' : 'declared_items_verified_no_regression'],
     evidenceIds: itemStates.map((i) => i.id),
-    summary: `Verified ${itemStates.length}/${itemStates.length} contract requirement(s) and regression.`,
+    summary: regressionVerified
+      ? `Verified ${itemStates.length}/${itemStates.length} declared contract item(s) and configured regression check (requirement coverage not externally verified).`
+      : `Verified ${itemStates.length}/${itemStates.length} declared contract item(s); no overall regression check configured.`,
   }
 }

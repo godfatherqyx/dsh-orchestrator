@@ -37,24 +37,37 @@
       if (!exact(counts, ['enabled', 'limit', 'used', 'remaining', 'blocked']) || !Array.isArray(events)
         || events.length > 20 || Reflect.ownKeys(events).length !== events.length + 1) return null
       const { enabled, limit, used, remaining, blocked } = counts
+      const health = ownData(st, 'storageHealth')
+      const faultLocked = Boolean(
+        health && typeof health === 'object'
+        && (ownData(health, 'quotaCorruptDetected') === true || ownData(health, 'quotaWriteFaultDetected') === true),
+      )
       if (enabled === false) {
         if (events.length || [limit, used, remaining, blocked].some(n => n !== null)) return null
       } else if (enabled !== true || !Number.isSafeInteger(limit) || limit < 1
-        || !Number.isSafeInteger(used) || used < 0 || used > limit || remaining !== limit - used
-        || !Number.isSafeInteger(blocked) || blocked < 0 || (blocked > 0 && remaining !== 0)
-        || events.length !== Math.min(20, used + blocked)) return null
+        || !Number.isSafeInteger(used) || used < 0
+        || !Number.isSafeInteger(remaining) || remaining !== (faultLocked ? 0 : Math.max(0, limit - used))
+        || !Number.isSafeInteger(blocked) || blocked < 0
+        || (faultLocked ? events.length > Math.min(20, used + blocked) : events.length !== Math.min(20, used + blocked))) return null
 
-      // Walk the bounded tail backwards: rejections can only follow all admissions.
+      // Walk the bounded tail backwards by each event's actual type so dynamic limit
+      // changes (e.g. 2 -> 4 -> 2) and fault-locked states remain accurate.
       const recent = []
       let admitted = used, rejected = blocked
       for (let i = events.length - 1; i >= 0; i--) {
         const event = ownData(events, i)
-        const code = rejected > 0 ? 'LIMIT_REJECTED' : 'ADMITTED'
-        if (!exact(event, ['code', 'used', 'remaining', 'blocked']) || event.code !== code
-          || event.used !== admitted || event.remaining !== limit - admitted || event.blocked !== rejected) return null
-        recent[i] = { code, used: admitted, remaining: limit - admitted, blocked: rejected }
-        if (rejected > 0) rejected--
-        else admitted--
+        if (!exact(event, ['code', 'used', 'remaining', 'blocked'])) return null
+        const { code, remaining: evRem } = event
+        if ((code !== 'ADMITTED' && code !== 'LIMIT_REJECTED') || !Number.isSafeInteger(evRem) || evRem < 0) return null
+        if (event.used !== admitted || event.blocked !== rejected) return null
+        if (code === 'LIMIT_REJECTED') {
+          if (rejected < 1 || evRem !== 0) return null
+          rejected--
+        } else {
+          if (admitted < 1) return null
+          admitted--
+        }
+        recent[i] = { code, used: event.used, remaining: evRem, blocked: event.blocked }
       }
       return { hostLlmStreamAttempts: { enabled, limit, used, remaining, blocked }, hostLlmStreamEvents: recent }
     }

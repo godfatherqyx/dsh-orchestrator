@@ -5,7 +5,7 @@ labels: [enhancement]
 body:
   - type: markdown
     attributes:
-      value: This plugin is intentionally scoped to single-session model routing and cost quantification. Please explain fit.
+      value: This plugin follows docs/strategy/PROJECT-GOALS.zh.md (same budget, more independently verified deliveries). Please justify changes that add model calls, user steps, or maintenance cost.
   - type: textarea
     id: problem
     attributes:
@@ -16,6 +16,13 @@ body:
     id: proposal
     attributes:
       label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoff
+    attributes:
+      label: Baseline comparison, verification & stop/rollback (per docs/strategy/PROJECT-GOALS.zh.md)
+      description: Compare against the cheapest viable baseline (including direct run / on-demand continuation), describe independent verification, budget cap, and when to stop or roll back.
     validations:
       required: true
   - type: textarea

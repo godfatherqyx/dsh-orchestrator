@@ -88,7 +88,7 @@ function renderStatus(controller, snap, progress, ownerHostQuota = null) {
     `- Hide disallowed tools in Plan/Review: ${eff.hideDisallowedToolsInPlan ? 'on' : 'off'}`,
     `- Contract mode: ${eff.contractMode || 'off'}`,
     ownerHostQuota?.enabled
-      ? `- Host stream quota (owner): ${ownerHostQuota.used}/${ownerHostQuota.limit} used (${ownerHostQuota.remaining} remaining, ${ownerHostQuota.blocked} blocked)`
+      ? `- Host stream quota (owner): ${ownerHostQuota.used}/${ownerHostQuota.limit} used (${ownerHostQuota.remaining} remaining, ${ownerHostQuota.blocked} blocked${ownerHostQuota.remaining === 0 && ownerHostQuota.used < ownerHostQuota.limit ? ', locked' : ''})`
       : '- The host owner can view llm/stream usage in the sidebar. It is shared across sessions for the plugin lifetime and does not measure HTTP requests or costs.',
   ]
   const progressText = progressLine(progress, Boolean(s?.contract))

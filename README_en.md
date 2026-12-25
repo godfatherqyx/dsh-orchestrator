@@ -12,12 +12,12 @@
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img id="Version-1.1.1" src="https://img.shields.io/badge/Version-1.1.1-3b82f6?style=flat-square" alt="Version 1.1.1" />
+  <img id="Version-1.1.2" src="https://img.shields.io/badge/Version-1.1.2-3b82f6?style=flat-square" alt="Version 1.1.2" />
 </p>
 
 ---
 
-> **`dsh-orchestrator v1.1.1` is released.** Fixes all 5 P1 and 3 P2 findings from the v1.1.0 code review: `inline` `checkPlanGate` parity, full `stopTurnOnGuardViolation` denial coverage, end-to-end tool visibility lifecycle sync & strict init ordering, durable corrupt-lock & synchronous `persistHostQuota` writes, pre-approval Windows isolation planning (with spaces/Unicode paths) & honest frozen-args runtime verification, approval `executionMode`/`configGen` pinning, `inspectReconcile` Isolated Worker reporting, and owner-only `storageHealth` diagnostics. [Changelog](CHANGELOG.md) · [Install Guide](docs/INSTALL.md) · [Config Reference](docs/CONFIG.md)
+> **`dsh-orchestrator v1.1.2` is released.** Anchors [project goals and tradeoff rules](docs/strategy/PROJECT-GOALS.zh.md) and delivers the four [v1.1.1 review Appendix A](docs/strategy/Review-v1.1.1.zh.md) fixes: mutating tasks require current `after` evidence with honest verification summaries, strict step-1 init ordering and pre-snapshot tool visibility sync on returns to planning, single command identity from check plan through execution receipt (including simulated Windows `pwsh`-only and idempotent POSIX/Windows `pytest` isolation), and `writeFault` separation from quota `used` counts plus dynamic-limit sidebar rendering. [Changelog](CHANGELOG.md) · [Install Guide](docs/INSTALL.md) · [Config Reference](docs/CONFIG.md)
 
 ## Quick start
 
@@ -206,7 +206,8 @@ Historical rows reflect packaging time. One later RC9 reviewer-only live task wi
 
 | Plugin version | Declared DSH range | Node.js | Notes |
 |---|---|---|---|
-| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Bugfix release fixing 5 P1 & 3 P2 review findings: `inline` `checkPlanGate` enforcement, complete guard-stop denial coverage, end-to-end tool visibility sync, durable corrupt quota lock + sync writes, pre-approval Windows isolation & honest frozen-args check, approval mode/config pinning, Worker reconcile details, and non-owner `storageHealth` allow-list. |
+| `v1.1.2` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Anchors [project goals](docs/strategy/PROJECT-GOALS.zh.md) & PR tradeoff template; fixes PR 1–4: mutating tasks require valid `after` evidence with honest summaries, strict step-1 & pre-snapshot planning tool sync, single check command identity (simulated Windows `pwsh` & idempotent `pytest` isolation), quota `writeFault` vs `used` separation and dynamic-limit sidebar display. |
+| `v1.1.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Bugfix release addressing `inline` `checkPlanGate`, contract denial guard-stop routing, tool visibility sync, durable corrupt quota lock + sync writes, Windows pre-approval isolation helpers, approval mode/config pinning, Worker reconcile details, and non-owner `storageHealth` allow-list. |
 | `v1.1.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Official release. Ordinary-mode turn-scoped guard stop (`stopTurnOnGuardViolation`), read-only tool hiding (`hideDisallowedToolsInPlan`), UI contract controls & reconcile card, optional persistent host quota (`persistHostQuota`), unified 4-store health, `inline` contract mode support, and Windows test isolation. |
 | `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Separate offline candidate. Dedicated violation lock, tool and request checks, owner-only host quota. |
 | `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Local build only. Requires `remoteAccess`. The declared range does not imply testing on every host. |

@@ -121,7 +121,7 @@ export function resolveContractOwner({
 /**
  * Validate and normalize `orchestrator_contract({ action: "submit", ... })`.
  */
-export function validateContractSubmit(args, { userText = '', existingContract = null } = {}) {
+export function validateContractSubmit(args, { userText = '', existingContract = null, hasPriorWrites = false } = {}) {
   const errors = []
   const plan = typeof args?.plan === 'string' ? args.plan.trim() : ''
   if (!plan) errors.push({ field: 'plan', code: 'MISSING', message: 'plan is required and must be non-empty.' })
@@ -417,6 +417,20 @@ export function validateContractSubmit(args, { userText = '', existingContract =
     ...(Array.isArray(args?.targets) ? args.targets : []),
   ]
   const writeTargets = [...new Set(rawTargetsInput.map(normRelPath).filter(Boolean))]
+  const isMutatingTask = writeTargets.length > 0 || Boolean(hasPriorWrites) || (Number(existingContract?.workRev) > 0)
+  if (isMutatingTask) {
+    for (const it of items) {
+      if (it.verifyBy !== 'machine') continue
+      const hasPostEditCheck = (it.checks || []).some((cid) => checkMap.get(cid)?.when !== 'before')
+      if (!hasPostEditCheck) {
+        errors.push({
+          field: `items.${it.id}.checks`,
+          code: 'BEFORE_ONLY_ON_WRITE_TASK',
+          message: `Machine-verified item "${it.id}" on a mutating task only references pre-edit ("before") check(s); add at least one post-edit ("after") check verifying the final delivered state (use compareTo to retain baseline comparison), or use verifyBy: "reviewer" / "human" where appropriate.`,
+        })
+      }
+    }
+  }
   const findings = rawFindings.slice(0, MAX_CONTRACT_FINDINGS).map((f) => ({
     path: normRelPath(f?.path || ''),
     note: typeof f?.note === 'string' ? f.note.trim() : '',

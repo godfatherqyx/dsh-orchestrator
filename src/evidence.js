@@ -194,6 +194,9 @@ export class EvidenceTracker {
     this.baselineDigests = {}
     this.artifactDigests = new Map()
     this.userEditConflict = false
+    this.hasWriteTargets = false
+    this.hadWorkspaceWrite = false
+    this.observedWorkRev = 0
     this.regression = contract?.verifyCommand
       ? {
           id: '__repo_regression__',
@@ -214,6 +217,9 @@ export class EvidenceTracker {
   initFromContract(contract) {
     this.checks.clear()
     this.items.clear()
+    this.hasWriteTargets = Array.isArray(contract?.writeTargets) && contract.writeTargets.length > 0
+    this.hadWorkspaceWrite = false
+    this.observedWorkRev = Number(contract?.workRev) > 0 ? Number(contract.workRev) : 0
     for (const c of contract.checks || []) {
       this.checks.set(c.id, {
         id: c.id,
@@ -268,6 +274,7 @@ export class EvidenceTracker {
 
   recordCallStart({ sessionId, generation = 0, wave = 0, callId, checkId, workRev = 0 }) {
     if (!callId || !checkId) return false
+    if (Number(workRev) > this.observedWorkRev) this.observedWorkRev = Number(workRev)
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId}`
     if (this.seenCalls.has(callKey)) return false
     this.pendingCalls.set(callKey, { checkId, workRev })
@@ -286,6 +293,7 @@ export class EvidenceTracker {
   }
 
   recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, inputDigests = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
+    if (Number(currentWorkRev) > this.observedWorkRev) this.observedWorkRev = Number(currentWorkRev)
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
     const pending = this.pendingCalls.get(callKey)
@@ -496,6 +504,7 @@ export class EvidenceTracker {
    * `before` checks bind immutable pre-edit baseline and are NOT invalidated by normal edits.
    */
   invalidateAfterChecks(reason = 'workspace_write') {
+    this.hadWorkspaceWrite = true
     let invalidated = 0
     for (const c of this.checks.values()) {
       if (c.when === 'before') continue
@@ -549,6 +558,8 @@ export class EvidenceTracker {
       this.artifactDigests.set(k, v)
     }
     this.userEditConflict = Boolean(prevTracker.userEditConflict)
+    this.hadWorkspaceWrite = Boolean(prevTracker.hadWorkspaceWrite || (nextContract?.workRev || 0) > 0)
+    this.observedWorkRev = Math.max(this.observedWorkRev, prevTracker.observedWorkRev || 0, nextContract?.workRev || 0)
 
     const sameCheckDef = (a, b) => (
       (a?.when || 'after') === (b?.when || 'after')
@@ -572,7 +583,8 @@ export class EvidenceTracker {
       if (prevChk?.status !== EVIDENCE_STATUS.PASSED || !sameCheckDef(prevChk, nextChk)) continue
       if (nextChk.when !== 'before') {
         const verified = verifiedCheckIds instanceof Set ? verifiedCheckIds.has(cid) : verifiedDigestsMatch
-        if (prevChk.workRev !== currentWorkRev || targetsChanged || !verified || changedItemCheckIds.has(cid)) continue
+        if (targetsChanged || !verified || changedItemCheckIds.has(cid)) continue
+        if (prevChk.workRev !== currentWorkRev && !(verifiedCheckIds instanceof Set && verifiedCheckIds.has(cid))) continue
       }
       const baseId = nextChk.compareTo
       if (!baseId) {
@@ -592,7 +604,7 @@ export class EvidenceTracker {
       if (prevChk?.status !== EVIDENCE_STATUS.PASSED) continue
       if (reusable.has(cid)) {
         nextChk.status = EVIDENCE_STATUS.PASSED
-        nextChk.workRev = prevChk.workRev
+        nextChk.workRev = nextChk.when === 'before' ? prevChk.workRev : currentWorkRev
         nextChk.reason = prevChk.reason || 'verified'
         nextChk.execCategory = prevChk.execCategory || 'exit_zero'
         nextChk.envBlocked = Boolean(prevChk.envBlocked)
@@ -656,17 +668,39 @@ export class EvidenceTracker {
       && latestReview.contractRev === contractRev
       && latestReview.workRev === workRev,
     )
+    const effectiveWorkRev = typeof workRev === 'number' ? workRev : this.observedWorkRev
+    const isMutating = Boolean(this.hasWriteTargets || this.hadWorkspaceWrite || effectiveWorkRev > 0)
     const itemStates = []
     for (const it of this.items.values()) {
-      const statuses = it.checks.map((cid) => this.checks.get(cid)?.status || EVIDENCE_STATUS.MISSING)
+      const verifyBy = it.verifyBy || (it.judgment ? 'human' : 'machine')
+      const statuses = it.checks.map((cid) => {
+        const chk = this.checks.get(cid)
+        if (!chk) return EVIDENCE_STATUS.MISSING
+        if (
+          (chk.when || 'after') !== 'before'
+          && chk.status === EVIDENCE_STATUS.PASSED
+          && typeof workRev === 'number'
+          && chk.workRev !== workRev
+        ) {
+          return EVIDENCE_STATUS.STALE
+        }
+        return chk.status || EVIDENCE_STATUS.MISSING
+      })
       let agg = EVIDENCE_STATUS.PASSED
+      let missingPostEdit = false
       if (statuses.includes(EVIDENCE_STATUS.FAILED)) agg = EVIDENCE_STATUS.FAILED
       else if (statuses.includes(EVIDENCE_STATUS.STALE)) agg = EVIDENCE_STATUS.STALE
       else if (statuses.includes(EVIDENCE_STATUS.UNKNOWN)) agg = EVIDENCE_STATUS.UNKNOWN
       else if (statuses.includes(EVIDENCE_STATUS.PENDING)) agg = EVIDENCE_STATUS.PENDING
       else if (statuses.includes(EVIDENCE_STATUS.MISSING)) agg = EVIDENCE_STATUS.MISSING
       else if (!it.deliverAtSatisfied) agg = EVIDENCE_STATUS.MISSING
-      const verifyBy = it.verifyBy || (it.judgment ? 'human' : 'machine')
+      else if (verifyBy === 'machine' && isMutating) {
+        const hasAfterCheck = it.checks.some((cid) => (this.checks.get(cid)?.when || 'after') !== 'before')
+        if (!hasAfterCheck) {
+          agg = EVIDENCE_STATUS.MISSING
+          missingPostEdit = true
+        }
+      }
       if (verifyBy === 'human') {
         itemStates.push({ id: it.id, verifyBy: 'human', status: agg === EVIDENCE_STATUS.PASSED ? 'judgment_pending' : agg })
         continue
@@ -681,7 +715,12 @@ export class EvidenceTracker {
         }
         continue
       }
-      itemStates.push({ id: it.id, verifyBy: 'machine', status: agg })
+      itemStates.push({
+        id: it.id,
+        verifyBy: 'machine',
+        status: agg,
+        ...(missingPostEdit ? { reason: 'missing_post_edit_evidence' } : {}),
+      })
     }
     const verifiedCount = itemStates.filter((i) => i.status === EVIDENCE_STATUS.PASSED).length
     const reviewerPendingCount = itemStates.filter((i) => i.status === 'review_pending').length

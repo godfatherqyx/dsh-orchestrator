@@ -1,4 +1,4 @@
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -13,7 +13,13 @@ function sanitizeEvents(events) {
       && Number.isSafeInteger(e.used) && e.used >= 0
       && Number.isSafeInteger(e.blocked) && e.blocked >= 0)
     .slice(-20)
-    .map((e) => ({ code: e.code, used: e.used, blocked: e.blocked }))
+    .map((e) => {
+      const out = { code: e.code, used: e.used, blocked: e.blocked }
+      if (Number.isSafeInteger(e.remaining) && e.remaining >= 0) {
+        out.remaining = e.code === 'LIMIT_REJECTED' ? 0 : e.remaining
+      }
+      return out
+    })
 }
 
 /**
@@ -31,6 +37,8 @@ export class HostQuotaStore {
     this._writeQueue = Promise.resolve()
     this.corrupt = false
     this.corruptBackupPath = null
+    this.writeFault = false
+    this.writeFaultReason = null
     this.writeFailures = 0
     this.lastWriteError = null
   }
@@ -39,6 +47,8 @@ export class HostQuotaStore {
     return {
       corrupt: this.corrupt,
       corruptBackupPath: this.corruptBackupPath,
+      writeFault: this.writeFault,
+      writeFaultReason: this.writeFaultReason,
       writeFailures: this.writeFailures,
       lastWriteError: this.lastWriteError,
     }
@@ -47,6 +57,8 @@ export class HostQuotaStore {
   async load() {
     this.corrupt = false
     this.corruptBackupPath = null
+    this.writeFault = false
+    this.writeFaultReason = null
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw)
@@ -61,6 +73,8 @@ export class HostQuotaStore {
         return {
           corrupt: true,
           corruptBackupPath: this.corruptBackupPath,
+          writeFault: false,
+          writeFaultReason: null,
           used: 0,
           blocked: Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0,
           events: [],
@@ -74,16 +88,20 @@ export class HostQuotaStore {
       ) {
         throw new Error('Invalid host quota ledger schema')
       }
+      this.writeFault = Boolean(parsed.writeFault)
+      this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
       return {
         corrupt: false,
         corruptBackupPath: null,
+        writeFault: this.writeFault,
+        writeFaultReason: this.writeFaultReason,
         used: parsed.used,
         blocked: parsed.blocked,
         events: sanitizeEvents(parsed.events),
       }
     } catch (err) {
       if (err && err.code === 'ENOENT') {
-        return { corrupt: false, corruptBackupPath: null, used: 0, blocked: 0, events: [] }
+        return { corrupt: false, corruptBackupPath: null, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
       }
       this.corrupt = true
       this.lastWriteError = 'corrupt_quota_ledger'
@@ -106,13 +124,44 @@ export class HostQuotaStore {
         // Original corrupt file remains untouched at filePath because copyFile was used.
       }
       this.logger?.warn?.('[dsh-orchestrator] host quota ledger is corrupt; failing closed')
-      return { corrupt: true, corruptBackupPath: this.corruptBackupPath, used: 0, blocked: 0, events: [] }
+      return { corrupt: true, corruptBackupPath: this.corruptBackupPath, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
+    }
+  }
+
+  /** Synchronously inspect the on-disk ledger to confirm whether an uncommitted write left it intact. */
+  readPersistedSync() {
+    try {
+      const raw = readFileSync(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false }
+      if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION) return { ok: false }
+      if (parsed.corruptLocked === true) return { ok: true, corruptLocked: true, used: 0, blocked: Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0 }
+      if (!Number.isSafeInteger(parsed.used) || parsed.used < 0 || !Number.isSafeInteger(parsed.blocked) || parsed.blocked < 0) return { ok: false }
+      return {
+        ok: true,
+        corruptLocked: false,
+        writeFault: Boolean(parsed.writeFault),
+        used: parsed.used,
+        blocked: parsed.blocked,
+      }
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: true, missing: true, corruptLocked: false, writeFault: false, used: 0, blocked: 0 }
+      }
+      return { ok: false }
     }
   }
 
   /** Synchronously persist quota state before upstream dispatch (crash-safe). */
-  saveSync({ used, blocked, events }) {
+  saveSync({ used, blocked, events, writeFault = false, writeFaultReason = null }) {
     const safeBlocked = Number.isSafeInteger(blocked) && blocked >= 0 ? blocked : 0
+    if (writeFault) {
+      this.writeFault = true
+      this.writeFaultReason = typeof writeFaultReason === 'string' ? writeFaultReason : 'WRITE_FAILED'
+    } else if (!this.corrupt) {
+      this.writeFault = false
+      this.writeFaultReason = null
+    }
     const payload = this.corrupt
       ? JSON.stringify({
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -126,13 +175,16 @@ export class HostQuotaStore {
           used: Number.isSafeInteger(used) && used >= 0 ? used : 0,
           blocked: safeBlocked,
           events: sanitizeEvents(events),
+          ...(this.writeFault ? { writeFault: true, writeFaultReason: this.writeFaultReason } : {}),
           updatedAt: Date.now(),
         }, null, 2)
     this._atomicWriteSync(payload)
   }
 
-  scheduleSave({ used, blocked, events }) {
+  scheduleSave({ used, blocked, events, writeFault = false, writeFaultReason = null }) {
     const safeBlocked = Number.isSafeInteger(blocked) && blocked >= 0 ? blocked : 0
+    const nextFault = Boolean(writeFault || this.writeFault)
+    const nextReason = nextFault ? (typeof writeFaultReason === 'string' ? writeFaultReason : (this.writeFaultReason || 'WRITE_FAILED')) : null
     const payload = this.corrupt
       ? JSON.stringify({
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -146,6 +198,7 @@ export class HostQuotaStore {
           used: Number.isSafeInteger(used) && used >= 0 ? used : 0,
           blocked: safeBlocked,
           events: sanitizeEvents(events),
+          ...(nextFault ? { writeFault: true, writeFaultReason: nextReason } : {}),
           updatedAt: Date.now(),
         }, null, 2)
     const p = this._writeQueue.catch(() => {}).then(() => this._atomicWrite(payload))
@@ -158,11 +211,30 @@ export class HostQuotaStore {
   async resetCorruptLock() {
     this.corrupt = false
     this.corruptBackupPath = null
+    this.writeFault = false
+    this.writeFaultReason = null
     this.lastWriteError = null
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
       used: 0,
       blocked: 0,
+      events: [],
+      updatedAt: Date.now(),
+    }, null, 2)
+    await this._atomicWrite(payload)
+  }
+
+  /** Explicitly clear a persisted write-fault lock while preserving recorded usage. */
+  async clearWriteFault() {
+    const current = this.readPersistedSync()
+    if (!current.ok || current.corruptLocked) throw new Error('Cannot clear write fault while ledger is corrupt or unreadable')
+    this.writeFault = false
+    this.writeFaultReason = null
+    this.lastWriteError = null
+    const payload = JSON.stringify({
+      schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
+      used: current.used,
+      blocked: current.blocked,
       events: [],
       updatedAt: Date.now(),
     }, null, 2)
@@ -176,12 +248,17 @@ export class HostQuotaStore {
   _atomicWriteSync(payload) {
     const dir = dirname(this.filePath)
     const tmpPath = `${this.filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    let renamed = false
     try {
       mkdirSync(dir, { recursive: true })
       writeFileSync(tmpPath, payload, 'utf8')
+      renamed = true
       renameSync(tmpPath, this.filePath)
     } catch (err) {
       try { unlinkSync(tmpPath) } catch { /* ignore */ }
+      if (!renamed && err && typeof err === 'object') {
+        try { err.quotaUncommitted = true } catch { /* ignore */ }
+      }
       this.writeFailures += 1
       this.lastWriteError = err instanceof Error ? err.message : String(err)
       this.logger?.warn?.('[dsh-orchestrator] failed to persist host quota ledger')

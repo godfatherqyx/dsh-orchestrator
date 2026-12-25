@@ -835,18 +835,26 @@ export function planIsolatedCheckCommand(command, {
       return { planned: false, command, runner: 'pytest', kind: null, reason: 'already_isolated' }
     }
     const envPrefixes = []
+    const cliFlags = []
+    const pytestCache = join(isoRoot, 'pytest_cache')
+    const pytestTmp = join(isoRoot, 'pytest_tmp')
     if (!requested?.cache) {
-      const pytestCache = join(isoRoot, 'pytest_cache')
-      if (POSIX_SAFE_PATH_RE.test(pytestCache) && !seg.includes('cache_dir')) {
-        envPrefixes.push(`PYTEST_ADDOPTS=${shellQuote(`-o cache_dir=${pytestCache}`)}`)
+      if (!seg.includes('PYTHONPYCACHEPREFIX=')) {
+        envPrefixes.push(`PYTHONPYCACHEPREFIX=${shellQuote(join(isoRoot, 'pycache'))}`)
       }
-      envPrefixes.push(`PYTHONPYCACHEPREFIX=${shellQuote(join(isoRoot, 'pycache'))}`)
+      if (!seg.includes('cache_dir')) {
+        cliFlags.push(`-o ${shellQuote(`cache_dir=${pytestCache}`)}`)
+      }
+      if (!/--basetemp(?:=|\s|$)/.test(seg)) {
+        cliFlags.push(`--basetemp=${shellQuote(pytestTmp)}`)
+      }
     }
     const rw = rewriteRunnerCommandForIsolation(seg, { workdir, isoRoot, requested, platform })
-    if (!requested?.coverage && /(?:^|\s)--cov(?:=|\s|$)/.test(`${seg} ${scriptBody}`)) {
+    if (!requested?.coverage && !seg.includes('COVERAGE_FILE=') && /(?:^|\s)--cov(?:=|\s|$)/.test(`${seg} ${scriptBody}`)) {
       envPrefixes.push(`COVERAGE_FILE=${shellQuote(join(isoRoot, 'coverage', '.coverage'))}`)
     }
-    const nextCmd = envPrefixes.length > 0 ? `${envPrefixes.join(' ')} ${rw.command}` : rw.command
+    const body = cliFlags.length > 0 ? `${rw.command} ${cliFlags.join(' ')}` : rw.command
+    const nextCmd = envPrefixes.length > 0 ? `${envPrefixes.join(' ')} ${body}` : body
     if (nextCmd !== command) {
       return {
         planned: true,
@@ -1003,7 +1011,7 @@ export class ArtifactIsolationManager {
     const safeSlug = key.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40) || 'session'
     const root = mkdtempSync(join(this.baseDir, `${safeSlug}-`))
     const st = privateDirectory(root)
-    for (const sub of ['coverage', 'pycache', 'pytest_cache', 'mypy_cache', 'ruff_cache', 'hypothesis', 'jest_cache', 'c8_tmp', 'nyc_output', 'htmlcov', 'eslintcache']) {
+    for (const sub of ['coverage', 'pycache', 'pytest_cache', 'pytest_tmp', 'mypy_cache', 'ruff_cache', 'hypothesis', 'jest_cache', 'c8_tmp', 'nyc_output', 'htmlcov', 'eslintcache']) {
       mkdirSync(join(root, sub), { mode: 0o700 })
     }
     privateDirectory(this.baseDir, this.baseIdentity)

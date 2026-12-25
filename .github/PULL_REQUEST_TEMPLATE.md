@@ -1,13 +1,21 @@
 ## Summary
 
-<!-- What changed and why. Keep within the plugin's single-session model-routing scope. -->
+<!-- What changed and why. Follow docs/strategy/PROJECT-GOALS.zh.md. -->
+
+## Tradeoff check (required for changes adding model calls, user steps, or maintenance cost)
+
+See [docs/strategy/PROJECT-GOALS.zh.md](docs/strategy/PROJECT-GOALS.zh.md). Reproducible correctness, permission, quota, or irreversible-side-effect fixes may mark this as N/A and link the regression test.
+
+- **Target task class & recurring failure/waste:**
+- **Cheapest viable baseline comparison (incl. direct run / on-demand continuation):**
+- **Independent verification, budget cap, and stop/rollback condition:**
 
 ## Verification
 
 ```sh
-node --check index.js client.js src/*.js scripts/*.mjs
-node scripts/check-docs.mjs
-node --test tests/*.mjs
+npm run check
+npm test
+npm run smoke
 ```
 
 - [ ] All three commands pass locally
