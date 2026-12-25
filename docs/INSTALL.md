@@ -1,49 +1,47 @@
-# DSH-Orchestrator v1.1.0 安装与启用指南 · Installation Guide
+# 安装与启用 · Installation
 
-## 环境要求 · Requirements
+[简体中文](#简体中文) · [English](#english)
 
-- **Node.js**：`>=22`
-- **DeepSeek Harness (DSH)**：`>=0.2.2-rc.2 <0.4.0-0`（需启用宿主 `remoteAccess` 服务）
-- **同级依赖**：`@deepseek-ai/cordis`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-typert-protocol`、`@deepseek-ai/schemastery`；可选依赖 `@deepseek-ai/dsh-llm`（仅在严格 `createOnlyTarget` 专用模式下必需，且须与 Agent 循环共用同一模块实例）。
+## 简体中文
 
-## 安装与加载 · Install & Load
+### 1. 确认来源与环境
 
-1. 从仓库克隆或下载 GitHub Release 的 `dsh-orchestrator-1.1.0.tgz`（核对随附 `SHA-256`）。
-2. 在 DSH 配置中加载插件包（包根目录包含 `package.json` 和 `cordis.patch.yml`）。插件默认处于关闭状态（`defaultEnabled: false`、`contractMode: 'off'`），不会在未配置路由时自动接管会话。
-3. 若从源码运行，执行以下检查确认构建完整：
+- 到 **[godfatherqyx/dsh-orchestrator 发布页](https://github.com/godfatherqyx/dsh-orchestrator/releases)** 选择版本，下载 **Source code (zip)** 并解压。不要仅凭包名从 npm 安装。发布标签和 `main` 可能有不同的修复，即使包内版本号相同。遇到问题请提供标签或提交号。
+- 需要 Node.js `>=22`、DSH `>=0.2.2-rc.2 <0.4.0-0` 以及宿主的 `remoteAccess` 服务。版本范围是包的声明，不代表每个版本均已实测。[同级依赖与兼容性](LIMITATIONS.md#compatibility)
+- 先在 DSH 中配置可用的模型。安装插件不提供模型或额度。若从旧版升级，先[核对未决动作并备份](UPGRADE.md)，不要让两个版本同时使用同一份存储。
 
-```sh
-npm run build:client && npm run check && npm test
-```
+### 2. 加载本地插件
 
-## 快速启用 · Quick Start
+1. 在目标 DSH 配置档中打开 **插件 → 添加插件**，选择解压后同时包含 `package.json` 和 `cordis.patch.yml` 的项目根目录，不要选择 `src` 子目录。发布源码已包含 `client.js`，常规安装不需要手动构建。
+2. 核对插件名、来源目录、版本和启用状态。若 DSH 提示需要重载，按提示操作。安装影响该配置档；**插件已加载**和**当前会话已开启编排**是两件事。
+3. 打开新会话，在对话框输入 `/orchestrator help`。能看到帮助后，按[快速上手](../README.md#快速上手)选择模型，用 `/orchestrator status` 核对。默认情况下，新会话编排和契约都关闭。
 
-### 方式一：UI 操作（推荐）
+### 3. 排查常见问题
 
-1. 打开新会话，点击输入框左下角 **Orchestrator** 胶囊或控制中心，选择 **Planner** 与 **Executor** 模型及思考强度。
-2. 开启编排开关；按需在「安全护栏」或右侧 **Orchestrator** 侧边栏切换：
-   - **契约模式（`contractMode`）**：`off` / `record` / `on`（支持 `auto` 与 `inline`）。
-   - **越界即中止本轮（`stopTurnOnGuardViolation`）**：守卫拦截越界调用后立即中止当前回合，下一条用户消息自动恢复。
-   - **规划/终审阶段隐藏禁用工具（`hideDisallowedToolsInPlan`）**：在只读阶段对模型隐藏写入类工具与 CUA 工具（开启 `blockShellInPlan` 时一并隐藏 Shell）。
+- **命令不可用**：检查当前配置档、插件是否已启用、宿主服务和版本。不要为消除警告强制绕过版本检查。
+- **命令可用但未交接**：用 `/orchestrator models` 检查模型，再核对两条路由和本会话开关。只想改当前会话时，不必修改全局设置。
+- **没有任务进度卡**：普通交接并不要求契约。先读[任务进度](TASK-PROGRESS.zh.md)，不要为刷新显示而重发任务。
 
-### 方式二：斜杠命令
+专用严格模式不是普通安装步骤。请先阅读[宿主参数](CONFIG.md#host-only-config-fields)和[严格模式限制](LIMITATIONS.md#strict-file-acceptance)。从源码开发或验证请看[贡献指南](../CONTRIBUTING.md)。
 
-```text
-/orchestrator pair <planner> <executor>
-/orchestrator mode auto
-/orchestrator approve on
-/orchestrator contract on
-/orchestrator guard-stop on
-/orchestrator hide-plan-tools on
-/orchestrator status
-```
+## English
 
-## 存储与隔离 · Storage & Isolation
+### 1. Check the source and requirements
 
-- 默认存储目录为 `$DSH_HOME/storages/dsh-orchestrator`（可通过宿主参数 `storageDir` 覆盖）。
-- 包含 4 个独立存储：`state.json`、`telemetry.json`（含 JSONL WAL）、`observations/<sessionId>.jsonl`、`contracts/<sessionId>.json`；当启用 `persistHostQuota: true` 与 `maxHostModelAttempts` 时，额外写入 `host-quota.json`。
-- 写入失败或账本损坏会在控制中心顶部显示存储健康告警；损坏文件自动备份为 `.corrupt-<timestamp>` 并拒绝覆盖。
+- Choose a version from **[godfatherqyx/dsh-orchestrator releases](https://github.com/godfatherqyx/dsh-orchestrator/releases)**. Download **Source code (zip)** and extract it. Do not install by npm name alone. A release tag and `main` can differ even when the package version is identical. Include the tag or commit in bug reports.
+- The package declares Node.js `>=22` and DSH `>=0.2.2-rc.2 <0.4.0-0`. The host must provide `remoteAccess`. The declared range is not a list of tested versions. [Peer dependencies and compatibility](LIMITATIONS.md#compatibility)
+- Configure model access in DSH first. The plugin does not supply models or credits. If upgrading, [reconcile pending actions and take a backup](UPGRADE.md#english) before switching. Never run two versions against the same storage.
 
-## 专用严格模式 · Optional Strict Host Mode
+### 2. Load the local plugin
 
-如需单任务排他文件创建隔离，在专用空白宿主中同时配置宿主级参数 `maxHostModelAttempts`、`createOnlyTarget` 与可选 `persistHostQuota: true`。[详见配置参考](CONFIG.md#host-only-config-fields)与[严格边界说明](LIMITATIONS.md#strict-file-acceptance)。
+1. In the intended DSH profile, open **Plugins → Add plugin**. Select the extracted project root containing both `package.json` and `cordis.patch.yml`, not the `src` directory. Release sources include `client.js`; no manual build is needed for ordinary installation.
+2. Check the plugin name, source directory, version and enabled state. Follow any reload instructions from DSH. Installation affects the profile. **Loading the plugin** and **enabling orchestration for a session** are separate steps.
+3. Open a new conversation and enter `/orchestrator help` in chat. Once help appears, follow the [quick start](../README_en.md#quick-start) to select models and verify with `/orchestrator status`. Both orchestration in new sessions and contracts default to off.
+
+### 3. Troubleshoot
+
+- **Command missing:** Check the active profile, plugin state, host services and versions. Do not bypass compatibility checks to silence warnings.
+- **Commands work but no handoff:** Run `/orchestrator models` and check both routes and the session toggle. Session changes do not require changing global settings.
+- **No progress card:** Ordinary handoffs do not require a contract. Read [Task Progress](TASK-PROGRESS.en.md) before taking action. Do not resubmit just to refresh the display.
+
+Dedicated strict mode is not part of ordinary installation. Read the [host settings](CONFIG.md#host-only-config-fields) and [strict-mode limitations](LIMITATIONS.md#strict-file-acceptance) first. For source builds and verification, see [Contributing](../CONTRIBUTING.md).

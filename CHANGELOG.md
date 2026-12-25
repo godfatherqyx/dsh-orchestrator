@@ -4,7 +4,7 @@ All notable changes to DSH-Orchestrator are documented here. Versions follow sem
 
 ## 1.1.2 (2026-12-25)
 
-铆定[项目目标与取舍原则](docs/strategy/PROJECT-GOALS.zh.md)（并随仓库保留 [v1.1.1 评审](docs/strategy/Review-v1.1.1.zh.md) 与 [repro-v111.mjs](docs/strategy/repro-v111.mjs)），落实附录 A 四组确定性修复与 CI 回归测试：
+根据[项目目标与取舍原则](docs/strategy/PROJECT-GOALS.zh.md)，落实 [v1.1.1 评审](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/Review-v1.1.1.zh.md)附录 A 的四组修复与 CI 回归测试（[原复现脚本](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/repro-v111.mjs)）：
 
 - **PR 1 · 结案证据与诚实摘要**：`validateContractSubmit` 统一拦截变更任务仅引用 `before` 基线检查的提交（显式与紧凑模式）；`EvidenceTracker.summarize()` 在结算时强制校验 `workRev` 并在变更任务缺失 `after` 检查时返回 `missing`；`decision.js` 与 `status-summary.js` 不再无条件宣称 `all_requirements_verified` / `and regression`，未配置回归时如实标明。
 - **PR 2 · 角色与工具快照同步**：`attachAgent` 将 `strict` 传入 `onAgentCreated(agent, { strict })`，在身份登记后、首次工具同步前标记严格代理（修复 `strict + hideDisallowedToolsInPlan: true` 首步 `ORCHESTRATOR_UNCONFIRMED_SURFACE`）；`onAgentCreated`、`onInboxClaimed`、`step/end` 检查点、`_finalizeTurn` 及 `contract-runtime` 返回规划路径均在 `pre-step` 快照捕获前同步 `tools.restrict`。
@@ -13,7 +13,7 @@ All notable changes to DSH-Orchestrator are documented here. Versions follow sem
 - **治理与门禁**：更新 `CONTRIBUTING.md`、`.github/PULL_REQUEST_TEMPLATE.md`、`.github/ISSUE_TEMPLATE/feature_request.yml` 接入项目目标与三项 PR 取舍问题，由 `scripts/check-docs.mjs` 强制校验。
 - **验证边界**：Windows `pwsh`-only 路径为模拟 `win32` 测试验证，尚未进行 Windows 实机端到端验证。
 
-Anchors [project goals and tradeoff rules](docs/strategy/PROJECT-GOALS.zh.md) (alongside [Review-v1.1.1.zh.md](docs/strategy/Review-v1.1.1.zh.md) and [repro-v111.mjs](docs/strategy/repro-v111.mjs)) and ships the four Appendix A deterministic fixes with CI regression tests:
+Documents the [project goals and tradeoffs](docs/strategy/PROJECT-GOALS.zh.md) and ships the four fixes from Appendix A of the [v1.1.1 review](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/Review-v1.1.1.zh.md) with CI regression tests ([original reproducer](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/repro-v111.mjs)):
 
 - **PR 1 · Settlement evidence & honest summaries**: `validateContractSubmit` rejects mutating tasks whose machine-verified items only reference `before` checks across both explicit and compact inputs; `EvidenceTracker.summarize()` enforces `workRev` and returns `missing` when a mutating task lacks an `after` check; `decision.js` and `status-summary.js` replace unconditional `all_requirements_verified` / `and regression` wording with evidence-scoped summaries.
 - **PR 2 · Atomic role & tool snapshot sync**: `attachAgent` passes `{ strict }` into `onAgentCreated` so strict agents are marked after live registration and before initial tool sync (fixing `ORCHESTRATOR_UNCONFIRMED_SURFACE` on step 1 when `hideDisallowedToolsInPlan: true`); returns to `planning` in `onInboxClaimed`, scheduled checkpoints, `_finalizeTurn`, and `contract-runtime` sync `tools.restrict` immediately before the next step snapshot is captured.
@@ -98,11 +98,11 @@ Based on `6655a04`. The separately archived local `1.0.0` has higher SemVer prec
 
 Latest PM offline unit run: `282/282` (`161 + 121`). The earlier 39 checks and green9 synthetic component checks passed previously. Final package checks are separate and pending PM verification. None establishes real-host behavior. Real DSH with a zero-network in-process mock adapter, live testing and publication require separate new approvals.
 
-## 1.0.0 (本地构建，未发布 / Local build, unpublished)
+## Historical 1.0.0 local build (未发布 / unpublished)
 
-- 沿用 RC9 程序，仅更新版本与文档。1.0.0 未安装、未经实机验证。新增[从 0.9.0 或 0.9.1 升级、核验与恢复](docs/UPGRADE-1.0.0.zh.md)说明。两个[宿主限制](docs/CONFIG.md#host-only-config-fields)默认均关闭。
+- 沿用 RC9 程序，仅更新版本与文档。此构建未安装、未经实机验证。新增[从 0.9.0 或 0.9.1 升级、核验与恢复](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/UPGRADE-1.0.0.zh.md)说明。两个[宿主限制](docs/CONFIG.md#host-only-config-fields)默认均关闭。
 - **历史记录补充：** RC9 封存后在 DSH `0.3.0-rc.4` 上完成一次仅评审、无命令的文件任务，显示 `3/3` 已完成。越界工具虽被拒绝，整轮却未按约停止。该次例外不代表合规或修复。见[已知限制](docs/LIMITATIONS.md#strict-file-acceptance)。
-- Same runtime as RC9; only the version and documentation changed. 1.0.0 has not been installed or live-tested. See [upgrade, verification and recovery from 0.9.0 or 0.9.1](docs/UPGRADE-1.0.0.en.md). Both [host controls](docs/CONFIG.md#host-only-config-fields) default to off.
+- Same runtime as RC9; only the version and documentation changed. This build was not installed or live-tested. See [upgrade, verification and recovery from 0.9.0 or 0.9.1](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/UPGRADE-1.0.0.en.md). Both [host controls](docs/CONFIG.md#host-only-config-fields) default to off.
 - **Update to the historical record:** After packaging, RC9 completed one reviewer-only file task without commands on DSH `0.3.0-rc.4` (`3/3`). A prohibited tool was denied but the turn did not stop as required. The one-time exception establishes neither compliance nor a fix. See [known limitations](docs/LIMITATIONS.md#strict-file-acceptance).
 
 ## 1.0.0-rc.9 (未发布，仅供离线审阅 / Unreleased, offline review only)
@@ -124,9 +124,9 @@ Latest PM offline unit run: `282/282` (`161 + 121`). The earlier 39 checks and g
 In one live handoff, the model switched automatically and the file met requirements, but final review was skipped and progress was lost in the same turn. Do not roll back to RC7.
 
 - **请勿安装。** 退回的文件须实改并重新终审；批准后、结算前发现文件变动，撤销批准并暂停。错写可能先落盘再冻结上报，不自动回滚，也不是沙箱隔离。
-- 冷启动归档时，临时选模不授予写权限。旧方案失效且排队的新方案被拒时，模型切回规划者。真实文件测试须另获授权。[使用与回退](docs/UPGRADE-1.0.0.zh.md)。
+- 冷启动归档时，临时选模不授予写权限。旧方案失效且排队的新方案被拒时，模型切回规划者。真实文件测试须另获授权。[使用与回退](docs/UPGRADE.md)。
 - **Do not install.** A returned file needs a substantive correction and fresh final review. A change detected between approval and settlement revokes approval and pauses the task. Out-of-scope writes may reach disk before the task is frozen and escalated. There is no automatic rollback or filesystem sandbox.
-- During cold-start archiving, temporary model selection does not grant write access. If the first proposal becomes stale and the queued proposal is refused, routing returns to the Planner. Live file tests require fresh authorization. [Usage and rollback](docs/UPGRADE-1.0.0.en.md).
+- During cold-start archiving, temporary model selection does not grant write access. If the first proposal becomes stale and the queued proposal is refused, routing returns to the Planner. Live file tests require fresh authorization. [Usage and rollback](docs/UPGRADE.md#english).
 
 ## 1.0.0-rc.6 (unreleased, historical candidate)
 
@@ -151,7 +151,7 @@ Later live testing covered one text-only scenario on the original candidate. Kno
 - Only the host owner can change global settings or model pricing. Session access alone does not authorize either write. Contract mode still defaults to `off`.
 - Add a bilingual permission message. Use consistent Chinese step and Shell labels and a neutral example model ID.
 - Keep the S1 test child's environment minimal. Only propagate `ELECTRON_RUN_AS_NODE=1` when the parent is Electron in Node mode. Refuse to launch a detected Electron executable without that flag. RC4 passed 540/540 tests on each of standalone Node 22 and Electron's Node 24; these checks do not establish host compatibility.
-- Review [permissions, peer warnings and rollback risks](docs/UPGRADE-1.0.0.en.md) · [权限、依赖提示与回退风险](docs/UPGRADE-1.0.0.zh.md). Do not expose a 0.9.1 rollback to untrusted remote users. Real-model workflows, multi-account Gateway, Windows/Linux hosts and long-running stability remain unverified.
+- Review [permissions, peer warnings and rollback risks](docs/UPGRADE.md#english) · [权限、依赖提示与回退风险](docs/UPGRADE.md). Do not expose a 0.9.1 rollback to untrusted remote users. Real-model workflows, multi-account Gateway, Windows/Linux hosts and long-running stability remain unverified.
 
 ## 1.0.0-rc.3 (unreleased, independent QA: conditional GO for pre-release checks only)
 
@@ -165,7 +165,7 @@ Later live testing covered one text-only scenario on the original candidate. Kno
 
 - Recheck session access at queued work and asynchronous response boundaries. Suppress restricted details and late telemetry. A confirmed save is distinct from an unknown outcome.
 - Localize task stages, rework and mode notices. Verify previous results before resending interrupted work; inspect deliverables after completion.
-- Rehearse [upgrade and rollback from 0.9.1](docs/UPGRADE-1.0.0.en.md) · [升级与回退](docs/UPGRADE-1.0.0.zh.md). No change to default contract mode.
+- Rehearse [upgrade and rollback from 0.9.1](docs/UPGRADE.md#english) · [升级与回退](docs/UPGRADE.md). No change to default contract mode.
 
 ## 1.0.0-rc.1 (internal review baseline, not released)
 
@@ -179,7 +179,7 @@ Later live testing covered one text-only scenario on the original candidate. Kno
 - **Foreground checks**: Plan eligible single `npm test` Jest coverage checks before binding. Protect pre-existing reports, preserve coverage thresholds, and distinguish refused dispatch from a test failure. A blank check is not permission to execute a later command.
 - **Command permission**: Stop if a supported Jest plan requires flags the user explicitly forbade. A refused or expired plan does not authorize falling back to the original command or another shell invocation in that task.
 - **Known limitation**: After scope-only approval, late binding of `npm test` with explicit coverage and cache directories is not supported by the Jest planner. A refusal means no test ran. See [how to re-plan](docs/LIMITATIONS.md#contract-mode-contractmode).
-- **Delivery**: Check artifact type, freshness, coverage evidence and unexpected files including Git-ignored output. A successful process cannot by itself verify the task. See the [scope and rollback notes](docs/UPGRADE-0.9.1.zh.md). The default remains `off`.
+- **Delivery**: Check artifact type, freshness, coverage evidence and unexpected files including Git-ignored output. A successful process cannot by itself verify the task. See the [scope and rollback notes](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/UPGRADE-0.9.1.zh.md). The default remains `off`.
 
 - **Controlled escalation & slim contract protocol**: Added `action: "escalate"` with pre-OOB/in-flight/active-writer guards and conservative revision carry-over (`carryOverOnRevision`); slimmed `orchestrator_contract` via role-scoped `tools.include`, controller-bound identity/revision checks, and compact `submit` (`plan / targets / verify / replanIf`).
 - **Verification split & ledger hardening**: Split verification into `machine / reviewer / human` (`verifyBy`), fixed O8/O10 spin/late-check edge cases, rejected unreferenced `after` checks while enforcing `unverifiedAfterChecks` in `decide()` Priority 8, bound input digests per check, and blocked `escalate` on unresolved `TOOL_OUTCOME_UNKNOWN` or `background_running` side effects.

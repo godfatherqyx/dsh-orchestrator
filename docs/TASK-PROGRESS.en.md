@@ -27,13 +27,13 @@ The examples below describe different possible tasks, not a required sequence.
 | `Environment blocked` or `Check failed` | Check prerequisites or the failed check before deciding what to do. |
 | `Paused` or `Abandoned` | Check why work paused, or decide whether the abandoned task is still needed. |
 
-RC10's strict dispatch lock is separate from a successful ledger save. Preview `/orchestrator contract reconcile` without options and compare the task, generation, revisions and actual files. Only a matching, committed contract confirms `paused` / `guard_violation`. Do not reuse stale counts after evidence loss, a failed save or a reload. Cancellation does not undo work already started.
+The strict-mode dispatch lock is separate from a successful ledger save. Preview `/orchestrator contract reconcile` without options and compare the task, generation, revisions and actual files. Only a matching, committed contract confirms `paused` / `guard_violation`. Do not reuse stale counts after evidence loss, a failed save or a reload. Cancellation does not undo work already started.
 
 ## Host quota is not task progress
 
-Where sidebar access is authorized, the host owner can open **Host llm/stream attempt limit** in the session sidebar and expand **Counting rules and recent events**. All sessions share the limit for this plugin lifetime. `/orchestrator status` points there without printing host totals. A missing card can mean revoked access or a stale response, not zero usage. `Unlimited` only means this plugin cap is disabled; numeric fields are `null`.
+The host owner can open **Host llm/stream attempt limit** in the sidebar and expand **Counting rules and recent events**. With a limit enabled and owner identity verified, `/orchestrator status` can also show totals. Sessions share the limit, and `persistHostQuota` can preserve counts across restarts. A missing card does not mean zero usage. `Unlimited` only means this plugin cap is disabled.
 
-For example, `Used 2 of 2 · Remaining 0 · Blocked 0` means **exhausted, but no over-limit refusal yet**. Only an actual quota refusal increases `blocked`. Never send a probe. Earlier strict refusals do not count. Retries, auxiliary calls and child streams reaching the quota gate are subject to it. Admissions reserve slots before dispatch; failures do not refund them. The last 20 sanitized in-memory events are not an audit log. Counts are not steps, adapter dispatches, HTTP requests or costs. [Fields and permissions](CONFIG.md#reading-the-host-limit)
+`Used 2 of 2 · Remaining 0 · Blocked 0` means **exhausted, but no refusal yet**. A storage fault can also set remaining capacity to zero and increase `blocked` when dispatch is refused. Never send a probe. The last 20 sanitized events are not an audit log. Counts are not steps, HTTP requests or costs. [Fields and permissions](CONFIG.md#reading-the-host-limit)
 
 ## Why 4/5 after final approval?
 
@@ -44,7 +44,7 @@ The mixed RC8 case had four review items (`reviewer`) and one human confirmation
 
 Displaying this progress requires a successful save in the same turn and a valid cached record. Recovery is not guaranteed after a reload, a change of turn or loss of evidence. If the outcome is unknown, check the original conversation and deliverables. Do not resend.
 
-By contrast, in one RC9 reviewer-only task without commands, both the card and status command showed `3/3` completed. Review and settlement matched the same revision with no pending action. This does not establish [turn-stop compliance](LIMITATIONS.md#strict-file-acceptance) and is not a live result for `1.0.0` or RC10.
+If all items require reviewer approval only, verify that review and settlement match the same revision with no pending action. A full count alone does not establish [strict-mode compliance](LIMITATIONS.md#strict-file-acceptance).
 
 ## Missing status or uncertain changes
 

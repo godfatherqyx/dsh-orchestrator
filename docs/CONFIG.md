@@ -4,7 +4,7 @@
 
 ## Policy fields
 
-Keys marked `yes` in **Session override** can be overridden per session: the composer pill exposes common session controls (`executionMode`, `finalReview`, `enforceReadOnlyInPlan`, plus routes and `enabled`/`directExecutor`), while other overridable keys (including `contractMode`, `sessionBudgetUsd`, `compactBeforePlannerTokens`, `failoverConsecutiveErrors`, `reviewEverySteps`, `requireUserApproval`, etc.) are configured via `/orchestrator ...` slash commands and/or `updateSession` RPC. `defaultEnabled` is global-only (`Session override: no`). The "Global default" column is used when no session override exists.
+Keys marked `yes` in **Session override** can be changed per session. The composer exposes common controls, including routes, execution mode and contracts. Additional settings are available through [chat commands](DETAIL.md#commands) or the `updateSession` RPC. `defaultEnabled` is global-only. Global defaults apply where a session has no override.
 
 | Key | Global default | Range / values | Session override | Meaning |
 |---|---|---|---|---|
@@ -38,7 +38,7 @@ These fields come from host configuration, not persisted policies or session ove
 | `reviewerProvider`, `reviewerModel`, `reviewerReasoningEffort` | Optional fallback Reviewer route for Final Review (defaults to Planner when unset). |
 | `overridePersisted` | When true, host config overrides persisted global settings at startup. |
 | `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |
-| `maxHostModelAttempts` | Optional positive safe integer. Caps `llm/stream` admissions across all sessions on this Cordis host for one plugin lifetime. Omit for no plugin cap. Does not enable strict mode or cap other hosts. |
+| `maxHostModelAttempts` | Optional positive safe integer. Caps `llm/stream` admissions across all sessions on this Cordis host. Omit for no plugin cap. By default the count lasts one plugin lifetime; see `persistHostQuota`. Does not enable strict mode or cap other hosts. |
 | `persistHostQuota` | Optional boolean (default `false`). When enabled alongside `maxHostModelAttempts`, persists `used`/`blocked`/recent events to `<storageDir>/host-quota.json` across restarts and fails closed if the ledger file is corrupted. |
 | `createOnlyTarget` | Optional fixed canonical local absolute file path. Enables dedicated strict mode; omit for ordinary tool policy. Only native `write` may create this one target with `createIfAbsent`. Use the exact absolute path, or the bare basename only from its parent directory. No overwrite, edit, delete, move, patch, shell, remote tools or aliases. |
 
@@ -56,10 +56,12 @@ The existing `getState(sessionId)` and global `getState()` RPC replies can inclu
 
 | Field | Interpretation |
 |---|---|
-| `hostLlmStreamAttempts` | `enabled`, `limit`, `used`, `remaining`, `blocked`. When disabled, `enabled: false` and all four numbers are `null`. When enabled, `remaining = limit - used`. `blocked` counts actual over-limit refusals (`ORCHESTRATOR_REQUEST_LIMIT`), not exhaustion or other denials. |
-| `hostLlmStreamEvents` | Up to 20 sanitized in-memory entries, oldest first, each with `code` (`ADMITTED` or `LIMIT_REJECTED`), `used`, `remaining`, `blocked`. Empty when disabled. Not an audit log. |
+| `hostLlmStreamAttempts` | `enabled`, `limit`, `used`, `remaining`, `blocked`. When disabled, `enabled: false` and all four numbers are `null`. Normally `remaining = max(0, limit - used)`. A corrupt ledger or write-fault lock also sets it to zero. `blocked` counts refusals at this gate, including storage faults, not exhaustion alone. |
+| `hostLlmStreamEvents` | Up to 20 sanitized entries, oldest first, each with `code` (`ADMITTED` or `LIMIT_REJECTED`), `used`, `remaining`, `blocked`. Entries can reflect earlier limits. Empty when disabled. Not an audit log. |
 
-Strict stream validation runs first. Each attempt admitted at the quota gate reserves a slot synchronously before downstream dispatch, including retries, auxiliary and child streams **if they reach that gate**. Failures do not refund slots. Earlier refusals increment neither `used` nor `blocked`. These are not adapter calls, HTTP requests, billed attempts, steps or costs. Unloading removes the cap and events; reloading resets the counter. Never reload to clear a stop or replenish quota. See [sidebar examples](TASK-PROGRESS.en.md).
+Strict stream validation runs first. Earlier refusals increment neither `used` nor `blocked`. Retries, auxiliary and child streams count **if admitted at this gate**. A failed quota save before dispatch rolls back the proposed `used` increment and blocks admission. An upstream failure after admission does not refund the slot. Counts are not adapter calls, HTTP requests, billed attempts, steps or costs.
+
+The host owner can see a summary in `/orchestrator status` when identity is verified and the limit is enabled. With `persistHostQuota: true`, counters and recent events can survive reloads via `host-quota.json`. Do not restart to clear a stop or replenish quota. See [sidebar examples](TASK-PROGRESS.en.md).
 
 **Contract checks.** With no supported shell (including create-only mode), or when `self` stays in Planning with `blockShellInPlan` enabled, reject infeasible checks, including plans awaiting binding and `verifyCommand`. Do not drop or weaken checks. Withdraw undispatched work and preserve earlier pending actions for reconciliation.
 

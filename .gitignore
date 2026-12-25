@@ -5,3 +5,21 @@ node_modules/
 .env.*
 coverage/
 tmp/
+
+# Local review prompts and working notes are not project documentation.
+/docs/local/
+/docs/strategy/REVIEW-PROMPT.*.md
+
+# Retired material is still available in the v1.1.2 tag.
+/docs/BENCHMARK-DESIGN.md
+/docs/BENCHMARK-REQUIREMENTS.md
+/docs/BENCHMARK-REQUIREMENTS.en.md
+/docs/UPGRADE-0.9.1.zh.md
+/docs/UPGRADE-1.0.0.*.md
+/docs/strategy/Review-v1.1.1.zh.md
+/docs/strategy/repro-v111.mjs
+/docs/control-center.png
+/docs/impact-analytics.png
+/docs/models-pricing.png
+/docs/sessions-timeline.png
+/docs/social-preview.png

@@ -4,7 +4,7 @@
 
 ## Tradeoff check (required for changes adding model calls, user steps, or maintenance cost)
 
-See [docs/strategy/PROJECT-GOALS.zh.md](docs/strategy/PROJECT-GOALS.zh.md). Reproducible correctness, permission, quota, or irreversible-side-effect fixes may mark this as N/A and link the regression test.
+See [project goals](https://github.com/godfatherqyx/dsh-orchestrator/blob/main/docs/strategy/PROJECT-GOALS.zh.md). Reproducible correctness, permission, quota, or irreversible-side-effect fixes may mark this as N/A and link the regression test.
 
 - **Target task class & recurring failure/waste:**
 - **Cheapest viable baseline comparison (incl. direct run / on-demand continuation):**

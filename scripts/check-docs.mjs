@@ -5,9 +5,9 @@
  *   1. Every policy & host key in src/config-fields.js appears in docs/CONFIG.md,
  *      index.js derives static Config via buildSchemasteryShape, and the 20,000
  *      compact floor is documented.
- *   2. Required docs exist and are included in package.json `files`.
- *   3. All 12 REMOTE_METHODS exist in index.js and core slash subcommands
- *      (`mode`, `stop-worker`, `usage`, `handback`, `reset`) are documented.
+ *   2. Public guides and their local links are included in package.json `files`.
+ *   3. All 12 REMOTE_METHODS exist in index.js, and the command reference
+ *      covers the slash commands advertised by /orchestrator help.
  *   4. README.md / README_en.md / DETAIL.md / CHANGELOG.md / export.js stay in sync
  *      with package.json version, handoff modes (`self`), and CONTRIBUTING.md workflow.
  *   5. locale/*.json expose valid meta + detail paths.
@@ -16,7 +16,8 @@
  */
 import { readFileSync, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix } from 'node:path'
+import { handleOrchestratorCommand } from '../src/commands.js'
 
 const ROOT = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const read = (p) => readFileSync(join(ROOT, p), 'utf8')
@@ -37,14 +38,29 @@ if (!configDoc.includes('20,000') && !configDoc.includes('20000')) {
   errors.push('docs/CONFIG.md must document the 20,000 minimum non-zero floor for compactBeforePlannerTokens')
 }
 
-// 1b. required contributor docs exist and are packaged
+// 1b. Only explicitly published docs count. An ignored local copy can otherwise
+// make a broken reference look valid until the next clean checkout or pack.
 const pkg = JSON.parse(read('package.json'))
-for (const doc of ['CONTRIBUTING.md', 'CHANGELOG.md', 'docs/CONFIG.md', 'docs/LIMITATIONS.md', 'docs/DETAIL.md']) {
-  if (!existsSync(join(ROOT, doc))) errors.push(`missing required doc: ${doc}`)
-  const pkgFiles = pkg.files || []
-  const top = doc.split('/')[0]
-  if (!pkgFiles.some((f) => f === top || f === doc || (f.endsWith('/*') && doc.startsWith(f.slice(0, -1))) || (f.endsWith('/*.md') && doc.startsWith(f.slice(0, -4)) && doc.endsWith('.md')))) {
-    errors.push(`package.json files must include ${doc}`)
+const readmes = ['README.md', 'README_en.md']
+const goalsDoc = 'docs/strategy/PROJECT-GOALS.zh.md'
+const publicDocs = [
+  ...readmes, 'CONTRIBUTING.md', 'CHANGELOG.md', goalsDoc,
+  'docs/INSTALL.md', 'docs/UPGRADE.md', 'docs/CONFIG.md', 'docs/LIMITATIONS.md',
+  'docs/DETAIL.md', 'docs/TASK-PROGRESS.zh.md', 'docs/TASK-PROGRESS.en.md',
+]
+const files = new Set(pkg.files)
+for (const doc of publicDocs) {
+  if (!files.has(doc)) errors.push(`package.json files must include ${doc}`)
+  if (!existsSync(join(ROOT, doc))) {
+    errors.push(`missing required doc: ${doc}`)
+    continue
+  }
+  for (const [, href] of read(doc).matchAll(/\]\(([^\s)]+)\)/g)) {
+    if (/^(?:[a-z]+:|#)/i.test(href)) continue
+    const target = posix.join(posix.dirname(doc), href.split('#')[0])
+    if (!existsSync(join(ROOT, target)) || (!files.has(target) && !files.has(target.split('/')[0]))) {
+      errors.push(`${doc} links to missing or unpackaged file: ${target}`)
+    }
   }
 }
 
@@ -54,27 +70,26 @@ if (rpcMatches.length !== 12) {
   errors.push(`expected 12 REMOTE_METHODS in index.js, found ${rpcMatches.length}`)
 }
 const detailDoc = read('docs/DETAIL.md')
-for (const sub of ['mode', 'stop-worker', 'usage', 'handback', 'reset', 'slim', 'brief', 'export', 'budget']) {
-  for (const [label, text] of [['README.md', read('README.md')], ['README_en.md', read('README_en.md')], ['docs/DETAIL.md', detailDoc]]) {
-    if (!text.includes(sub)) errors.push(`${label} is missing slash subcommand \`${sub}\``)
+const help = await handleOrchestratorCommand({ agent: { id: 'docs' }, rawInput: 'help' })
+const commands = new Set(['help', 'off', 'set']) // Not listed on their own help lines.
+for (const [, sub] of help.text.matchAll(/^  ([a-z-]+)\s/gm)) commands.add(sub)
+if (!commands.has('status')) errors.push('cannot read /orchestrator help command list')
+const commandTable = extractSection(detailDoc, /^## Commands$/m)
+for (const sub of commands) {
+  if (!commandTable.includes('`' + sub + '`') && !commandTable.includes('`' + sub + ' ')) {
+    errors.push(`docs/DETAIL.md is missing slash subcommand \`${sub}\``)
   }
 }
 
 // 2. stale key name, version & handoff mode sync
-for (const readme of ['README.md', 'README_en.md']) {
+for (const readme of readmes) {
   if (!existsSync(join(ROOT, readme))) continue
   const text = read(readme)
   if (text.includes('requireUserApprovalBeforeHandoff')) {
     errors.push(`${readme} still mentions stale key requireUserApprovalBeforeHandoff`)
   }
-  if (!text.includes(`Version-${pkg.version}`)) {
-    errors.push(`${readme} version badge is out of sync with package.json (expected Version-${pkg.version})`)
-  }
-  if (!text.includes(`alt="Version ${pkg.version}"`)) {
-    errors.push(`${readme} version badge alt text is out of sync with package.json (expected alt="Version ${pkg.version}")`)
-  }
-  if (!text.includes(`\`v${pkg.version}\``)) {
-    errors.push(`${readme} compatibility matrix is missing \`v${pkg.version}\``)
+  for (const entry of ['docs/DETAIL.md#commands', '/orchestrator help', '/orchestrator status', '/orchestrator pair', '/orchestrator usage', '/orchestrator mode inline']) {
+    if (!text.includes(entry)) errors.push(`${readme} must include ${entry}`)
   }
 }
 
@@ -108,9 +123,8 @@ if (/version:\s*'0\.8\.\d+'/.test(exportJs)) {
   errors.push('src/export.js must read version from package.json dynamically instead of hardcoding')
 }
 
-// 2b. current-version engines.dsh & peerDependencies sync (scoped; do NOT scan historical matrix rows)
-const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-const extractSection = (text, headingRe) => {
+// 2b. One linked release row per language replaces duplicate badges and historical matrices.
+function extractSection(text, headingRe) {
   const m = headingRe.exec(text)
   if (!m) return ''
   const rest = text.slice(m.index + m[0].length)
@@ -124,22 +138,20 @@ const readmeZh = read('README.md')
 const readmeEn = read('README_en.md')
 const limitationsDoc = read('docs/LIMITATIONS.md')
 
-const zhCompatLine = readmeZh.match(/^- 兼容性：.*$/m)?.[0] || ''
-if (!zhCompatLine || (currentDshRange && !zhCompatLine.includes(currentDshRange)) || (currentNodeRange && !zhCompatLine.includes(currentNodeRange)) || zhCompatLine.includes('<0.3.0-0')) {
-  errors.push(`README.md compatibility line must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+const release = `v${pkg.version}`
+const releaseLink = `[${release}](${pkg.homepage.split('#')[0]}/releases/tag/${release})`
+for (const readme of readmes) {
+  const row = read(readme).split('\n').find(line => line.startsWith(`| ${releaseLink} |`))
+  if (!row?.includes(`\`${currentDshRange}\` | \`${currentNodeRange}\` | \`remoteAccess\``)) {
+    errors.push(`${readme} must link ${release} and declare current engines (${currentDshRange}, ${currentNodeRange}) and remoteAccess`)
+  }
 }
-const zhMatrixRow = readmeZh.match(new RegExp(`^\\|\\s*\`v${escapeRegex(pkg.version)}\`.*$`, 'm'))?.[0] || ''
-if (!zhMatrixRow || (currentDshRange && !zhMatrixRow.includes(currentDshRange)) || (currentNodeRange && !zhMatrixRow.includes(currentNodeRange)) || zhMatrixRow.includes('<0.3.0-0')) {
-  errors.push(`README.md v${pkg.version} matrix row must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
-}
-
-const enCompatLine = readmeEn.match(/^- Compatibility:.*$/m)?.[0] || ''
-if (!enCompatLine || (currentDshRange && !enCompatLine.includes(currentDshRange)) || (currentNodeRange && !enCompatLine.includes(currentNodeRange)) || enCompatLine.includes('<0.3.0-0')) {
-  errors.push(`README_en.md Compatibility line must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
-}
-const enMatrixRow = readmeEn.match(new RegExp(`^\\|\\s*\`v${escapeRegex(pkg.version)}\`.*$`, 'm'))?.[0] || ''
-if (!enMatrixRow || (currentDshRange && !enMatrixRow.includes(currentDshRange)) || (currentNodeRange && !enMatrixRow.includes(currentNodeRange)) || enMatrixRow.includes('<0.3.0-0')) {
-  errors.push(`README_en.md v${pkg.version} matrix row must declare current engines (${currentDshRange}, ${currentNodeRange}) without <0.3.0-0`)
+const install = read('docs/INSTALL.md')
+for (const heading of [/^## 简体中文$/m, /^## English$/m]) {
+  const instructions = extractSection(install, heading)
+  for (const range of [currentDshRange, currentNodeRange]) {
+    if (!instructions.includes(`\`${range}\``)) errors.push(`docs/INSTALL.md must document ${range} in ${heading}`)
+  }
 }
 
 const devSetupSection = extractSection(contribDoc, /^## Development setup$/m)
@@ -211,11 +223,7 @@ for (const locale of ['en', 'zh']) {
 }
 
 // 4. project goals governance anchor
-const goalsDoc = 'docs/strategy/PROJECT-GOALS.zh.md'
-if (!existsSync(join(ROOT, goalsDoc))) {
-  errors.push(`missing project goals doc: ${goalsDoc}`)
-}
-for (const doc of ['CONTRIBUTING.md', '.github/PULL_REQUEST_TEMPLATE.md', '.github/ISSUE_TEMPLATE/feature_request.yml', 'README.md']) {
+for (const doc of ['CONTRIBUTING.md', '.github/PULL_REQUEST_TEMPLATE.md', '.github/ISSUE_TEMPLATE/feature_request.yml', ...readmes]) {
   if (!existsSync(join(ROOT, doc)) || !read(doc).includes('PROJECT-GOALS.zh.md')) {
     errors.push(`${doc} must reference ${goalsDoc}`)
   }

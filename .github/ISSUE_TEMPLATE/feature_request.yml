@@ -5,7 +5,7 @@ labels: [enhancement]
 body:
   - type: markdown
     attributes:
-      value: This plugin follows docs/strategy/PROJECT-GOALS.zh.md (same budget, more independently verified deliveries). Please justify changes that add model calls, user steps, or maintenance cost.
+      value: This plugin follows the [project goals](https://github.com/godfatherqyx/dsh-orchestrator/blob/main/docs/strategy/PROJECT-GOALS.zh.md) (same budget, more independently verified deliveries). Please justify changes that add model calls, user steps, or maintenance cost.
   - type: textarea
     id: problem
     attributes:

@@ -15,9 +15,15 @@ All prioritization, default routing decisions, and feature proposals follow [doc
 ## Development setup
 
 - Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.4.0-0`.
-- These are source-checkout conventions, not instructions to fetch, install or test the offline RC10 candidate. The npm `files` list excludes `tests/` and the separate host template. Offline tests cannot establish [strict host compatibility](docs/LIMITATIONS.md#compatibility): the optional `@deepseek-ai/dsh-llm` peer must be the Agent loop's own module instance in strict mode.
+- Run the checks below from a source checkout, not a packed bundle. Offline tests cannot establish [strict host compatibility](docs/LIMITATIONS.md#compatibility): the optional `@deepseek-ai/dsh-llm` peer must be the Agent loop's own module instance in strict mode.
 - Zero `pnpm install` / devDependencies required for tests (`node --test`). The UI client is authored as modular files in `client-src/01..09*.js` + `locale/{en,zh}.json` and assembled deterministically into `client.js` via `npm run build:client` — **never edit `client.js` directly** (`npm run check` enforces `build-client.mjs --check`).
-- Work from the approved source snapshot. Do not infer candidate provenance from a branch or tag.
+- Record the commit you tested. A branch may contain changes not included in the release tag, even with the same package version.
+
+## Documentation
+
+- Keep [简体中文](README.md) and [English](README_en.md) quick starts in sync. Put command details in [the reference](docs/DETAIL.md#commands), defaults in [configuration](docs/CONFIG.md), and version-specific changes in [the changelog](CHANGELOG.md).
+- List public guides explicitly in `package.json` → `files`. Check the distribution with `npm pack --dry-run --ignore-scripts`. Keep draft prompts, review notes and one-off probes in `docs/local/` (ignored). Turn reproducible defects into regression tests in `tests/`.
+- Benchmark protocols and results live in the [benchmark repository](https://github.com/godfatherqyx/dsh-orchestrator-benchmark). State which revision was measured when citing them.
 
 ## Before opening a PR
 

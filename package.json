@@ -2,7 +2,7 @@
   "name": "dsh-orchestrator",
   "version": "1.1.2",
   "type": "module",
-  "description": "Two-tier Planner ↔ Executor model orchestrator for DeepSeek Harness with thinking effort control, KV-cache preservation, and quantified savings.",
+  "description": "Assign models to planning, execution and review in DeepSeek Harness. Track verification evidence, model usage and estimated costs per session.",
   "license": "MIT",
   "author": "godfatherqyx",
   "repository": {
@@ -44,7 +44,14 @@
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "LICENSE",
-    "docs/*.md",
+    "docs/INSTALL.md",
+    "docs/UPGRADE.md",
+    "docs/DETAIL.md",
+    "docs/CONFIG.md",
+    "docs/LIMITATIONS.md",
+    "docs/TASK-PROGRESS.zh.md",
+    "docs/TASK-PROGRESS.en.md",
+    "docs/strategy/PROJECT-GOALS.zh.md",
     "scripts"
   ],
   "engines": {
