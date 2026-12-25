@@ -1,38 +1,43 @@
 <p align="center">
-  <img src="./docs/social-preview.png" alt="DSH-Orchestrator — High-Tier Planning, Low-Tier Execution for DeepSeek Harness" width="100%" />
-</p>
-
-<p align="center">
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
 <h1 align="center">DSH-Orchestrator</h1>
 
 <p align="center">
-  Native <strong>Planner ↔ Executor</strong> (same-session <strong>Inline</strong> &amp; parallel <strong>Isolated Workers</strong>), optional <strong>Fallback Executor</strong>, and dedicated <strong>Reviewer</strong> orchestration for DeepSeek Harness (DSH):<br/>
-  Plan with frontier reasoning models, execute and verify with fast economical models, preserve KV-Cache, and quantify ROI.
+  Assign models to planning, execution and final review in DeepSeek Harness (DSH). Inspect progress, verification evidence and estimated costs per session.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0" />
-  <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img id="Version-1.0.0-rc.10" src="https://img.shields.io/badge/Version-1.0.0--rc.10-f59e0b?style=flat-square" alt="Version 1.0.0" />
 </p>
 
 ---
 
-## Why DSH-Orchestrator?
+> **1.0.0-rc.10 is a separate offline candidate, not published, installed or live-tested.** Based on `6655a04`; the local `1.0.0` remains archived separately. RC10 ranks below `1.0.0` in SemVer. Do not expect an automatic upgrade. Installation is not authorized. Do not assume a release, tag or marketplace entry exists. Screenshots are repository-only. [Local package checks](docs/INSTALL.md) · [Upgrade and rollback](docs/UPGRADE-1.0.0.en.md)
+>
+> **Strict file acceptance is not cleared.** Only dedicated hosts with `createOnlyTarget` get the violation lock and role-specific tool checks. Cancellation can fail and cannot undo work already started. The next gate (real DSH, in-process mock adapter, zero network), live acceptance and publication each need fresh authorization. [Changes](CHANGELOG.md) · [Stop boundaries](docs/LIMITATIONS.md#strict-file-acceptance)
 
-Running an entire coding session on a frontier reasoning model is slow and expensive, while running everything on a lightweight model risks architectural drift and missed edge cases.
+## Quick start
 
-**DSH-Orchestrator** separates planning from execution inside a single DSH session, supporting both **same-session Inline handoffs** and **parallel Isolated Workers** (`spawn`, up to 3 concurrent workers with zero parent switch tax and `resumeWorkerId` warm-cache rework):
+These are ordinary usage notes for a separately authorized, isolated setup, not strict-host configuration or a live test plan. Enter slash commands in the DSH conversation, not a terminal.
+
+1. Open **Orchestrator** in the composer of a new conversation. Choose a Planner and Executor from the configured models and check their thinking efforts. The host must provide `remoteAccess`. Only the host owner can change global settings or prices.
+2. Enter `/orchestrator on`, then check routes and mode with `/orchestrator status`. Enabling orchestration does not enable contracts. `contractMode` defaults to `off`.
+3. For item-level verification, enter `/orchestrator mode auto`, `/orchestrator approve on` and `/orchestrator contract on` separately. On the next new task, confirm the Planner actually submitted a contract. Plan approval does not authorize file writes or shell commands.
+4. Example: “Condense this notice into two sentences. Keep both times, return text only and do not edit files.” Include the notice and inspect the proposal and result. Compare [Task Progress](docs/TASK-PROGRESS.en.md) in the sidebar with `/orchestrator status`. For pending actions, preview `/orchestrator contract reconcile` without options. Do not resend.
+
+## Roles and execution paths
+
+Ordinary handoffs run in the same session (`inline`) or use `spawn` for isolated Workers (`isolated`, up to three in parallel by default). Contracts run only in eligible `auto` sessions, using `inline` or `self`, not Direct mode or isolated Workers. The ordinary features and legacy handoffs below do not expand strict-host permissions.
 
 | Phase / Role | Role | Capabilities & Guardrails | Example Models |
 | :--- | :--- | :--- | :--- |
 | **Planning** | Frontier Architect | Structural allow-list read-only guardrails (wrapper unwrapping, pipe-to-shell detection, fail-closed unparseable args) keep focus on codebase exploration and handoff contracts | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
-| **Execution (`Inline` / `Isolated Workers`)** | Fast Economical Implementer | **Inline** unlocks full editing/shell/test tools in-session; **Isolated** spawns clean background Workers with zero parent switch tax, `targetFiles` overlap protection, and `resumeWorkerId` warm rework | DeepSeek Flash / Qwen Coder / Gemini Flash |
+| **Execution (`Inline` / `Isolated Workers`)** | Executor | Uses only tools permitted by the host. Workers support `targetFiles` conflict checks and `resumeWorkerId` rework. A separate context does not isolate the filesystem. | DeepSeek Flash / Qwen Coder / Gemini Flash |
 | **Fallback Executor (Optional)** | Seamless Failover | Automatically takes over on 429 rate limits or upstream errors and supports seamless mid-execution model swap resume | Backup fast economical model |
 | **Final Review (Optional Reviewer)** | Rigorous Code Reviewer | Defaults to Planner or uses a dedicated Reviewer in read-only `reviewing` phase to inspect `git diff`, out-of-bounds edits, and real foreground Bash exit codes (`tools/post-execute`); `maxFinalReviewRounds` (default 2) caps both Planner & dedicated Reviewer | Planner or GPT Codex / Claude Opus |
 | **Handback & Checkpoint** | Adaptive Recovery | Automatically switches back to the Planner on `Re-plan if:`, consecutive-error failover, or every N steps | Built-in state machine + tool hooks |
@@ -42,14 +47,15 @@ Running an entire coding session on a frontier reasoning model is slow and expen
 ```mermaid
 flowchart LR
     U["User Turn"] --> P["Planner (Read-Only Guard)"]
-    P -->|"Inline Handoff"| E["Inline Executor (In-Session Tools)"]
-    P -->|"Isolated Dispatch (spawn)"| W["Isolated Workers (Parallel, Zero Switch Tax)"]
+    P -->|"Inline handoff"| E["Inline Executor (same session)"]
+    P -->|"Ordinary handoff (spawn)"| W["Isolated Workers (separate contexts)"]
     E -->|"429 / Upstream Failover"| F["Fallback Executor"]
     F --> E
     E -->|"Blocker / Failover / Every N Steps"| P
-    E -->|"High-Ctx Idle Compact (compactNow)"| R["Final Review (Planner / Dedicated Reviewer, Read-Only)"]
+    E -->|"Review as required by policy"| R["Final Review (Planner / dedicated Reviewer)"]
     W -->|"Settled + Summary"| R
-    R -->|"Verified"| D["Done"]
+    R -->|"Human confirmation outstanding"| H["Awaiting approval"]
+    R -->|"All requirements met and settled"| D["Completed"]
     R -->|"Actionable Defects (max 2 rounds)"| E
     R -->|"resumeWorkerId Warm Rework"| W
 ```
@@ -93,10 +99,6 @@ In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](http
 
 ### 1. Control Center & Thinking Effort Selection
 
-<p align="center">
-  <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
-</p>
-
 - **3-Step Quick Start, Scenario Presets & Execution Mode Cards**: First-time setup offers a 3-step guide with one-click suggested pair, 3 scenario presets (`Balanced Auto (Recommended)` / `Heavy Isolated Waves` / `Strict High-Assurance`), `Auto / Inline / Isolated` execution mode cards (with `maxParallelWorkers`), a live **Host Capabilities** health strip (probing `ctx.compaction` and `ctx.subagents` + `spawn`), and storage health banners (corrupt backup / newer-version protection).
 - **4-Role Routing, Thinking Effort & Round-Trip Economics**: Independently configure **Planner**, **Executor**, optional **Fallback Executor**, and optional **Reviewer** (Final Review only; defaults to Planner) with **Thinking Efforts**, plus server-authoritative **price-gap ratio and round-trip break-even estimates** (showing both warm-return and cold-return break-even steps, warning automatically when `<3×` on metered APIs).
 - **Composer Quick Popover & Per-Session Side Panel**: Toggle orchestration, swap models, or adjust thinking effort from the **Orchestrator** chip in the input bar; open the live per-session side panel (top-right **Orchestrator** header icon, `+` sidebar guide, or popover **Side Panel**) to inspect next-turn forecasts, `200K+` switch-tax warnings, live **Isolated Worker cards** (status, modified files, one-click Stop), Direct mode toggle, active plan, session cost breakdown, and timeline.
@@ -108,11 +110,7 @@ In our standalone open-source benchmark suite ([dsh-orchestrator-benchmark](http
 
 ### 2. Impact Quantification & Cost Savings
 
-<p align="center">
-  <img src="./docs/impact-analytics.png" alt="Impact Quantification & Cost Savings" width="100%" />
-</p>
-
-See the real impact of orchestration with counterfactual cost analytics:
+**Impact** estimates costs from host usage records and model rates, then compares them with a hypothetical Planner-only run. These estimates are not provider invoices.
 
 | Metric | Description |
 | :--- | :--- |
@@ -128,10 +126,6 @@ See the real impact of orchestration with counterfactual cost analytics:
 
 ### 3. Sessions & Timeline Inspector
 
-<p align="center">
-  <img src="./docs/sessions-timeline.png" alt="Sessions & Timeline Inspector" width="100%" />
-</p>
-
 A clean **Master-Detail** inspector for debugging and reviewing orchestrated runs:
 
 - **Searchable Session Rail**: Filter by session ID, plan summary, or route (`planning`, `executing`, `reviewing`, `direct`, `off`) with folded Worker step counts and savings badges (`—` when no cache telemetry is available).
@@ -142,37 +136,19 @@ A clean **Master-Detail** inspector for debugging and reviewing orchestrated run
 
 ### 4. Auto-Discovered Models & Pricing
 
-<p align="center">
-  <img src="./docs/models-pricing.png" alt="Auto-Discovered Models & Pricing" width="100%" />
-</p>
-
 - **Live Runtime Discovery**: Automatically reads all configured DSH providers and models, enriching each entry via `resolveModelInfo` with context windows, vision/multimodal badges, supported thinking efforts, and runtime provider cost metadata.
-- **Built-in & Custom Rates**: Ships with reference pricing (`$/1M` tokens for input, cache read, cache write, and output; verified `2026-12-03`), flags prefix-fallback estimates as `approximate`, and supports inline rate overrides directly in the UI.
+- **Built-in & Custom Rates**: Ships with reference pricing (`$/1M` tokens for input, cache read, cache write, and output; verified `2026-12-03`), flags prefix-fallback estimates as `approximate`, and lets the host owner override rates in the UI.
 
 ---
 
-## Installation
+## File review and authorization
 
-### Option 1: Install from GitHub via DSH CLI (Recommended)
-
-```bash
-dsh plugin add github:godfatherqyx/dsh-orchestrator
-```
-
-> To target a specific DSH profile (e.g., `desktop`):
-> ```bash
-> dsh plugin --profile desktop add github:godfatherqyx/dsh-orchestrator
-> ```
-
-Restart **DeepSeek Harness** after installation to see **Orchestrator** in the left sidebar and the composer input bar.
-
-### Option 2: Install from Local Clone
-
-```bash
-git clone https://github.com/godfatherqyx/dsh-orchestrator.git
-cd dsh-orchestrator
-dsh plugin --profile desktop add "$(pwd)"
-```
+- If no supported shell is available, or `self` remains in Planning with `blockShellInPlan` enabled, reject infeasible contract checks, including plans awaiting binding and `verifyCommand`. Do not drop or weaken checks. Withdraw undispatched work and preserve older pending actions for reconciliation.
+- Both [host controls](docs/CONFIG.md#host-only-config-fields) default to off. `createOnlyTarget` requires a trusted blank host, no interfering plugins, one main session and no external connections. Inherit only native `read`, `glob`, `grep` and `write`. The Agent adds `orchestrator_contract` locally as its actual role permits. No legacy handoff or child Agents. Plan approval cannot turn that batch into an execution step. Creating the target exclusively via native `write` requires a fresh step and separate write approval.
+- After a violation lock, `guard_stopped` means incomplete even at full count. Counts may be unknown. Stop dispatch and manually inspect artifacts and pending actions; do not auto-retry. `maxHostModelAttempts` caps shared `llm/stream` admissions per plugin lifetime. The host owner can check used, remaining and actual limit refusals in the session sidebar, not infer HTTP requests, steps or costs.
+- For a file item with `verifyBy: reviewer`, `deliverAt` must exactly match a relative file path in `writeTargets`. A returned draft needs a real change to the original file and a fresh final review. Revising the plan or rewriting identical bytes does not count. A change detected after approval but before settlement revokes approval and pauses the task without reverting the file.
+- During cold-start archiving, temporarily selecting the Executor does not grant write access. If the first proposal becomes stale and the queued proposal is refused, routing should return to the Planner. An out-of-scope write may reach disk before the task is frozen and escalated. This is not a filesystem sandbox.
+- See [usage and rollback](docs/UPGRADE-1.0.0.en.md) to check the file, revision and settlement. A live file test requires fresh authorization.
 
 ---
 
@@ -182,7 +158,7 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | Command | Description |
 | :--- | :--- |
-| `/orchestrator status` | Show current session phase, execution mode, host capabilities, Planner/Executor/Fallback/Reviewer routes, and policies |
+| `/orchestrator status` | Show session phase, progress, mode, host capabilities, routes and policies. Points the owner to the sidebar for host quota, without printing global counts. |
 | `/orchestrator usage` | Print per-role × per-model token, cache-hit, and cost breakdown for this session (including merged child Workers) |
 | `/orchestrator on` / `off` | Enable or disable orchestration for the current session (stops running Isolated Workers on `off`) |
 | `/orchestrator mode <auto\|inline\|isolated>` | Switch execution mode (`auto`, `inline`, or `isolated` Worker) |
@@ -211,8 +187,10 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent Tools
 
+These are ordinary paths. Strict mode never falls back to legacy tools. Stop and check configuration if the expected contract is absent.
+
 - `orchestrator_handoff_to_executor`: Used under `contractMode: off / record` by the Planner (or dedicated Reviewer in `reviewing` phase) to submit a structured plan or targeted fix instructions (with optional `mode` (`auto`/`inline`/`isolated`/`self`), `resumeWorkerId`, `review` (`auto`/`required`/`skip`), `targetFiles`, `verifyCommand`, `replanIf`). `self` lets the Planner handle subjective aesthetic/UI taste or `<=5`-file tweaks in a single turn; other modes hand off to Inline Executor or an Isolated Worker.
-- `orchestrator_contract`: Used when `contractMode: "on"` and the session is eligible (ready orchestrator, `executionMode === "auto"`, non-`direct`, zero active workers before activation, context `< autoIsolatedContextTokens`, and `hostCapabilities.contractReady !== false`; replaces legacy handoff on submission and gates the Agent tool `orchestrator_handback_to_planner` during active contract execution (does not block manual `/orchestrator handback`)). Ready sessions that do not meet contract activation criteria fall back to legacy `orchestrator_handoff_to_executor` before activation (a handoff cannot execute while not ready; previously entered sessions may still list legacy tools); normal in-loop follow-ups (supplemental checks or same-task adjudication) settle within the contract loop, whereas stalled/leftover unresolved `pendingActionId`s block new dispatches until resolved via human `/orchestrator contract reconcile`.
+- `orchestrator_contract`: Applies when `contractMode: "on"` and the session is eligible (ready orchestrator, `executionMode === "auto"`, non-`direct`, zero active workers before activation, context `< autoIsolatedContextTokens`, and `hostCapabilities.contractReady !== false`). Role and phase determine which of `submit`, `bind`, `escalate` and `review` are available. The Executor cannot self-review. An active contract replaces the legacy handoff and disables the Agent tool `orchestrator_handback_to_planner`, not manual `/orchestrator handback`. Ready but ineligible sessions fall back to legacy handoff. A session that is not ready cannot hand off. Stalled or leftover `pendingActionId`s block new dispatches. Inspect them first with the read-only `/orchestrator contract reconcile` preview.
 - `orchestrator_handback_to_planner`: Called by the Executor (or during Direct mode escalation) when blocked or when a `Re-plan if:` condition is met (blocked during active contract execution).
 
 ---
@@ -221,14 +199,26 @@ dsh plugin --profile desktop add "$(pwd)"
 
 - All config keys (including `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`) and defaults: [docs/CONFIG.md](docs/CONFIG.md).
 - The real boundary of the read-only guard, cold-restart behavior, and cost-estimation assumptions: [docs/LIMITATIONS.md](docs/LIMITATIONS.md) and [docs/DETAIL.md](docs/DETAIL.md).
-- Compatibility: DSH `>=0.2.2-rc.2 <0.4.0-0`, Node.js `>=22` (declared via `engines`; out-of-range hosts are refused by DSH).
+- Compatibility: DSH `>=0.2.2-rc.2 <0.4.0-0`, Node.js `>=22` (declared `engines`, not a tested range). Requires `remoteAccess`. The optional peer `@deepseek-ai/dsh-llm` is mandatory in strict mode: use the same module instance providing `isAgentLoopRequest` as the Agent loop.
 - Budgets & Metrics: `sessionBudgetUsd` / `sessionBudgetPlannerSteps` are configured via `/orchestrator budget` (CLI) or Control Center, viewed via `/orchestrator status`, and surface soft 80% warning / 100% alert indicators in the UI (step budgets are soft reminders only; under `contractMode: "on"`, only `sessionBudgetUsd > 0` checks currently recorded session spend in exact decimal fixed-point before `orchestrator_contract submit` dispatch — neither pre-reservation nor a per-request hard cap). Zero-handoff `self` turns and `paused` / `partial` / aborted contract turns stay out of `completedTurns` (`0, 0, 0`): non-pure-`self` turns that actually enter contract execution require `deliver_done` (`verified`) to increment `completedTurns`, whereas turns on the legacy path (including fallback when `contractMode: "on"` does not activate) follow legacy finalized non-`self` counting without guaranteeing an external acceptance pass. USD spend still accumulates when `completedTurns === 0` while per-turn cost is `null` (blank in CSV); `impact` exposes both `costPerCompletedTurn` and legacy alias `costPerPassedTurn`, while per-session objects and CSV only expose `costPerPassedTurn`.
 
 ### Compatibility matrix
 
-| Plugin version | Supported DSH host | Node.js | Notes |
+Historical rows reflect packaging time. One later RC9 reviewer-only live task without commands reached `3/3` (`done` / `verified`), but continued after a tool denial. That one-time exception establishes neither compliance nor a result for `1.0.0` or RC10. [Evidence limits](docs/LIMITATIONS.md#strict-file-acceptance)
+
+| Plugin version | Declared DSH range | Node.js | Notes |
 |---|---|---|---|
-| `v0.9.0` (current) | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Add `contractMode: off \| record \| on` (default `off`), isolated observation & contract ledgers, SHA-256 evidence validation, 10-priority `decide()` engine, and `/orchestrator contract`, while keeping `telemetry.json` v1 wire format unchanged. |
+| `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Separate offline candidate. Dedicated violation lock, tool and request checks, owner-only host quota. |
+| `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Local build only. Requires `remoteAccess`. The declared range does not imply testing on every host. |
+| `v1.0.0-rc.9` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. At packaging time, RC9 was for offline review only and had not yet been live-tested. See the note above for the subsequent live run and its one-time exception. Rejects infeasible contract checks and adds two optional host fields. Still requires `remoteAccess`. |
+| `v1.0.0-rc.8` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. The live 4+1 case reached `4/5`, awaiting human confirmation, not complete. The reviewer-only case did not establish verified completion and settlement. |
+| `v1.0.0-rc.7` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. Failed live testing. Do not roll back to this build. In one handoff, the model switched automatically and the file met requirements, but final review was skipped and progress was lost in the same turn. |
+| `v1.0.0-rc.6` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. One live text-only scenario. File delivery blockers remain in the original candidate. |
+| `v1.0.0-rc.5` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Unpublished. The smoke test did not complete handback. Standard DSH `0.3.0-rc.4` Web and Desktop include `remoteAccess`. The plugin stays inactive without it. |
+| `v1.0.0-rc.4` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | After independent QA passed, a standard-host test found that the missing `remoteAccess` declaration caused owner access to be denied. RC4 QA does not cover RC5. |
+| `v1.0.0-rc.3` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Independent QA: conditional GO for pre-release checks only. This does not cover RC4. |
+| `v0.9.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Controlled `escalate` handback, `machine / reviewer / human` verification split, per-check input digests, single-use test plans and final artifact checks. |
+| `v0.9.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | Add `contractMode: off \| record \| on` (default `off`), isolated observation & contract ledgers, SHA-256 evidence validation, 10-priority `decide()` engine, and `/orchestrator contract`, while keeping `telemetry.json` v1 wire format unchanged. |
 | `v0.8.6` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Block `wait_agent` deadlocks in inline Execution without an active subagent, block Planning `wait_agent` polling while managed `isolated` Workers run, and refuse `mode: "self"` / `inline` preemption during active Workers. |
 | `v0.8.5` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 read-only shell guard hardening (unwrap `CI=1`/`timeout`/`nice` prefixes before inspecting wrapped shells/`ssh`; tighten `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` subcommand rules; restrict `final_review` `verifyCommand` pass-through to safe runners with audit history), plus benchmark version/`n`/cost-per-pass transparency in README |
 | `v0.8.4` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Counterfactual `plannerOnlyUsd` verbosity cap (`1.5×` observed Planner avg output) & Planner steady-hit normalization for Executor steps, plus read-only shell guard fixes for `command -v`/`-V`, `uv python list|find|dir`, and `exit`/`return` |
@@ -245,7 +235,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | Unified config SSOT, conservative cold restart, approval/route consent, honest cost model |
 | `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18` (historical declaration, now corrected) | Pinned an exact typert peer; upgrade to latest is recommended |
 
-> **Install note**: prefer `dsh plugin add github:godfatherqyx/dsh-orchestrator` from this repository; see [docs/INSTALL.md](docs/INSTALL.md) for local setup and unscoped npm package notes.
+> **Build identity:** Check the version and archive SHA-256 against the handoff manifest. Compatibility is not permission to install. [Package identity and limits](docs/INSTALL.md).
 
 ## FAQ
 

@@ -5,8 +5,9 @@ Thanks for helping improve DSH-Orchestrator. This plugin stays deliberately focu
 ## Development setup
 
 - Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.4.0-0`.
+- These are source-checkout conventions, not instructions to fetch, install or test the offline RC10 candidate. The npm `files` list excludes `tests/` and the separate host template. Offline tests cannot establish [strict host compatibility](docs/LIMITATIONS.md#compatibility): the optional `@deepseek-ai/dsh-llm` peer must be the Agent loop's own module instance in strict mode.
 - Zero `pnpm install` / devDependencies required for tests (`node --test`). The UI client is authored as modular files in `client-src/01..09*.js` + `locale/{en,zh}.json` and assembled deterministically into `client.js` via `npm run build:client` — **never edit `client.js` directly** (`npm run check` enforces `build-client.mjs --check`).
-- Work from a checkout: `git clone https://github.com/godfatherqyx/dsh-orchestrator.git`.
+- Work from the approved source snapshot. Do not infer candidate provenance from a branch or tag.
 
 ## Before opening a PR
 

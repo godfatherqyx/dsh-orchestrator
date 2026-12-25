@@ -21,6 +21,7 @@ export class ContractStore {
     this._cache = new Map()
     this._newerVersionSessions = new Set()
     this._corruptSessions = new Set()
+    this._guardStops = new Map()
   }
 
   _fileFor(sessionId) {
@@ -82,6 +83,10 @@ export class ContractStore {
       verificationStatus: record.verificationStatus || 'pending',
       items: Array.isArray(record.items) ? record.items : [],
       checks: Array.isArray(record.checks) ? record.checks : [],
+      ...(record.artifactVerdict ? { artifactVerdict: record.artifactVerdict } : {}),
+      latestReview: record.latestReview !== undefined
+        ? (record.latestReview || null)
+        : (existing && existing.taskId === record.taskId && (existing.generation || 1) === (record.generation || 1) ? (existing.latestReview ?? null) : null),
       riskIds: Array.isArray(record.riskIds) ? record.riskIds : [],
       remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(record.remainingActions || {}) },
       dedupedFailures: Array.isArray(record.dedupedFailures) ? record.dedupedFailures : [],
@@ -192,6 +197,7 @@ export class ContractStore {
       verificationStatus,
       items: Array.isArray(current.items) ? current.items : [],
       checks: Array.isArray(current.checks) ? current.checks : [],
+      latestReview: current.latestReview ?? null,
       riskIds: [...new Set([...(Array.isArray(current.riskIds) ? current.riskIds : []), 'interrupted_restart'])],
       remainingActions: { ...DEFAULT_CONTRACT_QUOTAS, ...(current.remainingActions || {}) },
       dedupedFailures: Array.isArray(current.dedupedFailures) ? current.dedupedFailures : [],
@@ -213,13 +219,81 @@ export class ContractStore {
   }
 
   saveSession(sessionId, record) {
+    return this._saveSession(sessionId, record)
+  }
+
+  // A successful commit always installs a new record. Compare the exact
+  // previous object (or null for an empty ledger) inside the writer queue,
+  // and return our own committed object, never a later cache lookup.
+  saveSessionIfCurrent(sessionId, expected, record) {
+    return this._saveSession(sessionId, record, { expected })
+  }
+
+  // An ordinary writer must not reopen a stopped generation, even if the
+  // atomic pause failed or a different task has since replaced the ledger.
+  _guardFenced(sessionId, record) {
+    const rev = this._guardStops.get(sessionId)?.get(`${record.generation || 1}:${record.contractRev || 1}:${record.taskId}`)
+    return rev !== undefined && (record.workRev || 0) <= rev
+  }
+
+  _guardStopped(sessionId, record) {
+    return !!record && (record.outcome === 'guard_violation'
+      || (Array.isArray(record.riskIds) && record.riskIds.includes('guard_violation'))
+      || this._guardFenced(sessionId, record))
+  }
+
+  pauseForGuardViolation(sessionId, evidence, firstWorkRev) {
+    // Reserve a position synchronously. Never read, await, and enqueue a
+    // second save: a begin/settle/reconcile may already own the writer.
+    return this._enqueue(sessionId, async () => {
+      const { protected: locked, record } = await this._readCommittedUnlocked(sessionId)
+      if (locked || this.isReadOnlyProtected(sessionId) || record?._newerVersion) return false
+      // Even if a different, newer row won the queue, reject late saves
+      // from the refused revision without fencing that newer row.
+      let stops = this._guardStops.get(sessionId)
+      if (!stops) this._guardStops.set(sessionId, stops = new Map())
+      const key = `${evidence.generation}:${evidence.contractRev}:${evidence.taskId}`
+      stops.set(key, Math.max(stops.get(key) ?? 0, evidence.workRev))
+      if (!record || (Object.hasOwn(record, 'sessionId') && record.sessionId !== sessionId)
+        || record.taskId !== evidence.taskId || record.generation !== evidence.generation
+        || record.contractRev !== evidence.contractRev || !Number.isSafeInteger(record.workRev)
+        || record.workRev < firstWorkRev || record.workRev > evidence.workRev
+        || record.outcome === 'interrupted_restart') return false
+      if (record.workStatus === 'abandoned') return null
+      if (record.outcome === 'guard_violation') return record
+      // Only tracker evidence belongs to the turn. Pending actions, quotas,
+      // settlement and reconciliation receipts belong to the committed row.
+      return this._commitUnlocked(sessionId, this._fileFor(sessionId), record, {
+        ...record,
+        workRev: evidence.workRev,
+        items: evidence.items,
+        checks: evidence.checks,
+        latestReview: null,
+        workStatus: 'paused',
+        verificationStatus: evidence.items.some(item => item.status === 'passed') ? 'partial' : 'unverified',
+        outcome: 'guard_violation',
+        riskIds: [...new Set([...(record.riskIds || []), 'guard_violation'])],
+      })
+    })
+  }
+
+  _saveSession(sessionId, record, condition = null) {
     const file = this._fileFor(sessionId)
     if (!file || this.isReadOnlyProtected(sessionId)) return Promise.resolve(false)
     return this._enqueue(sessionId, async () => {
       const cur = await this._readCommittedUnlocked(sessionId)
       if (cur.protected || this.isReadOnlyProtected(sessionId)) return false
-      await this._commitUnlocked(sessionId, file, cur.record, record)
-      return true
+      if (condition && cur.record !== condition.expected) return false
+      if (this._guardFenced(sessionId, record)) return false
+      if (this._guardStopped(sessionId, cur.record)) {
+        // Only the start of a fresh task may supersede a stop. A late
+        // terminal save is not admission, even if it names a different task.
+        if (cur.record.pendingActionId || record.pendingActionId || record.outcome
+          || (record.workStatus || 'running') !== 'running' || record.verificationStatus === 'verified'
+          || (record.taskId === cur.record.taskId && (record.generation || 1) <= cur.record.generation)) return false
+      }
+      const committed = await this._commitUnlocked(sessionId, file, cur.record, record)
+      return condition ? committed : true
     })
   }
 
@@ -235,6 +309,7 @@ export class ContractStore {
       if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
         return { ok: false, error: 'ledger_unavailable_or_protected' }
       }
+      if (this._guardStopped(sessionId, current)) return { ok: false, error: 'guard_violation' }
       if (Array.isArray(current.settledActionIds) && current.settledActionIds.includes(actionId)) {
         return { ok: false, error: `action_already_settled:${actionId}` }
       }
@@ -327,6 +402,7 @@ export class ContractStore {
       if (hasExpected && (current.taskId !== expected.taskId || Number(current.generation || 1) !== Number(expected.generation))) {
         return { ok: false, error: 'reconcile_mismatch' }
       }
+      if (this._guardStopped(sessionId, current)) return { ok: false, error: 'guard_violation' }
       settled.add(actionId)
       const prevSettledActions = Array.isArray(current.settledActions) ? current.settledActions : []
       const curGen = Number(current.generation || 1)
@@ -365,6 +441,9 @@ export class ContractStore {
       const current = cur.record
       if (cur.protected || !current || current._newerVersion || this.isReadOnlyProtected(sessionId)) {
         return { ok: false, error: 'ledger_unavailable_or_protected' }
+      }
+      if (reason === 'cold_restart_superseded_by_new_turn' && this._guardStopped(sessionId, current)) {
+        return { ok: false, error: 'guard_violation' }
       }
       const existingReconciled = Array.isArray(current.reconciledActions) ? current.reconciledActions : []
       if (
@@ -455,6 +534,7 @@ export class ContractStore {
       ) {
         return { ok: false, error: 'abort_mismatch' }
       }
+      if (this._guardStopped(sessionId, current)) return { ok: false, error: 'guard_violation' }
       const next = {
         ...current,
         workStatus: 'paused',
@@ -479,6 +559,7 @@ export class ContractStore {
       this._cache.delete(sessionId)
       this._newerVersionSessions.delete(sessionId)
       this._corruptSessions.delete(sessionId)
+      this._guardStops.delete(sessionId)
       if (!file) return false
       try {
         await unlink(file)

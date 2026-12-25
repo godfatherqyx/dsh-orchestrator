@@ -88,6 +88,8 @@ export const HOST_FIELDS = Object.freeze([
   { key: 'reviewerModel', kind: 'string', doc: 'Host-config fallback Reviewer model.' },
   { key: 'reviewerReasoningEffort', kind: 'string', doc: 'Host-config fallback Reviewer reasoning effort.' },
   { key: 'overridePersisted', kind: 'boolean', defaultValue: false, doc: 'Let host config override persisted global settings.' },
+  { key: 'maxHostModelAttempts', kind: 'int', min: 1, max: Number.MAX_SAFE_INTEGER, doc: 'Dedicated host only: shared llm/stream attempt cap per plugin lifetime, including retries and auxiliary calls. Omit for no cap.' },
+  { key: 'createOnlyTarget', kind: 'string', optional: true, doc: 'Dedicated single-task native host only: canonical local absolute path for exclusive creation. Omit to keep ordinary tool policy.' },
   { key: 'storageDir', kind: 'string', doc: 'Override the JSON storage directory (defaults to $DSH_HOME/storages/dsh-orchestrator).' },
 ])
 
@@ -146,8 +148,11 @@ export function buildSchemasteryShape(Schema) {
   for (const field of HOST_FIELDS) {
     if (field.kind === 'boolean') {
       shape[field.key] = Schema.boolean().default(Boolean(field.defaultValue)).description(field.doc)
+    } else if (field.kind === 'int') {
+      shape[field.key] = Schema.number().min(field.min).max(field.max).step(1).description(field.doc)
     } else {
-      shape[field.key] = Schema.string().default('').description(field.doc)
+      const text = Schema.string()
+      shape[field.key] = (field.optional ? text : text.default('')).description(field.doc)
     }
   }
   for (const field of POLICY_FIELDS) {

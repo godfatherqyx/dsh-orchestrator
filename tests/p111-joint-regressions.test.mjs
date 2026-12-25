@@ -36,22 +36,26 @@ function createP111Harness(dir, { userQuestions = null } = {}) {
     contracts,
     getUserQuestions: () => userQuestions,
   })
-  const makeAgent = (id, cwd, onSteer = null) => ({
-    id,
-    status: 'idle',
-    session: { id, header: { cwd } },
-    model: { provider: 'openai', model: 'gpt-6.2-sol', select(sel) { this.provider = sel.provider; this.model = sel.model } },
-    steered: [],
-    steer(m) {
-      this.steered.push(m)
-      onSteer?.(m)
-    },
-    followup() {},
-    ctx: {
-      on: (ev, fn) => { const l = aListeners.get(ev) || []; l.push(fn); aListeners.set(ev, l); return () => {} },
-      emitTurnStopping: async (p) => { let r; for (const fn of aListeners.get('agent/turn-stopping') || []) r = await fn(p); return r },
-    },
-  })
+  const makeAgent = (id, cwd, onSteer = null) => {
+    const agent = {
+      id,
+      status: 'idle',
+      session: { id, header: { cwd } },
+      model: { provider: 'openai', model: 'gpt-6.2-sol', select(sel) { this.provider = sel.provider; this.model = sel.model } },
+      steered: [],
+      steer(m) {
+        this.steered.push(m)
+        onSteer?.(m)
+      },
+      followup() {},
+      ctx: {
+        tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
+        on: (ev, fn) => { const l = aListeners.get(ev) || []; l.push(fn); aListeners.set(ev, l); return () => {} },
+        emitTurnStopping: async (p) => { let r; for (const fn of aListeners.get('agent/turn-stopping') || []) r = await fn(p); return r },
+      },
+    }
+    return agent
+  }
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },
     llm,

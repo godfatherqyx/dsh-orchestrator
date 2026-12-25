@@ -61,6 +61,7 @@ function createHarness(dir, { userQuestions = null, reviewer = null, finalReview
     steer(m) { this.steered.push(m) },
     followup() {},
     ctx: {
+      tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
       on: (ev, fn) => { const l = aListeners.get(ev) || []; l.push(fn); aListeners.set(ev, l); return () => {} },
       emit: (ev, p) => { let r; for (const fn of aListeners.get(ev) || []) r = fn(p); return r },
       emitTurnStopping: async (p) => { let r; for (const fn of aListeners.get('agent/turn-stopping') || []) r = await fn(p); return r },

@@ -1,5 +1,5 @@
 import { posix } from 'node:path'
-import { detectMutatingShellCommand, extractShellCommand, extractVerifySubcommands, matchVerifyCommand, MUTATING_TOOLS, SHELL_TOOLS } from './protocol.js'
+import { detectMutatingShellCommand, extractShellCommand, extractVerifySubcommands, matchVerifyCommand, MUTATING_TOOLS, SHELL_TOOLS, trimShellSpaces } from './protocol.js'
 
 const MAX_FINISHED_WORKERS = 20
 
@@ -232,7 +232,7 @@ export class IsolatedWorkerRegistry {
     }
     const workspaceRoot = typeof record.workspaceRoot === 'string' ? record.workspaceRoot.trim() : ''
     const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f, workspaceRoot)).filter(Boolean) : []
-    const verifyCmd = typeof record.verifyCommand === 'string' ? record.verifyCommand.trim() : ''
+    const verifyCmd = typeof record.verifyCommand === 'string' ? trimShellSpaces(record.verifyCommand) : ''
     const verifyCriteria = typeof record.verifyCriteria === 'string' ? record.verifyCriteria.trim() : ''
     const entry = {
       workerId: record.workerId,
@@ -319,7 +319,7 @@ export class IsolatedWorkerRegistry {
       w.targetFiles = patch.targetFiles.map((f) => normalizeFilePath(f, w.workspaceRoot)).filter(Boolean)
     }
     if (typeof patch.verifyCommand === 'string') {
-      const nextVerify = patch.verifyCommand.trim()
+      const nextVerify = trimShellSpaces(patch.verifyCommand)
       if (nextVerify) {
         w.verifyCommand = nextVerify
         w.verifyCriteria = ''
@@ -371,7 +371,7 @@ export class IsolatedWorkerRegistry {
         w.fileEditCounts.set(norm, (w.fileEditCounts.get(norm) || 0) + 1)
       }
       if (SHELL_TOOLS.has(name)) {
-        const cmd = extractShellCommand(rawArgs).trim()
+        const cmd = trimShellSpaces(extractShellCommand(rawArgs))
         if (cmd && detectMutatingShellCommand(cmd, { shell: name }).mutating) {
           w.shellWriteCalls = (w.shellWriteCalls || 0) + 1
           w.waveShellWriteCalls = (w.waveShellWriteCalls || 0) + 1
@@ -411,21 +411,31 @@ export class IsolatedWorkerRegistry {
             w.verifyStatus = 'not-observed'
           }
         } else if (outcomeUnknown) {
+          if (w.requiredSubcommands.length > 1) {
+            const revoked = new Set(subs)
+            w.matchedSubcommands = w.matchedSubcommands.filter((s) => !revoked.has(s))
+          }
           w.verifyStatus = 'unconfirmed'
         } else if (isErr) {
           w.verifyStatus = 'failed'
           const failedSet = new Set(subs)
           w.matchedSubcommands = w.matchedSubcommands.filter((s) => !failedSet.has(s))
         } else {
-          for (const s of subs) {
-            if (!w.matchedSubcommands.includes(s)) w.matchedSubcommands.push(s)
-          }
-          const allCovered = w.requiredSubcommands.length === 0 || w.requiredSubcommands.every((r) => w.matchedSubcommands.includes(r))
-          if (allCovered) {
-            const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
-            w.verifyStatus = cleanExitZero ? 'passed' : 'unconfirmed'
-          } else if (w.verifyPendingCalls.size === 0) {
-            w.verifyStatus = 'not-observed'
+          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+          if (!cleanExitZero) {
+            const unconfirmedSet = new Set(subs)
+            w.matchedSubcommands = w.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
+            w.verifyStatus = 'unconfirmed'
+          } else {
+            for (const s of subs) {
+              if (!w.matchedSubcommands.includes(s)) w.matchedSubcommands.push(s)
+            }
+            const allCovered = w.requiredSubcommands.length === 0 || w.requiredSubcommands.every((r) => w.matchedSubcommands.includes(r))
+            if (allCovered) {
+              w.verifyStatus = 'passed'
+            } else if (w.verifyPendingCalls.size === 0) {
+              w.verifyStatus = 'not-observed'
+            }
           }
         }
       }

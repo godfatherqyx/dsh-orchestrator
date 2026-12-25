@@ -148,9 +148,13 @@ function stripHeredocBodies(cmd) {
   return out.join('\n')
 }
 
+export function trimShellSpaces(str) {
+  return String(str || '').replace(/^[ \t]+|[ \t]+$/g, '')
+}
+
 /** Detect top-level `;`, newline, `||`, or background `&` (excluding `&&` and `>&`/`&>` redirections) outside quotes. */
 function hasNonExitPreservingChaining(command) {
-  if (typeof command !== 'string' || !command.trim()) return false
+  if (typeof command !== 'string' || !trimShellSpaces(command)) return false
   let quote = null
   let escaped = false
   for (let i = 0; i < command.length; i += 1) {
@@ -162,7 +166,7 @@ function hasNonExitPreservingChaining(command) {
       continue
     }
     if (ch === '\'' || ch === '"') { quote = ch; continue }
-    if (ch === ';' || ch === '\n') return true
+    if (ch === ';' || ch === '\n' || ch === '\r') return true
     if (ch === '|' && command[i + 1] === '|') return true
     if (ch === '&') {
       if (command[i + 1] === '&') { i += 1; continue }
@@ -187,9 +191,8 @@ function hasDirectoryChangeSegment(command) {
   return false
 }
 
-/** Split a compound shell command on top-level `&&` into normalized subcommands (dropping leading `cd` and benign `echo` markers). */
-export function extractVerifySubcommands(command) {
-  if (typeof command !== 'string' || !command.trim()) return []
+/** Split a shell string on top-level unquoted `&&`, preserving quotes and escapes. */
+function splitTopLevelAnd(command) {
   const parts = []
   let cur = ''
   let quote = null
@@ -225,16 +228,96 @@ export function extractVerifySubcommands(command) {
     cur += ch
   }
   if (cur) parts.push(cur)
+  return parts
+}
 
+/**
+ * Tokenize a single shell segment into raw words while preserving all quotes,
+ * escapes, and whitespace inside quotes or escaped spaces.
+ */
+function tokenizeVerifyWords(segment) {
+  const tokens = []
+  let cur = ''
+  let inToken = false
+  let quote = null
+  let escaped = false
+  const s = String(segment || '')
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      inToken = true
+      continue
+    }
+    if (ch === '\\' && quote !== '\'') {
+      cur += ch
+      escaped = true
+      inToken = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      cur += ch
+      inToken = true
+      continue
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+      cur += ch
+      inToken = true
+      continue
+    }
+    if (ch === '\n' || ch === '\r' || ch === '\v' || ch === '\f') {
+      return null
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (inToken) {
+        tokens.push(cur)
+        cur = ''
+        inToken = false
+      }
+      continue
+    }
+    cur += ch
+    inToken = true
+  }
+  if (quote !== null || escaped) return null
+  if (inToken) tokens.push(cur)
+  return tokens
+}
+
+function isUnquotedFdRedirectToken(tok) {
+  return /^(?:\d*>&\d+|2>\/dev\/null)$/.test(tok)
+}
+
+function isBenignEchoSegmentWords(words) {
+  return (
+    Array.isArray(words)
+    && words.length === 2
+    && words[0].toLowerCase() === 'echo'
+    && /^(?:'[^']*'|"[^"]*"|[A-Za-z0-9_:=./-]+)$/.test(words[1])
+  )
+}
+
+function normalizeVerifySegmentWords(segment) {
+  const words = tokenizeVerifyWords(segment)
+  if (!words) return null
+  return words.filter((w) => !isUnquotedFdRedirectToken(w))
+}
+
+/** Split a command on top-level `&&` into normalized subcommands (dropping `cd` and benign `echo` markers). */
+export function extractVerifySubcommands(command) {
+  if (typeof command !== 'string' || !trimShellSpaces(command)) return []
   const seen = new Set()
   const out = []
-  for (const p of parts) {
-    const norm = p
-      .replace(/(?:\s+\d*>&\d+|\s+2>\/dev\/null)+/g, '')
-      .trim()
-      .replace(/\s+/g, ' ')
-    if (!norm || /^cd(?:\s+.*)?$/.test(norm)) continue
-    if (/^echo\s+(?:'[^']*'|"[^"]*"|[A-Za-z0-9_:=./-]+)$/i.test(norm)) continue
+  for (const p of splitTopLevelAnd(command)) {
+    const words = normalizeVerifySegmentWords(p)
+    if (!words) return []
+    if (words.length === 0) continue
+    if (words[0] === 'cd') continue
+    if (isBenignEchoSegmentWords(words)) continue
+    const norm = words.join(' ')
     if (!seen.has(norm)) {
       seen.add(norm)
       out.push(norm)
@@ -244,22 +327,118 @@ export function extractVerifySubcommands(command) {
 }
 
 function normalizeVerifyText(cmd) {
-  return String(cmd || '')
-    .replace(/(?:\s+\d*>&\d+|\s+2>\/dev\/null)+/g, '')
-    .replace(/(?:\s*&&\s*echo\s+(?:'[^']*'|"[^"]*"|[A-Za-z0-9_:=./-]+))+\s*$/i, '')
-    .trim()
-    .replace(/\s+/g, ' ')
+  if (typeof cmd !== 'string' || !trimShellSpaces(cmd)) return ''
+  const segWords = []
+  for (const p of splitTopLevelAnd(cmd)) {
+    const words = normalizeVerifySegmentWords(p)
+    if (!words) return ''
+    if (words.length > 0) segWords.push(words)
+  }
+  while (segWords.length > 1 && isBenignEchoSegmentWords(segWords[segWords.length - 1])) {
+    segWords.pop()
+  }
+  return segWords.map((w) => w.join(' ')).join(' && ')
+}
+
+function getToolSafeExtraFlagSet(planTokens) {
+  const cmd = planTokens.join(' ')
+  if (/^(?:npx\s+)?vitest\s+run(?:\s|$)/.test(cmd)) {
+    return new Set(['--no-watch', '--watch=false', '--color', '--no-color'])
+  }
+  if (/^(?:npx\s+)?jest(?:\s|$)/.test(cmd)) {
+    return new Set(['--color', '--no-color'])
+  }
+  if (/^pytest(?:\s|$)/.test(cmd)) {
+    return new Set(['--color=yes', '--color=no'])
+  }
+  return null
+}
+
+function isSafeEquivalentSubcommand(execSub, planSub) {
+  const normPlan = normalizeVerifyText(planSub)
+  const normExec = normalizeVerifyText(execSub)
+  if (!normExec || !normPlan) return false
+  const execTokens = tokenizeVerifyWords(normExec)
+  const planTokens = tokenizeVerifyWords(normPlan)
+  if (!execTokens || !planTokens || execTokens.length < planTokens.length) return false
+  for (let i = 0; i < planTokens.length; i += 1) {
+    if (execTokens[i] !== planTokens[i]) return false
+  }
+  if (execTokens.length === planTokens.length) return true
+  const safeFlags = getToolSafeExtraFlagSet(planTokens)
+  if (!safeFlags) return false
+  const rest = execTokens.slice(planTokens.length)
+  if (rest.includes('--')) return false
+  return rest.length > 0 && rest.every((tok) => safeFlags.has(tok))
+}
+
+/**
+ * Find the index of the first unquoted, unescaped top-level pipe (`|` or `|&`),
+ * ignoring `||` and true unescaped/unquoted noclobber redirection (`>|`).
+ */
+function findFirstTopLevelPipe(command) {
+  let quote = null
+  let escaped = false
+  let prevUnescapedGt = false
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (escaped) {
+      escaped = false
+      prevUnescapedGt = false
+      continue
+    }
+    if (ch === '\\' && quote !== '\'') {
+      escaped = true
+      prevUnescapedGt = false
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      prevUnescapedGt = false
+      continue
+    }
+    if (ch === '\'' || ch === '"') {
+      quote = ch
+      prevUnescapedGt = false
+      continue
+    }
+    if (ch === '|') {
+      if (command[i + 1] === '|') {
+        i += 1
+        prevUnescapedGt = false
+        continue
+      }
+      if (prevUnescapedGt) {
+        prevUnescapedGt = false
+        continue
+      }
+      return i
+    }
+    prevUnescapedGt = ch === '>'
+  }
+  return -1
+}
+
+function hasTopLevelPipe(command) {
+  return findFirstTopLevelPipe(command) >= 0
+}
+
+function splitTopLevelPipeForDisplay(command) {
+  const idx = findFirstTopLevelPipe(command)
+  return idx > 0 ? command.slice(0, idx) : null
 }
 
 /**
  * Match an executed shell command against `verifyCommand` / `requiredSubcommands`.
  * Allows exit-code-preserving wrappers (`2>&1`, `2>/dev/null`, trailing `&& echo OK`),
- * flags trailing display pipes (`| tail`, `| head`, `| cat`) as `pipedDisplay: true`,
- * and rejects non-exit-preserving chains (`;`, `||`, `&`), unapproved `cd`, and extra subcommands.
+ * strictly safe tool-specific non-narrowing runner flags,
+ * flags any top-level pipe (`|`) as `pipedDisplay: true` (never exit-code-trusted),
+ * and rejects non-exit-preserving chains (`;`, `||`, `&`), unapproved `cd`, narrowing flags, and extra subcommands.
+ * Preserves all quotes, escapes, and literal whitespace inside arguments/env values.
  */
 export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcommands = []) {
-  const execStr = typeof executedCmd === 'string' ? executedCmd.trim() : ''
-  const planStr = typeof verifyCommand === 'string' ? verifyCommand.trim() : ''
+  const execStr = typeof executedCmd === 'string' ? trimShellSpaces(executedCmd) : ''
+  const planStr = typeof verifyCommand === 'string' ? trimShellSpaces(verifyCommand) : ''
   if (!execStr || !planStr) return { matched: false, matchedSubs: [], pipedDisplay: false }
 
   const reqSubs = Array.isArray(requiredSubcommands) && requiredSubcommands.length > 0
@@ -268,18 +447,27 @@ export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcomman
   const reqSet = new Set(reqSubs)
 
   const checkDirect = (candidate) => {
-    if (hasNonExitPreservingChaining(candidate)) return null
+    if (hasNonExitPreservingChaining(candidate) || hasTopLevelPipe(candidate)) return null
     const normExec = normalizeVerifyText(candidate)
     const normPlan = normalizeVerifyText(planStr)
-    if (normExec && normExec === normPlan) {
+    if (normExec && (normExec === normPlan || isSafeEquivalentSubcommand(normExec, normPlan))) {
       return reqSubs.length > 0 ? reqSubs.slice() : [planStr]
     }
     if (hasDirectoryChangeSegment(candidate)) return null
     if (reqSubs.length > 0) {
       const execSubs = extractVerifySubcommands(candidate)
-      if (execSubs.length > 0 && execSubs.every((s) => reqSet.has(s))) {
-        return execSubs
+      if (execSubs.length === 0) return null
+      const matchedReqSubs = []
+      for (const es of execSubs) {
+        if (reqSet.has(es)) {
+          matchedReqSubs.push(es)
+          continue
+        }
+        const equiv = reqSubs.find((rs) => isSafeEquivalentSubcommand(es, rs))
+        if (!equiv) return null
+        matchedReqSubs.push(equiv)
       }
+      return matchedReqSubs
     }
     return null
   }
@@ -289,15 +477,57 @@ export function matchVerifyCommand(executedCmd, verifyCommand, requiredSubcomman
     return { matched: true, matchedSubs: direct, pipedDisplay: false }
   }
 
-  const pipeMatch = /^(.*?)\|\s*(?:tail|head|cat)(?:\s+[^|;&]+)?(?:\s*;\s*echo\s+.*)?\s*$/i.exec(execStr)
-  if (pipeMatch && pipeMatch[1]) {
-    const piped = checkDirect(pipeMatch[1])
-    if (piped) {
-      return { matched: true, matchedSubs: piped, pipedDisplay: true }
+  if (hasTopLevelPipe(execStr)) {
+    const pipedLeft = splitTopLevelPipeForDisplay(execStr)
+    if (pipedLeft) {
+      const piped = checkDirect(pipedLeft)
+      if (piped) {
+        return { matched: true, matchedSubs: piped, pipedDisplay: true }
+      }
+    }
+    if (hasTopLevelPipe(planStr) && !hasNonExitPreservingChaining(execStr) && !hasDirectoryChangeSegment(execStr)) {
+      const normExec = normalizeVerifyText(execStr)
+      const normPlan = normalizeVerifyText(planStr)
+      if (normExec && normExec === normPlan) {
+        return {
+          matched: true,
+          matchedSubs: reqSubs.length > 0 ? reqSubs.slice() : [planStr],
+          pipedDisplay: true,
+        }
+      }
     }
   }
 
   return { matched: false, matchedSubs: [], pipedDisplay: false }
+}
+
+/**
+ * Validate a contract check / verify command upfront across `checks`, `verify`, and `bind`
+ * so declaration/binding accepts ONLY commands that `matchVerifyCommand` can match verbatim at runtime.
+ */
+export function validateContractVerifyCommand(command) {
+  const cmd = typeof command === 'string' ? trimShellSpaces(command) : ''
+  const hint = 'Use a single-line verifiable command (e.g. node -e "..." or python3 -c "...") without heredocs, top-level newlines, \';\', \'||\', \'&\', \'|\', or cd.'
+  if (!cmd) {
+    return { ok: false, reason: 'command must be non-empty', hint }
+  }
+  if (/[\r\n]/.test(cmd)) {
+    return { ok: false, reason: 'multi-line/heredoc or non-exit-preserving chaining (\';\', \'||\', \'&\', newline) is not supported for contract checks', hint }
+  }
+  if (hasTopLevelPipe(cmd)) {
+    return { ok: false, reason: 'top-level shell pipe (\'|\') obscures upstream exit code and is not allowed for contract checks', hint: 'Run each check directly without \'|\' so exit codes remain verifiable.' }
+  }
+  if (hasNonExitPreservingChaining(cmd)) {
+    return { ok: false, reason: 'multi-line/heredoc or non-exit-preserving chaining (\';\', \'||\', \'&\', newline) is not supported for contract checks', hint }
+  }
+  if (hasDirectoryChangeSegment(cmd)) {
+    return { ok: false, reason: 'directory-changing segment (cd/pushd/popd) is not allowed inside check commands (use cwd instead)', hint }
+  }
+  const subs = extractVerifySubcommands(cmd)
+  if (subs.length === 0 || !matchVerifyCommand(cmd, cmd, subs).matched) {
+    return { ok: false, reason: 'command syntax (e.g. unclosed quotes, trailing backslash, or non-verifiable wrapper) cannot be matched at runtime', hint }
+  }
+  return { ok: true, command: cmd }
 }
 
 const MUTATING_SHELL_RULES = [
@@ -1221,24 +1451,23 @@ export function buildContractProtocolSection({ effective }) {
   const executorLabel = routeModelLabel(effective.executor)
   const reviewerLabel = effective.reviewer ? routeModelLabel(effective.reviewer) : null
   const lines = [
-    `## DSH Orchestrator Contract (${plannerLabel} ↔ ${executorLabel}${reviewerLabel ? ` → ${reviewerLabel}` : ''})`,
-    `Start in **Planning** (${plannerLabel}); use \`${CONTRACT_TOOL_NAME}\`.`,
+    '## DSH Orchestrator Contract',
+    `Use only current-role actions of \`${CONTRACT_TOOL_NAME}\`. The host binds IDs and assigns \`self\` or \`inline\`.`,
     '',
-    '### Planning (Define What & Invariants — Do NOT pick mode)',
-    `- Call \`${CONTRACT_TOOL_NAME}({ action: "submit", plan, writeTargets, findings, items, checks, verifyCommand?, replanIf?, review? })\`.`,
-    '- Ground every `item.quote` in user text (<=8 items, <=12 findings); EVERY item MUST set either non-empty `checks: [id]` or `judgment: true`. Specify `before` checks if baseline must precede edits.',
-    effective.enforceReadOnlyInPlan
-      ? '- **Guard**: Edits & mutating shell blocked in Planning; controller decides `self` vs `inline`.'
-      : '- Controller decides `self` vs `inline` on submit.',
+    `### Planning (Planner: ${plannerLabel})`,
+    `- Submit \`{ action: "submit", plan, targets, verify, replanIf? }\` (or \`writeTargets, items, checks\`); 1-line check cmds (no heredocs/';'/'||'/'&').`,
+    '- Plan isolated output/cache flags or exact `--coverageReporters` upfront when unrequested/single-file (keep thresholds).',
+    '- `items` (max 8): ground `quote`. Without `verifyBy`, EVERY item MUST set either non-empty `checks: [id]` or `judgment: true`.',
+    '- `verifyBy`: "machine" needs checks; "reviewer" may omit checks, never set `judgment: true`; "human" means user decision.',
+    ...(effective.enforceReadOnlyInPlan ? ['- No edits or mutating shell in Planning.'] : []),
     '',
-    `### Execution (${executorLabel})`,
-    `- Call \`${CONTRACT_TOOL_NAME}({ action: "bind", taskId, contractRev, bindings: [{ id, command }] })\` ONLY for checks without a command yet (skip \`bind\` if already bound; NEVER call \`submit\` or \`review\` as Executor).`,
-    '- Batch reads/edits & run checks verbatim (no `| tail`/`| head`). Conclude directly when checks pass or if blocked/conflicted — the contract decision engine handles local fix, adjudication, or pause.',
+    `### Execution (inline: ${executorLabel}; self: Planner)`,
+    '- Never self-review. Deliver the result and stop. The host handles any handback. For text-only replies needing no reads, writes or checks, give just the text; no tools.',
+    '- Edit only `writeTargets` as needed. `bind` only missing check commands. Run checks verbatim (no `| tail`/`| head`); isolate unrequested artifacts.',
+    '- Only for a blocker, `replanIf` or before an out-of-bounds edit: `{ action: "escalate", reason, summary, proposedTargets?, options? }`.',
     '',
-    '### Review',
-    reviewerLabel
-      ? `- **Reviewer** (${reviewerLabel}): read-only; call \`${CONTRACT_TOOL_NAME}({ action: "review", taskId, contractRev, workRev, verdict, issueIds? })\`.`
-      : `- **Review**: read-only verification on \`approved\` / \`changes_requested\` via \`${CONTRACT_TOOL_NAME}\`.`,
+    '### Final review (read-only)',
+    `- Only the assigned Planner${reviewerLabel ? ` or Reviewer (${reviewerLabel})` : ''} may record a verdict via \`review\`, and only after the host requests \`final_review\` and enables that action.`,
   ]
   return lines.join('\n')
 }
@@ -1264,7 +1493,7 @@ export function buildProtocolSection({ effective }) {
     `Start in **Planning** (${plannerLabel}); use \`${HANDOFF_TOOL}\` / \`${HANDBACK_TOOL}\`.`,
     '',
     '### Planning (Tech Lead, NOT Typist)',
-    `- **Own vs Delegate**: Use \`${HANDOFF_TOOL}({ mode: "self", summary, plan })\` for subjective aesthetic/UI taste, creative copy, exploratory design, or <=5-file tweaks. Delegate engineering/test/deploy; finalize design first.`,
+    `- **Own vs Delegate**: \`${HANDOFF_TOOL}({ mode: "self", summary, plan })\` for UI taste, copy, exploratory design, or <=5-file tweaks; delegate engineering/test/deploy.`,
     '- **Mode**: `inline` <=4 files/<=15 steps; `isolated` >=5 files, >15 steps, high context, or parallel waves (<=6 files/<=30 steps/Worker).',
     effective.enforceReadOnlyInPlan
       ? '- **Guard**: Edits/mutating `bash`/`compress` blocked (`mode: "self"` unlocks this turn). Diagnose root-cause-unknown bugs read-only first.'
@@ -1275,14 +1504,14 @@ export function buildProtocolSection({ effective }) {
     `- Subagents: \`provider: "${execProv}"\`, \`model: "${execModel}"\`. Shell cmd in \`verifyCommand\` (prose in \`plan\`).`,
     '',
     `### Execution (${executorLabel})`,
-    '- Batch parallel `read`/`grep`/`edit` & `&&`; prefer block edits/scripts over 1-line edit loops.',
+    '- Batch parallel `read`/`grep`/`edit` & `&&`; prefer block edits; skip `--coverage`/unrequested test artifacts.',
     `- **Verify pass: reply directly — NEVER call \`${HANDBACK_TOOL}\`.**`,
     effective.failoverConsecutiveErrors > 0
       ? `- Call \`${HANDBACK_TOOL}\` if blocked / \`Re-plan if:\` hits (${effective.failoverConsecutiveErrors}-err failover). Direct: escalate on 2× fail or >3–4 files.`
       : `- Call \`${HANDBACK_TOOL}\` ONLY if blocked, 2× fail, or \`Re-plan if:\` hits. Direct: escalate on 2× fail or >3–4 files.`,
     '',
     '### Review (`[plan review]`)',
-    '- **Never trust Worker prose alone**: spot-check diff/outputs & audit flags; reply concisely or fix via `mode: "self"` / scoped handoff.',
+    '- **Verify diff/outputs** (not Worker prose alone); reply concisely or fix via `mode: "self"` / scoped handoff.',
     reviewerLabel
       ? `- **Reviewer** (${reviewerLabel}): check diff/verify; approve or call \`${HANDOFF_TOOL}\` for bugs.`
       : '',
@@ -1585,9 +1814,12 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
   const isReviewing = sessionState.phase === 'reviewing'
   const plannerSelfExecuting = Boolean(isPlanning && options?.plannerSelfExecuting === true)
   if (isPlanning || isReviewing) {
+    const contractHint = options?.contractActive ? 'Follow the current contract role. Use only its authorized actions.' : ''
     if (isPlanning && toolName === 'compress') {
       return {
-        reason: `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
+        reason: contractHint
+          ? `Tool "compress" is blocked during Planning phase. ${contractHint}`
+          : `Tool "compress" is blocked during Planning phase because it wastes high-tier Planner latency/tokens and breaks KV cache right before handoff. Call ${HANDOFF_TOOL} directly and leave context compression to the Executor (${formatRoute(effective.executor)}).`,
       }
     }
     if (isPlanning && toolName === 'wait_agent' && Number(options?.activeWorkerCount || 0) > 0 && !options?.hasUnmanagedSubagent) {
@@ -1597,14 +1829,16 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     }
     if ((isReviewing || activeReviewKind === 'final_review' || activeReviewKind === 'scheduled_checkpoint' || activeReviewKind === 'efficiency_checkpoint') && REVIEW_BLOCKED_TOOLS.has(toolName)) {
       return {
-        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Plan Review'} to preserve KV cache and latency. Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.`,
+        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Plan Review'} to preserve KV cache and latency. ${contractHint || 'Verify the Executor outputs already in the conversation and reply directly or hand off remaining work.'}`,
       }
     }
     if (toolName === HANDBACK_TOOL) {
       return {
-        reason: isReviewing
-          ? `${HANDBACK_TOOL} is only available during Execution phase. During Final Review, conclude directly if clean or call ${HANDOFF_TOOL} for fixes.`
-          : `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
+        reason: contractHint
+          ? `Legacy "${HANDBACK_TOOL}" is disabled while contractMode is active. ${contractHint}`
+          : isReviewing
+            ? `${HANDBACK_TOOL} is only available during Execution phase. During Final Review, conclude directly if clean or call ${HANDOFF_TOOL} for fixes.`
+            : `${HANDBACK_TOOL} is only available during Execution phase. You are currently in Planning phase; call ${HANDOFF_TOOL} to hand off to the Executor.`,
       }
     }
     if (effective.blockShellInPlan && isShellTool(toolName)) {
@@ -1618,6 +1852,11 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
       }
     }
     if (plannerSelfExecuting) {
+      if (options?.contractWriteLocked && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
+        return {
+          reason: 'Writes are locked while contract escalation/freeze is in progress. Await Planner revision or conclude.',
+        }
+      }
       if (options?.contractBeforeChecksPending && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
         return {
           reason: 'Mutating tools are blocked until required `before` baseline check(s) pass.',
@@ -1627,7 +1866,7 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     }
     if (effective.enforceReadOnlyInPlan && isMutatingTool(toolName, toolMeta)) {
       return {
-        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies edits (or use mode: "self" for subjective/tiny <=5-file tweaks).`,
+        reason: `Tool "${toolName}" is blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode). ${contractHint || `Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) applies edits (or use mode: "self" for subjective/tiny <=5-file tweaks).`}`,
       }
     }
     if (effective.enforceReadOnlyInPlan && isShellTool(toolName)) {
@@ -1652,19 +1891,27 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
           return undefined
         }
         return {
-          reason: `Shell command blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode: ${det.pattern}). Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`,
+          reason: `Shell command blocked during ${isReviewing ? 'Final Review' : 'Planning phase'} (read-only mode: ${det.pattern}). ${contractHint || `Call ${HANDOFF_TOOL} so the Executor (${formatRoute(effective.executor)}) carries it out.`}`,
         }
       }
     }
   } else if (sessionState.phase === 'executing') {
+    const contractHint = options?.contractExecutionActive
+      ? 'Deliver the result and stop. Use escalate only for a blocker, replan trigger or before out-of-bounds edits.'
+      : ''
     if (toolName === HANDBACK_TOOL && options?.contractExecutionActive) {
       return {
-        reason: `Legacy "${HANDBACK_TOOL}" is disabled while an active contract governs execution. Stop and report status/blockers honestly so the contract decision engine handles local fix, adjudication, or pause.`,
+        reason: `Legacy "${HANDBACK_TOOL}" is disabled while an active contract governs execution. ${contractHint}`,
       }
     }
     if (toolName === HANDOFF_TOOL) {
       return {
-        reason: `Already in Execution phase. Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`,
+        reason: `Already in Execution phase. ${contractHint || `Carry out the plan, or call ${HANDBACK_TOOL} if re-planning is required.`}`,
+      }
+    }
+    if (options?.contractWriteLocked && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
+      return {
+        reason: 'Writes are locked while contract escalation/freeze is in progress. Await Planner revision or conclude.',
       }
     }
     if (options?.contractBeforeChecksPending && !options?.contractBeforeCheckAllowed && (isMutatingTool(toolName, toolMeta) || (isShellTool(toolName) && detectMutatingShellCommand(extractShellCommand(toolArgs) || '', { shell: toolName }).mutating))) {
@@ -1674,7 +1921,7 @@ export function checkToolGuard(toolName, sessionState, effective, activeReviewKi
     }
     if (toolName === 'wait_agent' && !options?.hasActiveSubagent) {
       return {
-        reason: `Tool "wait_agent" is blocked in inline Execution phase because no background Worker is running. YOU are now the Executor (${formatRoute(effective.executor)}) in this session — start editing and verifying directly (or call ${HANDBACK_TOOL} if blocked).`,
+        reason: `Tool "wait_agent" is blocked in inline Execution phase because no background Worker is running. ${contractHint || `YOU are now the Executor (${formatRoute(effective.executor)}) in this session — start editing and verifying directly (or call ${HANDBACK_TOOL} if blocked).`}`,
       }
     }
   }

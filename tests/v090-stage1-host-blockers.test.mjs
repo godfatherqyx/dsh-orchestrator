@@ -54,6 +54,7 @@ async function createStage1Harness(dir, { sessionBudgetUsd = 0 } = {}) {
     steer(m) { this.steered.push(m) },
     followup() {},
     ctx: {
+      tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
       on: (ev, fn) => { const l = aListeners.get(ev) || []; l.push(fn); aListeners.set(ev, l); return () => {} },
       emitTurnStopping: async (p) => {
         let r

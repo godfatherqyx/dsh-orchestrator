@@ -11,10 +11,73 @@ import { TelemetryStore } from './src/telemetry.js'
 import { ObservationStore } from './src/observation-store.js'
 import { ContractStore } from './src/contract-store.js'
 
+// The Gateway rebinds this.ctx on the receiver of each method. Keep the queue
+// and catalog per plugin, but never keep the calling Context on the plugin.
+function bindRequests(dependencies) {
+  const { readHostLlmStreamAttempts, readHostLlmStreamEvents, ...remoteDependencies } = dependencies
+  const shared = { mutationQueues: new Map() }
+  const { methods } = OrchestratorService.prototype[REMOTE_METHODS]
+  const matchesRequest = (invocation, method) => invocation?.service === 'orchestrator'
+    && invocation.request?.namespace === 'orchestrator' && invocation.request.method === method
+  const liveSignal = signal => {
+    try {
+      // The native getter checks the receiver and ignores a shadowed `aborted`.
+      return Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get.call(signal) === false
+    } catch {
+      return false
+    }
+  }
+  return Object.fromEntries(methods.map(({ method }) => [method, (ctx, ...args) => {
+    const invocation = ctx?.invocation
+    const peer = invocation?.peer
+    const principal = peer?.principal
+    if (!principal?.kind || !matchesRequest(invocation, method)) {
+      throw new Error('Forbidden: missing or mismatched remote invocation.')
+    }
+    // Gateway fixes the principal on the Peer, not in request args. Neither a
+    // session grant nor a global action grant makes a non-owner the Host owner.
+    if ((method === 'updateGlobal' || method === 'updatePricingOverride')
+        && (!Object.hasOwn(principal, 'kind') || principal.kind !== 'owner' || invocation.peer.signal?.aborted)) {
+      return { ok: false, error: 'Forbidden: only the host owner can change global settings or pricing.' }
+    }
+    const canAccessSession = createSessionAccessCheck(ctx, invocation)
+    const api = createOrchestratorRemote({ ...remoteDependencies, canAccessSession }, shared)
+    if (method !== 'getState') return api[method](...args)
+
+    // Host-wide usage belongs only on this reply, never on the shared snapshot
+    // or in the Remote core (which also builds mutation replies and reports).
+    const { request, signal } = invocation
+    const peerSignal = peer.signal
+    const isLiveOwner = () => ctx.invocation === invocation && invocation.request === request
+      && matchesRequest(invocation, method) && invocation.peer === peer && peer.principal === principal
+      && Object.hasOwn(principal, 'kind') && principal.kind === 'owner'
+      // For host usage, require independent peer and request lifetimes.
+      && peerSignal !== signal && peer.signal === peerSignal && invocation.signal === signal
+      && liveSignal(peerSignal) && liveSignal(signal)
+    const ownerAtEntry = isLiveOwner()
+    const [sessionId] = args
+    return api.getState(sessionId).then(state => {
+      // Session permission is independent of ownership, including after the catalog wait.
+      if (sessionId != null && sessionId !== '' && !canAccessSession(sessionId)) {
+        throw new Error('Forbidden: caller does not have access to this session.')
+      }
+      if (!ownerAtEntry || !isLiveOwner() || typeof readHostLlmStreamAttempts !== 'function'
+          || typeof readHostLlmStreamEvents !== 'function') return state
+      const hostLlmStreamAttempts = readHostLlmStreamAttempts()
+      if (!hostLlmStreamAttempts) return state
+      const hostLlmStreamEvents = readHostLlmStreamEvents()
+      if (!Array.isArray(hostLlmStreamEvents)) return state
+      return { ...state, hostLlmStreamAttempts, hostLlmStreamEvents }
+    })
+  }]))
+}
+
 export default class OrchestratorService extends Service {
-  static inject = ['agents', 'llm', 'tools', 'systemPrompt']
+  static inject = ['agents', 'llm', 'tools', 'systemPrompt', 'remoteAccess']
 
   static Config = z.object(buildSchemasteryShape(z))
+
+  #hostStreams
 
   constructor(ctx, config = {}) {
     super(ctx, 'orchestrator')
@@ -23,7 +86,8 @@ export default class OrchestratorService extends Service {
     this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
-    this._canAccessSession = createSessionAccessCheck(ctx)
+    // Background lifecycle hooks are local, never a substitute for Remote identity.
+    this._localSessionAccess = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
       store: this.store,
       llm: ctx.llm,
@@ -35,20 +99,21 @@ export default class OrchestratorService extends Service {
       getSessionUsd: createSessionUsdReader({
         telemetry: this.telemetry,
         store: this.store,
-        canAccessSession: this._canAccessSession,
+        canAccessSession: this._localSessionAccess,
       }),
       logger: ctx.logger,
     })
-    this.remote = createOrchestratorRemote({
+    this.remote = bindRequests({
       store: this.store,
       telemetry: this.telemetry,
       observations: this.observations,
       controller: this.controller,
       llm: ctx.llm,
+      readHostLlmStreamAttempts: () => this.#hostStreams?.readHostLlmStreamAttempts(),
+      readHostLlmStreamEvents: () => this.#hostStreams?.readHostLlmStreamEvents(),
       getAgents: () => (typeof ctx.agents.list === 'function' ? ctx.agents.list() : []),
       getAgent: (id) => (typeof ctx.agents.get === 'function' ? ctx.agents.get(id) : undefined),
       syncAgentModelForPhase: (agent) => this.controller.syncAgentModelForPhase(agent),
-      canAccessSession: this._canAccessSession,
     })
     this.typertRemote = bindTypertRemote(this, 'orchestrator')
   }
@@ -63,15 +128,25 @@ export default class OrchestratorService extends Service {
     // Planning with an audit entry (mirrors `onInboxInserted`).
     this.controller.reconcileColdRestart()
 
-    wireOrchestratorHost({
+    const { createOnlyTarget } = this.config
+    let isAgentLoopRequest
+    if (createOnlyTarget !== undefined) {
+      // Keep the strict gates installed even on hosts without the loop marker.
+      try { isAgentLoopRequest = (await import('@deepseek-ai/dsh-llm')).isAgentLoopRequest }
+      catch { /* the strict pre-step gate will reject */ }
+    }
+    this.#hostStreams = wireOrchestratorHost({
       ctx: this.ctx,
+      maxHostModelAttempts: this.config.maxHostModelAttempts,
+      createOnlyTarget,
+      isAgentLoopRequest,
       controller: this.controller,
       store: this.store,
       telemetry: this.telemetry,
       observations: this.observations,
       contracts: this.contracts,
       defineTool,
-      canAccessSession: this._canAccessSession,
+      canAccessSession: this._localSessionAccess,
     })
   }
 
@@ -80,51 +155,51 @@ export default class OrchestratorService extends Service {
   // Signatures stay simple (no defaults/destructuring/rest) for the typert gateway.
 
   async getCatalog(force) {
-    return this.remote.getCatalog(force)
+    return this.remote.getCatalog(this.ctx, force)
   }
 
   async getState(sessionId) {
-    return this.remote.getState(sessionId)
+    return this.remote.getState(this.ctx, sessionId)
   }
 
   async updateGlobal(patch) {
-    return this.remote.updateGlobal(patch)
+    return this.remote.updateGlobal(this.ctx, patch)
   }
 
   async updateSession(sessionId, patch) {
-    return this.remote.updateSession(sessionId, patch)
+    return this.remote.updateSession(this.ctx, sessionId, patch)
   }
 
   async resetSession(sessionId) {
-    return this.remote.resetSession(sessionId)
+    return this.remote.resetSession(this.ctx, sessionId)
   }
 
   async forceHandback(sessionId) {
-    return this.remote.forceHandback(sessionId)
+    return this.remote.forceHandback(this.ctx, sessionId)
   }
 
   async getTelemetry(sessionId) {
-    return this.remote.getTelemetry(sessionId)
+    return this.remote.getTelemetry(this.ctx, sessionId)
   }
 
   async updatePricingOverride(modelKey, pricing) {
-    return this.remote.updatePricingOverride(modelKey, pricing)
+    return this.remote.updatePricingOverride(this.ctx, modelKey, pricing)
   }
 
   async stopWorker(sessionId, workerId) {
-    return this.remote.stopWorker(sessionId, workerId)
+    return this.remote.stopWorker(this.ctx, sessionId, workerId)
   }
 
   async compactSession(sessionId) {
-    return this.remote.compactSession(sessionId)
+    return this.remote.compactSession(this.ctx, sessionId)
   }
 
   async generateBrief(sessionId) {
-    return this.remote.generateBrief(sessionId)
+    return this.remote.generateBrief(this.ctx, sessionId)
   }
 
   async exportReport(format, sessionId) {
-    return this.remote.exportReport(format, sessionId)
+    return this.remote.exportReport(this.ctx, format, sessionId)
   }
 }
 

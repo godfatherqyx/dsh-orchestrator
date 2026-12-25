@@ -14,8 +14,56 @@ function splitArgs(raw) {
   return tokens
 }
 
-function renderStatus(controller, sessionId) {
-  const snap = controller.getSnapshot(sessionId)
+const progressStages = new Map([
+  ['progress_unknown', 'Progress unknown. Next: Check the available evidence.'],
+  ['evidence_inconsistent', 'Conflicting evidence. Next: Verify the results before relying on them.'],
+  ['guard_stopped', 'Guard stopped the task. Next: Check side effects and reconcile pending actions manually. Do not retry automatically.'],
+  ['interrupted_reconcile', 'Interrupted. Next: Check what ran before taking any action. Verify the previous result. Do not resend blindly.'],
+  ['environment_blocked', 'Environment blocked. Next: Check the prerequisites.'],
+  ['check_failed', 'Check failed. Next: Review the failed check.'],
+  ['checking', 'Checking. Next: Wait for the results.'],
+  ['awaiting_review_and_human', 'Awaiting review and human confirmation. Next: Obtain both decisions.'],
+  ['awaiting_review', 'Awaiting review. Next: Wait for the review decision.'],
+  ['awaiting_human', 'Awaiting human confirmation. Next: Ask for confirmation.'],
+  ['awaiting_final_review', 'Awaiting final review. Next: Wait for the final decision.'],
+  ['paused', 'Paused. Next: Check why work paused.'],
+  ['abandoned', 'Abandoned. Next: Confirm whether a new task is needed.'],
+  ['completed', 'Completed. Next: Review the deliverables.'],
+  ['in_progress', 'In progress. Next: Check the remaining items.'],
+])
+
+function progressLine(progress, hasContract) {
+  if (progress == null && !hasContract) return null
+  const unconfirmed = '- Task progress: Unconfirmed.'
+  if (!progress || typeof progress !== 'object' || Array.isArray(progress) || Object.keys(progress).length !== 5
+    || !['v', 'stage', 'verified', 'total', 'complete'].every(key => Object.hasOwn(progress, key))) return unconfirmed
+  const { v, stage, verified, total, complete } = progress
+  if (v !== 1 || !progressStages.has(stage)) return unconfirmed
+  const message = progressStages.get(stage)
+  if (stage === 'guard_stopped' && complete === false && verified === null && total === null) return `- Task progress: Unconfirmed. ${message}`
+  if (stage === 'progress_unknown' || stage === 'evidence_inconsistent') return `- Task progress: ${message}`
+  if (!Number.isSafeInteger(verified) || !Number.isSafeInteger(total)
+    || verified < 0 || verified > total
+    || (stage === 'completed' ? complete !== true || total === 0 || verified !== total : complete !== false)) {
+    return unconfirmed
+  }
+  return `- Task progress: ${verified}/${total} verified. ${message}`
+}
+
+function readStatus(controller, sessionId, canAccessSession) {
+  try {
+    if (typeof canAccessSession !== 'function' || canAccessSession(sessionId) !== true) return null
+    const snap = controller.getSnapshot(sessionId)
+    if (canAccessSession(sessionId) !== true) return null
+    const progress = controller.getTaskProgress?.(sessionId, canAccessSession)
+    const text = renderStatus(controller, snap, progress)
+    return canAccessSession(sessionId) === true ? text : null
+  } catch {
+    return null
+  }
+}
+
+function renderStatus(controller, snap, progress) {
   const eff = snap.effective
   const s = snap.session
   const caps = snap.hostCapabilities || (typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null)
@@ -36,13 +84,10 @@ function renderStatus(controller, sessionId) {
     `- Require user approval: ${eff.requireUserApproval ? 'on' : 'off'}`,
     `- Read-only in Plan phase: ${eff.enforceReadOnlyInPlan ? 'on' : 'off'}`,
     `- Contract mode: ${eff.contractMode || 'off'}`,
+    '- The host owner can view llm/stream usage in the sidebar. It is shared across sessions for the plugin lifetime and does not measure HTTP requests or costs.',
   ]
-  if (s?.contract) {
-    lines.push(`- Contract status: work=${s.contract.workStatus}, verify=${s.contract.verificationStatus} (${s.contract.verifiedItems}/${s.contract.totalItems} verified)`)
-    if (s.contract.pendingActionId) {
-      lines.push(`- Pending contract action: ${s.contract.pendingActionId} (run /orchestrator contract reconcile)`)
-    }
-  }
+  const progressText = progressLine(progress, Boolean(s?.contract))
+  if (progressText) lines.push(progressText)
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
   if (s?.lastBilledInput > 0) {
     const ch = s.contextHealth
@@ -139,7 +184,8 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
 }
 
 /** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
-export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession = () => true, runtimeCostsByKey = null }) {
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession: statusAccess, runtimeCostsByKey = null }) {
+  const canAccessSession = statusAccess === undefined ? () => true : statusAccess
   const sessionId = agent?.id
   if (!sessionId) {
     return { kind: 'error', text: 'No active session.' }
@@ -162,7 +208,10 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'status') {
-    return { kind: 'success', text: renderStatus(controller, sessionId) }
+    const text = readStatus(controller, sessionId, statusAccess)
+    return text === null
+      ? { kind: 'error', text: 'Session status unavailable.' }
+      : { kind: 'success', text }
   }
 
   if (sub === 'on') {
@@ -681,7 +730,8 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
     controller.syncAgentModelForPhase(agent)
-    return { kind: 'success', text: `Session overrides cleared.\n${renderStatus(controller, sessionId)}` }
+    const text = readStatus(controller, sessionId, statusAccess)
+    return { kind: 'success', text: text === null ? 'Session overrides cleared.' : `Session overrides cleared.\n${text}` }
   }
 
   return { kind: 'error', text: `Unknown subcommand "${sub}".\n${renderHelp()}` }

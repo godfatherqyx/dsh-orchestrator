@@ -221,7 +221,7 @@
                 })),
             activeSession.verification?.command && h('div', { className: 'dsho-row', style: { marginTop: 12, gap: 8, flexWrap: 'wrap' } },
               h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
-              h('span', { className: `dsho-badge ${activeSession.verification.status === 'failed' ? 'warn' : 'plan'}` }, activeSession.verification.status),
+              h('span', { className: `dsho-badge ${activeSession.verification.status === 'failed' ? 'warn' : 'plan'}` }, verificationLabel(t, activeSession.verification.status)),
             ),
             activePlanText && h('details', { style: { marginTop: 12 } },
               h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
@@ -232,4 +232,3 @@
         ),
       )
     }
-

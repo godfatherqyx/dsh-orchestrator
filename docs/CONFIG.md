@@ -1,6 +1,6 @@
 # Configuration reference
 
-All values below are defined once in [`src/config-fields.js`](../src/config-fields.js) and derived into the plugin's schemastery `Config`, the persisted global defaults, and per-session overrides. `scripts/check-docs.mjs` asserts every policy key appears in this file.
+[`src/config-fields.js`](../src/config-fields.js) defines the plugin's schemastery `Config`. Only policy fields feed persisted defaults and eligible session overrides. `scripts/check-docs.mjs` checks both policy and host keys.
 
 ## Policy fields
 
@@ -26,7 +26,7 @@ Keys marked `yes` in **Session override** can be overridden per session: the com
 
 ## Host-only config fields
 
-These come from `cordis.patch.yml` / schemastery config and are not persisted policies. They supply fallback Planner/Executor/Reviewer routes when no persisted route exists.
+These fields come from host configuration, not persisted policies or session overrides. Route fields supply fallbacks when no persisted route exists. **`maxHostModelAttempts` and `createOnlyTarget` are both off by default.** Omit either field to leave that control off; do not substitute zero, null or an empty path.
 
 | Key | Meaning |
 |---|---|
@@ -36,12 +36,36 @@ These come from `cordis.patch.yml` / schemastery config and are not persisted po
 | `reviewerProvider`, `reviewerModel`, `reviewerReasoningEffort` | Optional fallback Reviewer route for Final Review (defaults to Planner when unset). |
 | `overridePersisted` | When true, host config overrides persisted global settings at startup. |
 | `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |
+| `maxHostModelAttempts` | Optional positive safe integer. Caps `llm/stream` admissions across all sessions on this Cordis host for one plugin lifetime. Omit for no plugin cap. Does not enable strict mode or cap other hosts. |
+| `createOnlyTarget` | Optional fixed canonical local absolute file path. Enables dedicated strict mode; omit for ordinary tool policy. Only native `write` may create this one target with `createIfAbsent`. Use the exact absolute path, or the bare basename only from its parent directory. No overwrite, edit, delete, move, patch, shell, remote tools or aliases. |
+
+### Dedicated strict mode
+
+Use only a trusted blank host with one main Agent, one session and one request at a time. No interfering plugins, children, external connections or automatic restarts. For strict acceptance verify **both** fields, a stable exclusive directory without symlinks, a read-only sandbox and per-write approval separate from plan approval. Without a sandbox, ordinary `write` may create exclusively without prompting. Neither field grants access or confines reads, searches or internal host I/O. The separate host template is not part of this package or permission to load it.
+
+- Inherit exactly native `read`, `glob`, `grep` and `write`. Add `orchestrator_contract` only at Agent scope when admitted for the actual role. No legacy handoff, handback or planning nudges, even if ordinary eligibility would fall back. Confirm `contractMode: on`, `executionMode: auto`, both routes and the actual declarations. An approved `submit` does not let the planning batch write. Execution requires a fresh step and tool snapshot.
+- The [LLM peer](LIMITATIONS.md#compatibility) must be the same instance used by the loop. Check scoped tool objects, schemas and rendered instructions, not just names. Visible contamination can reject before a step; final schema or history drift can reject at stream entry **after** step start but before the quota gate.
+- A recognized live-batch violation locks dispatch for this plugin lifetime, even if cancellation or saving fails. This is **not** a promise that every refusal stops a turn. See [stop and recovery boundaries](LIMITATIONS.md#strict-file-acceptance).
+
+### Reading the host limit
+
+The existing `getState(sessionId)` and global `getState()` RPC replies can include two read-only fields. The caller must be the host owner at entry and return, with the same invocation, peer and principal and two distinct, live abort signals (peer and request). Session access is checked independently. Missing authorization, revocation, invalid signals or a retired binding prevent disclosure; absence is not a zero count. No new RPC, model call or catalog lookup is needed for these fields. Existing `getState` pricing may still consult the provider catalog on a cold cache; do not assume zero network activity.
+
+| Field | Interpretation |
+|---|---|
+| `hostLlmStreamAttempts` | `enabled`, `limit`, `used`, `remaining`, `blocked`. When disabled, `enabled: false` and all four numbers are `null`. When enabled, `remaining = limit - used`. `blocked` counts actual over-limit refusals (`ORCHESTRATOR_REQUEST_LIMIT`), not exhaustion or other denials. |
+| `hostLlmStreamEvents` | Up to 20 sanitized in-memory entries, oldest first, each with `code` (`ADMITTED` or `LIMIT_REJECTED`), `used`, `remaining`, `blocked`. Empty when disabled. Not an audit log. |
+
+Strict stream validation runs first. Each attempt admitted at the quota gate reserves a slot synchronously before downstream dispatch, including retries, auxiliary and child streams **if they reach that gate**. Failures do not refund slots. Earlier refusals increment neither `used` nor `blocked`. These are not adapter calls, HTTP requests, billed attempts, steps or costs. Unloading removes the cap and events; reloading resets the counter. Never reload to clear a stop or replenish quota. See [sidebar examples](TASK-PROGRESS.en.md).
+
+**Contract checks.** With no supported shell (including create-only mode), or when `self` stays in Planning with `blockShellInPlan` enabled, reject infeasible checks, including plans awaiting binding and `verifyCommand`. Do not drop or weaken checks. Withdraw undispatched work and preserve earlier pending actions for reconciliation.
 
 ## Saving and effect
 
-- Global settings are saved by `updateGlobal` (UI: Control Center) and flushed atomically to `state.json`.
+- Only the host owner can change global settings (`updateGlobal` in Control Center) or model pricing (`updatePricingOverride`). Global settings are flushed atomically to `state.json`.
 - Session overrides are saved by `updateSession` (composer pill for exposed controls, `/orchestrator ...` slash commands, or direct RPC) into the same file.
-- `contractMode: "on"` setting vs activation: `record`/`on` apply from the next new task, while `off` disables new contract dispatches immediately. Before contract activation, `on` requires an eligible session (`enabled` + `planner` + `executor`, `executionMode === 'auto'`, non-`direct`, zero active workers, context `< autoIsolatedContextTokens`, and `hostCapabilities.contractReady !== false`); Ready sessions that do not meet contract activation criteria fall back to legacy `orchestrator_handoff_to_executor` (a handoff cannot execute while not ready; previously entered sessions may still list legacy tools); normal in-loop actions settle within the contract loop, whereas stalled/leftover unresolved `pendingActionId`s block new dispatches until resolved via `/orchestrator contract reconcile` (run read-only preview first, then supply exact `--task`, `--gen`, and `--action` to `--settle` only when matching terminal evidence exists, or `--abandon` after human inspection of workspace side effects, archiving as `abandoned_unverified` rather than acceptance pass).
+- `contractMode: "on"` setting vs activation: `record`/`on` apply from the next new task, while `off` disables new contract dispatches immediately. Before contract activation, `on` requires an eligible session (`enabled` + `planner` + `executor`, `executionMode === 'auto'`, non-`direct`, zero active workers, context `< autoIsolatedContextTokens`, and `hostCapabilities.contractReady !== false`). Only ordinary mode allows ready but ineligible sessions to fall back to legacy `orchestrator_handoff_to_executor`.
+- Normal in-loop actions settle within the contract loop. Stalled/leftover unresolved `pendingActionId`s block new dispatches. Preview `/orchestrator contract reconcile` read-only first. Where permitted, use the exact `--task`, `--gen` and `--action` for `--settle` only with matching terminal evidence, or `--abandon` after human inspection of workspace side effects (`abandoned_unverified`, not acceptance). A guard stop requires manual review, not a forced settlement or restart.
 - `reset` (slash command / UI) removes **all** session-overridable policy keys as well as session route overrides (`planner`, `executor`, `reviewer`).
 - Changing routes or enabling a session immediately re-syncs any idle agent's model.
 - Pricing overrides are kept separately in `state.json` under `pricingOverrides`; keys `__proto__`, `constructor`, and `prototype` are rejected.

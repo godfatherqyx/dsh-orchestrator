@@ -366,9 +366,11 @@ export function aggregateSessionTelemetry(telemetryStore, sessionId, { canAccess
     sessionStepGroups.push(cTel.steps.slice())
     mergedSteps.push(...cTel.steps)
     const cCost = calculateStepsCost(cTel.steps, overrides, runtimeCostsByKey)
+    const sessions = telemetryStore.data?.sessions
+    const child = sessions && Object.hasOwn(sessions, cid) ? sessions[cid] : undefined
     childSessions.push({
       sessionId: cid,
-      workerKind: telemetryStore.data?.sessions?.[cid]?.workerKind || 'subagent',
+      workerKind: child?.workerKind || 'subagent',
       stepCount: cTel.summary.stepCount,
       attemptCount: cTel.summary.attemptCount,
       total: cTel.summary.total,

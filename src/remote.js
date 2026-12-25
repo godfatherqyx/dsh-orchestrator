@@ -2,7 +2,7 @@
  * Typert remote-method core, extracted from index.js so it can be unit-tested
  * without resolving host packages (@deepseek-ai/cordis, dsh-tools, typert).
  *
- * OrchestratorService keeps the 9 public methods with their simple signatures
+ * OrchestratorService keeps the 12 public methods with their simple signatures
  * (required by the typert gateway) and delegates here. All dependencies are
  * injected explicitly; no `ctx` or host service is imported.
  */
@@ -31,34 +31,32 @@ export function createOrchestratorRemote({
   getAgent = () => undefined,
   syncAgentModelForPhase = () => false,
   canAccessSession = () => true,
-} = {}) {
-  let catalogCache = null
-  let catalogInflight = null
-  const mutationQueues = new Map()
+} = {}, shared = { mutationQueues: new Map() }) {
+  const { mutationQueues } = shared
 
   async function ensureCatalogRaw(force = false) {
     const now = Date.now()
-    if (!force && catalogCache && (now - catalogCache.ts) < 15000) {
-      return catalogCache.raw
+    if (!force && shared.catalogCache && (now - shared.catalogCache.ts) < 15000) {
+      return shared.catalogCache.raw
     }
-    if (!force && catalogInflight) {
-      return catalogInflight
+    if (!force && shared.catalogInflight) {
+      return shared.catalogInflight
     }
     const p = (async () => {
       const raw = await fetchModelCatalog(llm)
-      catalogCache = { ts: Date.now(), raw }
+      shared.catalogCache = { ts: Date.now(), raw }
       return raw
     })()
-    if (!force) catalogInflight = p
+    if (!force) shared.catalogInflight = p
     try {
       return await p
     } finally {
-      if (catalogInflight === p) catalogInflight = null
+      if (shared.catalogInflight === p) shared.catalogInflight = null
     }
   }
 
   async function ensureRuntimeCostsByKey() {
-    if (catalogCache?.raw) return extractRuntimeCostsByKey(catalogCache.raw)
+    if (shared.catalogCache?.raw) return extractRuntimeCostsByKey(shared.catalogCache.raw)
     if (llm && typeof llm.listProviders === 'function') {
       try {
         const raw = await ensureCatalogRaw(false)
@@ -73,7 +71,7 @@ export function createOrchestratorRemote({
   function computeSessionPairEconomics(sessionId, snap, overrides, runtimeCosts) {
     if (!snap?.effective?.planner || !snap?.effective?.executor) return null
     const agg = aggregateSessionTelemetry(telemetry, sessionId, {
-      canAccessSession,
+      canAccessSession: sessionAllowed,
       overrides,
       runtimeCostsByKey: runtimeCosts,
     })
@@ -112,7 +110,7 @@ export function createOrchestratorRemote({
   }
 
   function currentRuntimeCostsByKey() {
-    return catalogCache?.raw ? extractRuntimeCostsByKey(catalogCache.raw) : {}
+    return shared.catalogCache?.raw ? extractRuntimeCostsByKey(shared.catalogCache.raw) : {}
   }
 
   function buildStorageHealth() {
@@ -160,13 +158,13 @@ export function createOrchestratorRemote({
   function buildImpactAndSessions() {
     const overrides = store.getPricingOverrides()
     const runtimeCosts = currentRuntimeCostsByKey()
-    const rawSessions = controller.listSessionsSummary().filter((s) => canAccessSession(s.sessionId))
+    const rawSessions = controller.listSessionsSummary().filter((s) => sessionAllowed(s.sessionId))
     const rawSessionIds = new Set(rawSessions.map((s) => s.sessionId))
 
     const hiddenChildIds = new Set()
     for (const [cid, rec] of Object.entries(telemetry.data.sessions || {})) {
       const pid = rec?.parentSessionId
-      if (!pid || !canAccessSession(cid) || !rawSessionIds.has(pid)) continue
+      if (!pid || !sessionAllowed(cid) || !rawSessionIds.has(pid)) continue
       hiddenChildIds.add(cid)
     }
 
@@ -202,7 +200,7 @@ export function createOrchestratorRemote({
 
     const sessions = rawSessions.filter((s) => !hiddenChildIds.has(s.sessionId)).map((s) => {
       const agg = aggregateSessionTelemetry(telemetry, s.sessionId, {
-        canAccessSession,
+        canAccessSession: sessionAllowed,
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
@@ -405,18 +403,22 @@ export function createOrchestratorRemote({
   }
 
   async function getState(sessionId) {
-    if (typeof sessionId === 'string' && sessionId.trim()) {
+    if (sessionId != null && sessionId !== '') {
       if (!isValidSessionId(sessionId)) {
         throw new Error('Invalid sessionId.')
       }
-      if (!canAccessSession(sessionId)) {
-        throw new Error('Forbidden: caller does not have access to this session.')
+      const requireAccess = () => {
+        if (!sessionAllowed(sessionId)) {
+          throw new Error('Forbidden: caller does not have access to this session.')
+        }
       }
+      requireAccess()
+      const runtimeCosts = await ensureRuntimeCostsByKey()
+      requireAccess()
       const snap = controller.getSnapshot(sessionId)
       const overrides = store.getPricingOverrides()
-      const runtimeCosts = await ensureRuntimeCostsByKey()
       const agg = aggregateSessionTelemetry(telemetry, sessionId, {
-        canAccessSession,
+        canAccessSession: sessionAllowed,
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
@@ -446,10 +448,15 @@ export function createOrchestratorRemote({
           snap.session.contextHealth.coldSwitchEstimateUsd = switchEst.coldPrefillUsd
         }
       }
-      return { ...snap, pairEconomics, storageHealth: buildStorageHealth() }
+      const taskProgress = typeof controller.getTaskProgress === 'function'
+        ? controller.getTaskProgress(sessionId, canAccessSession)
+        : { v: 1, stage: 'progress_unknown', verified: null, total: null, complete: null }
+      const result = { ...snap, pairEconomics, storageHealth: buildStorageHealth(), taskProgress }
+      requireAccess()
+      return result
     }
-    const snap = controller.getSnapshot(undefined)
     const runtimeCosts = await ensureRuntimeCostsByKey()
+    const snap = controller.getSnapshot(undefined)
     const { sessions, impact } = buildImpactAndSessions()
     const overrides = store.getPricingOverrides()
     const emp = impact?.empiricalDefaults || {}
@@ -535,12 +542,40 @@ export function createOrchestratorRemote({
     })
   }
 
+  // Permissions can change while an operation is queued or suspended. A failed
+  // authorization lookup is not permission to return even an error from the host.
+  function sessionAllowed(sessionId) {
+    try { return canAccessSession(sessionId) === true } catch { return false }
+  }
+
+  function forbiddenSession() {
+    return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+  }
+
+  function savedNotice() {
+    return {
+      ok: true,
+      outcome: 'saved_without_details',
+      notice: 'Changes saved. Details unavailable. Verify the current settings when access is restored. Do not resubmit.',
+    }
+  }
+
   function updateSession(sessionId, patch) {
     if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
-    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    const forbidden = forbiddenSession()
+    const allowed = () => sessionAllowed(sessionId)
+    if (!allowed()) return Promise.resolve(forbidden)
     return enqueueMutation(sessionId, async () => {
+      if (!allowed()) return forbidden
       const current = store.getEffective(sessionId)
-      const checked = await validateRoutePatch(patch, current)
+      let checked
+      try {
+        checked = await validateRoutePatch(patch, current)
+      } catch (err) {
+        if (!allowed()) return forbidden
+        throw err
+      }
+      if (!allowed()) return forbidden
       if (!checked.ok) return { ok: false, error: checked.error }
       const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
       const restore = snapshotSession(sessionId)
@@ -576,10 +611,17 @@ export function createOrchestratorRemote({
         }
       }
       const rollbackErr = await flushOrRollback(restore, 'Failed to persist session settings')
+      if (!allowed()) return rollbackErr ? forbidden : savedNotice()
       if (rollbackErr) return rollbackErr
       if (effectivePatch?.enabled === false) {
         if (typeof controller.stopAllWorkers === 'function') {
-          await controller.stopAllWorkers(sessionId)
+          try {
+            await controller.stopAllWorkers(sessionId)
+          } catch (err) {
+            if (!allowed()) return savedNotice()
+            throw err
+          }
+          if (!allowed()) return savedNotice()
         }
         if (typeof controller.clearRuntime === 'function') {
           controller.clearRuntime(sessionId)
@@ -609,51 +651,68 @@ export function createOrchestratorRemote({
         && canCompact
         && typeof controller.compactSessionNow === 'function'
       ) {
-        const cmpRes = await controller.compactSessionNow(sessionId, agent, {
-          reason: exitedDirectHighContext && !plannerModelChanged ? 'direct_exit' : 'pre_switch',
-          targetRoute: effectivePatch.planner || current?.planner,
-        })
+        if (!allowed()) return savedNotice()
+        let cmpRes
+        try {
+          cmpRes = await controller.compactSessionNow(sessionId, agent, {
+            reason: exitedDirectHighContext && !plannerModelChanged ? 'direct_exit' : 'pre_switch',
+            targetRoute: effectivePatch.planner || current?.planner,
+          })
+        } catch (err) {
+          if (!allowed()) return savedNotice()
+          throw err
+        }
+        if (!allowed()) return savedNotice()
         preSwitchCompacted = Boolean(cmpRes?.compacted)
         preSwitchCompactQueued = Boolean(cmpRes?.queued)
       }
       if (agent && !preSwitchCompactQueued && (agent.status === 'idle' || effectivePatch?.enabled === true || effectivePatch?.planner || effectivePatch?.executor || 'fallbackExecutor' in (effectivePatch || {}) || 'reviewer' in (effectivePatch || {}) || 'directExecutor' in (effectivePatch || {}))) {
         syncAgentModelForPhase(agent)
       }
+      const savedWithoutDetails = savedNotice()
+      if (!allowed()) return savedWithoutDetails
       const nextSnap = controller.getSnapshot(sessionId)
       const runtimeCosts = await ensureRuntimeCostsByKey()
+      if (!allowed()) return savedWithoutDetails
       const pairEconomics = computeSessionPairEconomics(sessionId, nextSnap, store.getPricingOverrides(), runtimeCosts)
-      return {
+      const result = {
         ok: true,
         ...(preSwitchCompacted ? { preSwitchCompacted: true } : {}),
         ...(preSwitchCompactQueued ? { preSwitchCompactQueued: true } : {}),
         ...nextSnap,
         pairEconomics,
       }
+      return allowed() ? result : savedWithoutDetails
     })
   }
 
   function resetSession(sessionId) {
     if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
-    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    if (!sessionAllowed(sessionId)) return Promise.resolve(forbiddenSession())
     return enqueueMutation(sessionId, async () => {
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
       const restore = snapshotSession(sessionId)
       store.resetSessionOverrides(sessionId)
       controller.bumpConfigGen?.(sessionId)
       const rollbackErr = await flushOrRollback(restore, 'Failed to persist session reset')
+      if (!sessionAllowed(sessionId)) return rollbackErr ? forbiddenSession() : savedNotice()
       if (rollbackErr) return rollbackErr
       const agent = getAgent(sessionId)
       if (agent && agent.status === 'idle') syncAgentModelForPhase(agent)
       const nextSnap = controller.getSnapshot(sessionId)
       const runtimeCosts = await ensureRuntimeCostsByKey()
+      if (!sessionAllowed(sessionId)) return savedNotice()
       const pairEconomics = computeSessionPairEconomics(sessionId, nextSnap, store.getPricingOverrides(), runtimeCosts)
-      return { ok: true, ...nextSnap, pairEconomics }
+      const result = { ok: true, ...nextSnap, pairEconomics }
+      return sessionAllowed(sessionId) ? result : savedNotice()
     })
   }
 
   function forceHandback(sessionId) {
     if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
-    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    if (!sessionAllowed(sessionId)) return Promise.resolve(forbiddenSession())
     return enqueueMutation(sessionId, async () => {
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
       const restore = snapshotSession(sessionId)
       const snap = controller.forceHandback(sessionId, getAgent(sessionId))
       if (snap && snap.ok === false) {
@@ -661,25 +720,28 @@ export function createOrchestratorRemote({
         return { ok: false, error: snap.error || 'Failed to hand back to Planner.' }
       }
       const rollbackErr = await flushOrRollback(restore, 'Failed to persist handback')
+      if (!sessionAllowed(sessionId)) return rollbackErr ? forbiddenSession() : savedNotice()
       if (rollbackErr) return rollbackErr
       const runtimeCosts = await ensureRuntimeCostsByKey()
+      if (!sessionAllowed(sessionId)) return savedNotice()
       const pairEconomics = computeSessionPairEconomics(sessionId, snap, store.getPricingOverrides(), runtimeCosts)
-      return { ok: true, ...snap, pairEconomics }
+      const result = { ok: true, ...snap, pairEconomics }
+      return sessionAllowed(sessionId) ? result : savedNotice()
     })
   }
 
   async function getTelemetry(sessionId) {
-    if (typeof sessionId === 'string' && sessionId.trim()) {
+    if (sessionId != null && sessionId !== '') {
       if (!isValidSessionId(sessionId)) {
         throw new Error('Invalid sessionId.')
       }
-      if (!canAccessSession(sessionId)) {
+      if (!sessionAllowed(sessionId)) {
         throw new Error('Forbidden: caller does not have access to this session.')
       }
       const overrides = store.getPricingOverrides()
       const runtimeCosts = currentRuntimeCostsByKey()
       const agg = aggregateSessionTelemetry(telemetry, sessionId, {
-        canAccessSession,
+        canAccessSession: sessionAllowed,
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
@@ -707,11 +769,12 @@ export function createOrchestratorRemote({
           ? calculateOrchestratorSavings(orchGroups, eff.planner, overrides, runtimeCosts)
           : null
       }
+      if (!sessionAllowed(sessionId)) throw new Error(forbiddenSession().error)
       return { session: sessionTel }
     }
     return {
       session: null,
-      sessions: telemetry.listSessionSummaries().filter((t) => canAccessSession(t.sessionId)),
+      sessions: telemetry.listSessionSummaries().filter((t) => sessionAllowed(t.sessionId)),
     }
   }
 
@@ -726,69 +789,92 @@ export function createOrchestratorRemote({
     })
   }
 
-  async function stopWorker(sessionId, workerId) {
-    if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
-    if (!workerId || typeof workerId !== 'string') return { ok: false, error: 'workerId is required.' }
-    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
-    if (typeof controller.stopWorker !== 'function') return { ok: false, error: 'Isolated workers are not supported.' }
-    const res = await controller.stopWorker(sessionId, workerId)
-    if (!res?.ok) return res || { ok: false, error: 'Failed to stop worker.' }
+  async function runSessionAction(sessionId, action, failure, persistLabel, includeSnapshot) {
+    if (!sessionAllowed(sessionId)) return forbiddenSession()
+    let res
+    try {
+      res = await action()
+    } catch (err) {
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
+      throw err
+    }
+    if (!sessionAllowed(sessionId)) return forbiddenSession()
+    if (!res?.ok) return res || { ok: false, error: failure }
     try {
       await store.flush()
     } catch (err) {
-      return { ok: false, error: `Failed to persist worker stop: ${err instanceof Error ? err.message : String(err)}` }
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
+      return { ok: false, error: `Failed to persist ${persistLabel}: ${err instanceof Error ? err.message : String(err)}` }
     }
-    return res
+    if (!sessionAllowed(sessionId)) return savedNotice()
+    const result = includeSnapshot ? { ...res, ...controller.getSnapshot(sessionId) } : res
+    return sessionAllowed(sessionId) ? result : savedNotice()
+  }
+
+  async function stopWorker(sessionId, workerId) {
+    if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
+    if (!workerId || typeof workerId !== 'string') return { ok: false, error: 'workerId is required.' }
+    if (!sessionAllowed(sessionId)) return forbiddenSession()
+    if (typeof controller.stopWorker !== 'function') return { ok: false, error: 'Isolated workers are not supported.' }
+    return runSessionAction(sessionId, () => controller.stopWorker(sessionId, workerId),
+      'Failed to stop worker.', 'worker stop', false)
   }
 
   function compactSession(sessionId) {
     if (!isValidSessionId(sessionId)) return Promise.resolve({ ok: false, error: 'Invalid sessionId.' })
-    if (!canAccessSession(sessionId)) return Promise.resolve({ ok: false, error: 'Forbidden: caller does not have access to this session.' })
+    if (!sessionAllowed(sessionId)) return Promise.resolve(forbiddenSession())
     if (typeof controller.compactSessionNow !== 'function') {
       return Promise.resolve({ ok: false, error: 'Session compaction is not supported by controller.' })
     }
-    return enqueueMutation(sessionId, async () => {
-      const res = await controller.compactSessionNow(sessionId, getAgent(sessionId), { reason: 'manual' })
-      if (!res?.ok) return res || { ok: false, error: 'Failed to compact session.' }
-      try {
-        await store.flush()
-      } catch (err) {
-        return { ok: false, error: `Failed to persist compaction state: ${err instanceof Error ? err.message : String(err)}` }
-      }
-      return { ...res, ...controller.getSnapshot(sessionId) }
-    })
+    return enqueueMutation(sessionId, () => runSessionAction(sessionId,
+      () => controller.compactSessionNow(sessionId, getAgent(sessionId), { reason: 'manual' }),
+      'Failed to compact session.', 'compaction state', true))
   }
 
   async function generateBrief(sessionId) {
     if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
-    if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+    if (!sessionAllowed(sessionId)) return forbiddenSession()
     if (typeof controller.generateCleanSlateBrief !== 'function') {
       return { ok: false, error: 'Brief generation is not supported by controller.' }
     }
     const overrides = store.getPricingOverrides()
     const runtimeCosts = currentRuntimeCostsByKey()
     const agg = telemetry
-      ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession, overrides, runtimeCostsByKey: runtimeCosts })
+      ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession: sessionAllowed, overrides, runtimeCostsByKey: runtimeCosts })
       : null
-    return controller.generateCleanSlateBrief(sessionId, agg?.summary || null)
+    try {
+      const brief = await controller.generateCleanSlateBrief(sessionId, agg?.summary || null)
+      return sessionAllowed(sessionId) ? brief : forbiddenSession()
+    } catch (err) {
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
+      throw err
+    }
   }
 
   async function exportReport(format, sessionId) {
     const fmt = typeof format === 'string' && format.trim().toLowerCase() === 'csv' ? 'csv' : 'json'
-    if (typeof sessionId === 'string' && sessionId.trim()) {
+    if (sessionId != null && sessionId !== '') {
       if (!isValidSessionId(sessionId)) return { ok: false, error: 'Invalid sessionId.' }
-      if (!canAccessSession(sessionId)) return { ok: false, error: 'Forbidden: caller does not have access to this session.' }
+      if (!sessionAllowed(sessionId)) return forbiddenSession()
+      let obs = null
+      if (typeof observations?.readSession === 'function') {
+        try {
+          obs = await observations.readSession(sessionId)
+        } catch (err) {
+          if (!sessionAllowed(sessionId)) return forbiddenSession()
+          throw err
+        }
+        if (!sessionAllowed(sessionId)) return forbiddenSession()
+      }
+      // Aggregate only after the read so child visibility is current as well.
       const overrides = store.getPricingOverrides()
       const runtimeCosts = currentRuntimeCostsByKey()
       const agg = telemetry
-        ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession, overrides, runtimeCostsByKey: runtimeCosts })
+        ? aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession: sessionAllowed, overrides, runtimeCostsByKey: runtimeCosts })
         : { steps: [], summary: null }
       const eff = store.getEffective(sessionId)
       const billingMode = detectBillingMode(eff?.planner?.provider, eff?.planner?.model, null, eff?.billingMode || 'auto')
-      const obs = observations && typeof observations.readSession === 'function'
-        ? await observations.readSession(sessionId)
-        : null
-      return exportTelemetryReport({
+      const report = exportTelemetryReport({
         format: fmt,
         scope: 'session',
         sessionId,
@@ -801,6 +887,7 @@ export function createOrchestratorRemote({
         },
         observationHealth: observations?.getHealth?.() || null,
       })
+      return sessionAllowed(sessionId) ? report : forbiddenSession()
     }
     const { sessions, impact } = buildImpactAndSessions()
     return exportTelemetryReport({

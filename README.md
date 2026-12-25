@@ -1,38 +1,43 @@
 <p align="center">
-  <img src="./docs/social-preview.png" alt="DSH-Orchestrator — High-Tier Planning, Low-Tier Execution for DeepSeek Harness" width="100%" />
-</p>
-
-<p align="center">
   <strong>简体中文</strong> · <a href="./README_en.md">English</a>
 </p>
 
 <h1 align="center">DSH-Orchestrator</h1>
 
 <p align="center">
-  将双阶段 <strong>Planner ↔ Executor</strong>（支持同会话 <strong>Inline</strong> 与隔离并发 <strong>Isolated Workers</strong>）、可选备用 <strong>Fallback Executor</strong> 与独立 <strong>Reviewer</strong> 原生带入 DeepSeek Harness (DSH)：<br/>
-  用顶级推理模型做只读规划，用高性价比快速模型落地与验证，兼顾 KV-Cache 保护与量化成本节省。
+  在 DeepSeek Harness (DSH) 中分配规划、执行与终审模型，按会话查看交付进度、验证证据与费用估算。
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/DeepSeek%20Harness-Plugin-3b82f6?style=flat-square" alt="DeepSeek Harness Plugin" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-10b981?style=flat-square" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/License-MIT-8b5cf6?style=flat-square" alt="MIT License" />
-  <img src="https://img.shields.io/badge/Version-0.9.0-f59e0b?style=flat-square" alt="Version 0.9.0" />
-  <a href="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml"><img src="https://github.com/godfatherqyx/dsh-orchestrator/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <img id="Version-1.0.0-rc.10" src="https://img.shields.io/badge/Version-1.0.0--rc.10-f59e0b?style=flat-square" alt="Version 1.0.0" />
 </p>
 
 ---
 
-## 为什么使用 DSH-Orchestrator？
+> **1.0.0-rc.10 是独立离线候选，未发布、未安装、未经实机验证。** 基点 `6655a04`，原本地 `1.0.0` 另行封存。按 SemVer，RC10 低于 `1.0.0`，不能指望自动升级。无安装许可；不要假定存在远端版本、标签或市场入口。截图仅在仓库中。[本地包预检](docs/INSTALL.md) · [升级与回退](docs/UPGRADE-1.0.0.zh.md)
+>
+> **严格文件验收尚未放行。** 仅配置 `createOnlyTarget` 的专用宿主启用越界锁停与按角色核查工具；取消不保证成功，也不能撤销已启动的操作。下一关（真实 DSH、进程内模拟适配器、零外联）、实机验收和发布均须分别另获授权。[变更](CHANGELOG.md) · [强停边界](docs/LIMITATIONS.md#strict-file-acceptance)
 
-在真实编码任务中，全程使用昂贵的旗舰推理模型既慢又贵；而全程使用轻量模型又容易在架构设计、边界条件与多文件重构中迷失方向。
+## 快速上手
 
-**DSH-Orchestrator** 在同一个 DSH 会话内自动完成**职责分离、并行派发与动态路由**，同时支持**同会话 Inline 接力**与**隔离并发 Isolated Workers**（`spawn`，最多并行 3 路，零主会话切模税，支持 `resumeWorkerId` 复用热缓存返工）：
+以下为另获准加载后的常规用法，不是严格宿主配置或实测步骤。斜杠命令在 DSH 会话输入框使用，不在终端运行。
+
+1. 在新会话打开输入框的 **Orchestrator**，从已配置的模型中分别选择规划者和执行者，确认思考强度。宿主须提供 `remoteAccess`；只有宿主所有者能修改全局设置或价格。
+2. 输入 `/orchestrator on`，再用 `/orchestrator status` 核对路由和模式。启用编排不会自动启用契约，`contractMode` 默认 `off`。
+3. 如需逐项核验，依次使用 `/orchestrator mode auto`、`/orchestrator approve on`、`/orchestrator contract on`。在下一项新任务中确认规划者实际提交了契约；审批方案不等于授权写文件或运行命令。
+4. 示例：“把这段通知压缩成两句，保留两个时间点，只返回正文，不改文件。”附上通知，核对方案与结果。对照右侧[任务进度](docs/TASK-PROGRESS.zh.md)和 `/orchestrator status`；有未决动作先用 `/orchestrator contract reconcile` 只读核对，不要重发。
+
+## 模型分工与执行路径
+
+普通交接可在同一会话执行（`inline`），也可通过 `spawn` 交给隔离 Worker（`isolated`，默认最多并行 3 路）。契约路径仅适用于符合条件的 `auto` 会话，使用 `inline` 或 `self`，不覆盖直连和隔离 Worker。下文常规功能和旧交接均不扩大严格专用宿主的权限。
 
 | 阶段 / 角色 | 角色定位 | 权限与能力 | 典型模型搭配 |
 | :--- | :--- | :--- | :--- |
 | **Planning** | 旗舰规划者 | 启用结构化白名单只读守卫（命令解包、管道拦截与不可解析参数 Fail-Closed），专注读码调研、制定结构化方案与交接契约 | Claude Opus / GPT-6.2 / Gemini Pro / Qwen Max |
-| **Execution（`Inline` / `Isolated Workers`）** | 高速经济执行者 | **Inline** 在同会话解锁全工具按步落地；**Isolated** 通过 `spawn` 派发独立干净 Worker 并发执行，零主会话 Planner 切模税，带 `targetFiles` 冲突护栏与 `resumeWorkerId` 热缓存返工 | DeepSeek Flash / Qwen Coder / Gemini Flash |
+| **Execution（`Inline` / `Isolated Workers`）** | 执行者 | 仅使用宿主允许的工具。隔离 Worker 支持 `targetFiles` 冲突检查与 `resumeWorkerId` 返工，隔离上下文不等于隔离文件系统 | DeepSeek Flash / Qwen Coder / Gemini Flash |
 | **Fallback Executor（可选备用执行者）** | 故障无缝接替 | 主 Executor 遭遇 429 限流或上游报错时自动切换续跑，并支持执行中途平滑换模恢复 | 同档位备用快速模型 |
 | **Final Review（可选独立 Reviewer）** | 严谨代码审查者 | 默认沿用 Planner，也可单独指定 Reviewer 在只读 `reviewing` 阶段核查 `git diff`、越界写入与真实前台 Bash 退出码（`tools/post-execute`）；Planner 自审与独立 Reviewer 均受 `maxFinalReviewRounds`（默认 2 轮）上限约束 | 沿用 Planner 或 GPT Codex / Claude Opus |
 | **Handback & Checkpoint** | 自动回退与检查点 | 遇到 `Re-plan if:`、连续工具报错熔断或每 N 步自动切回 Planner 复核 | 自动状态机 + 工具拦截 |
@@ -42,14 +47,15 @@
 ```mermaid
 flowchart LR
     U["用户发起请求"] --> P["Planner（只读守卫）"]
-    P -->|"Inline 交接"| E["Inline Executor（同会话解锁）"]
-    P -->|"Isolated 派发 (spawn)"| W["Isolated Workers（隔离并发，零切模税）"]
+    P -->|"Inline 交接"| E["Inline Executor（同会话）"]
+    P -->|"普通交接 (spawn)"| W["Isolated Workers（独立上下文）"]
     E -->|"429 / 错误自动切换"| F["Fallback Executor"]
     F --> E
     E -->|"阻塞 / 熔断 / 每 N 步"| P
-    E -->|"高上下文空闲压缩 (compactNow)"| R["Final Review（Planner / 独立 Reviewer，只读）"]
+    E -->|"交付后按策略终审"| R["Final Review（Planner / 独立 Reviewer）"]
     W -->|"完成并回传摘要"| R
-    R -->|"通过"| D["Done"]
+    R -->|"仍需人工确认"| H["等待人工确认"]
+    R -->|"所有要求满足并结算"| D["已完成"]
     R -->|"发现明确缺陷（最多 2 轮）"| E
     R -->|"resumeWorkerId 热缓存返工"| W
 ```
@@ -93,10 +99,6 @@ flowchart LR
 
 ### 1. 控制中心与思考强度选择
 
-<p align="center">
-  <img src="./docs/control-center.png" alt="Control Center & Thinking Effort Selection" width="100%" />
-</p>
-
 - **三步新手引导、一键场景预设与执行模式卡片**：首次打开提供 3 步引导与「一键套用推荐组合」，内置 3 套场景预设（`日常省钱均衡（推荐）` / `大工程多波次重构` / `高可靠严审模式`）、`Auto / Inline / Isolated` 执行模式卡片（含 `maxParallelWorkers`），以及实时**宿主能力健康条**（检测 `ctx.compaction` 空闲压缩与 `ctx.subagents` + `spawn` 隔离 Worker 可用性）与存储健康告警（损坏文件自动备份提示 / 新版本拒覆写保护）。
 - **四角色路由、思考强度与往返回本测算**：分别为 **Planner**、**Executor**、可选 **Fallback Executor** 与可选 **Reviewer**（仅在 Final Review 阶段启用，默认沿用 Planner）选择任意已注册供应商的模型与 **思考强度**，由服务端权威计算**价差倍数与往返回本步数**（同时呈现热返回与冷返回回本步数，价差 `<3×` 时自动给出按量 API 收益预警）。
 - **底部输入框快捷弹窗 & 会话右侧边栏**：无需离开对话界面，点击聊天框左下角 **Orchestrator** 胶囊即可切换开启状态、模型组合与思考强度；点击会话右上角顶栏 **Orchestrator 图标**、右侧栏 `+` 引导页或弹窗底部「侧边面板」，即可在右侧停靠/浮窗中查看下轮预测（Next-turn forecast）、`200K+` 切模税提醒、实时 **Isolated Worker 卡片**（状态、已改文件、一键停止）、直连切换、交接计划、单会话成本明细与时间线。
@@ -108,11 +110,7 @@ flowchart LR
 
 ### 2. 效果量化与成本节省（Impact）
 
-<p align="center">
-  <img src="./docs/impact-analytics.png" alt="Impact Quantification & Cost Savings" width="100%" />
-</p>
-
-不再停留在体感猜测——**Impact** 面板基于真实每步计费数据，按反事实（Counterfactual）口径精确量化编排收益：
+**Impact** 根据宿主用量记录和模型价格估算费用，再与假设全程使用规划者的成本比较。估算值不是上游账单。
 
 | 指标 | 说明 |
 | :--- | :--- |
@@ -128,10 +126,6 @@ flowchart LR
 
 ### 3. 会话与时间线检视（Sessions & Timeline）
 
-<p align="center">
-  <img src="./docs/sessions-timeline.png" alt="Sessions & Timeline Inspector" width="100%" />
-</p>
-
 采用 **Master-Detail** 分栏架构，清晰追踪每一次状态流转与单步开销：
 
 - **左侧会话列表**：支持按会话 ID、计划摘要或模型路由搜索过滤，一目了然查看当前阶段徽章（`planning` / `executing` / `reviewing` / `direct` / `off`）、步数（含已归并的子 Worker 步数）与节省金额；无缓存采样数据的会话明确显示 `—`。
@@ -142,37 +136,19 @@ flowchart LR
 
 ### 4. 自动发现可用模型与实时定价（Models & Pricing）
 
-<p align="center">
-  <img src="./docs/models-pricing.png" alt="Auto-Discovered Models & Pricing" width="100%" />
-</p>
-
 - **自动读取用户环境**：启动后自动从 DSH 运行时拉取你已配置的全部供应商与模型列表，并通过 `resolveModelInfo` 补全上下文窗口（Context Window）、视觉/多模态能力与支持的思考强度，同时读取供应商上报的运行时费用。
-- **内置 + 自定义价格覆盖**：内置主流模型输入、缓存读取、缓存写入与输出单价（$/1M tokens，内置表已校验至 `2026-12-03`）；对仅通过前缀匹配的模型标注 `approximate` 提示，同时支持在界面中直接点击 `Edit` 覆盖任意模型的自定义费率（或接入订阅制/Token Plan 实际成本）。
+- **内置 + 自定义价格覆盖**：内置主流模型输入、缓存读取、缓存写入与输出单价（$/1M tokens，内置表已校验至 `2026-12-03`）；对仅通过前缀匹配的模型标注 `approximate` 提示。宿主所有者可在界面中点击「改价」覆盖费率（或接入订阅制/Token Plan 实际成本）。
 
 ---
 
-## 快速安装
+## 文件终审与授权
 
-### 方式一：通过 DSH CLI 从 GitHub 安装（推荐）
-
-```bash
-dsh plugin add github:godfatherqyx/dsh-orchestrator
-```
-
-> 如需在指定 Profile 中安装（例如桌面端 `desktop`）：
-> ```bash
-> dsh plugin --profile desktop add github:godfatherqyx/dsh-orchestrator
-> ```
-
-安装完成后，**重启 DeepSeek Harness** 即可在左侧边栏看到 **Orchestrator** 控制中心，并在对话输入框左下角看到 **Orchestrator** 快捷按钮。
-
-### 方式二：本地源码开发安装
-
-```bash
-git clone https://github.com/godfatherqyx/dsh-orchestrator.git
-cd dsh-orchestrator
-dsh plugin --profile desktop add "$(pwd)"
-```
+- 无可用 Shell，或 `self` 仍在规划阶段且 `blockShellInPlan` 生效时，拒绝不可执行的契约检查（含待绑定计划和 `verifyCommand`），不删减检查。撤回尚未派发的动作，保留旧未决动作供核对。
+- 两个[宿主参数](docs/CONFIG.md#host-only-config-fields)默认均关闭。`createOnlyTarget` 要求可信空白宿主、无干扰插件、单主会话、无外联。仅继承原生 `read`、`glob`、`grep`、`write`，本层按实际角色提供 `orchestrator_contract`，无旧交接或子 Agent。规划批次获批后也须另起执行步，原生 `write` 只许排他创建目标，写入须单独审批。
+- 若触发越界锁停，`guard_stopped` 即使满数也未完成，数量可能未知。停派发，人工核查实物与未决动作，不自动重试。`maxHostModelAttempts` 限制本次插件生命周期共享的 `llm/stream` 入场次数；宿主所有者可在会话侧栏核对已用、剩余和实际超限拦截数，不能据此推算 HTTP、步数或费用。
+- 对 `verifyBy: reviewer` 的文件交付项，`deliverAt` 须与 `writeTargets` 中的具体相对文件路径一致。退回后须实改原稿并重新终审；只改计划或原样重写不算。批准后、结算前发现文件变动，撤销批准并暂停，不自动回滚文件。
+- 冷启动归档时，暂时选中执行模型不等于授予写权限。若旧方案失效、排队的新方案被拒，模型应切回规划者。错写可能先落盘再冻结上报；这不是文件系统沙箱。
+- [使用与回退](docs/UPGRADE-1.0.0.zh.md)说明如何核对实物、修订和结算。真实文件测试须另获授权，不能沿用旧版许可。
 
 ---
 
@@ -182,7 +158,7 @@ dsh plugin --profile desktop add "$(pwd)"
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `/orchestrator status` | 查看当前会话的编排阶段、执行模式、宿主能力、Planner/Executor/Fallback/Reviewer 路由与策略状态 |
+| `/orchestrator status` | 查看当前会话的编排阶段、进度、模式、宿主能力、路由与策略；仅提示所有者到侧栏查看宿主额度，不显示全局计数 |
 | `/orchestrator usage` | 在聊天中直接输出当前会话（含归并后的子 Worker）分角色 × 分模型的 Token、缓存命中率与费用明细 |
 | `/orchestrator on` / `off` | 开启或关闭当前会话的编排器（关闭时自动停止仍在运行的 Isolated Worker） |
 | `/orchestrator mode <auto\|inline\|isolated>` | 切换执行模式（`auto` 自选、`inline` 同会话或 `isolated` 隔离 Worker） |
@@ -211,8 +187,10 @@ dsh plugin --profile desktop add "$(pwd)"
 
 ### Agent 工具（自动注入）
 
+以下是常规路径。严格专用模式不回落到旧工具；缺少预期契约时停下核对配置。
+
 - `orchestrator_handoff_to_executor`：非契约模式（`contractMode: off / record`）由 Planner（或处于 `reviewing` 阶段的独立 Reviewer）调用，提交计划或定向修复指令（支持可选 `mode` (`auto`/`inline`/`isolated`/`self`)、`resumeWorkerId`、`review` (`auto`/`required`/`skip`)、`targetFiles`、`verifyCommand`、`replanIf`）。其中 `self` 供 Planner 在主观审美/UI 手感或 `<=5` 文件微调时直接单轮执行；其余模式将控制权移交给同会话 Executor 或隔离 Worker。
-- `orchestrator_contract`：`contractMode: "on"` 且会话满足准入条件（已就绪、`executionMode === "auto"`、非 `direct`、激活前无运行中 Worker、上下文低于 `autoIsolatedContextTokens` 且 `hostCapabilities.contractReady !== false`）时的唯一契约入口（`submit` / `bind` / `review`；激活后隐藏 `orchestrator_handoff_to_executor` 并在活跃契约期间禁用 Agent 工具 `orchestrator_handback_to_planner`（不影响人工 `/orchestrator handback` 斜杠命令））。已就绪但未达契约激活条件的会话会在激活前静默回退到旧版 `orchestrator_handoff_to_executor` 路径（未就绪时不能执行交接；曾进入编排的会话仍可能看到旧工具）；契约环内正常补验或同任务裁决可直接结算，仅卡住/遗留的未决 `pendingActionId` 会阻断新派发并需人工 `/orchestrator contract reconcile`。
+- `orchestrator_contract`：`contractMode: "on"` 且会话满足准入条件（已就绪、`executionMode === "auto"`、非 `direct`、激活前无运行中 Worker、上下文低于 `autoIsolatedContextTokens` 且 `hostCapabilities.contractReady !== false`）时的唯一契约入口。按角色和阶段开放 `submit`、`bind`、`escalate` 或 `review`，执行者不能自审。激活后隐藏 `orchestrator_handoff_to_executor`，禁用 Agent 工具 `orchestrator_handback_to_planner`，不影响人工 `/orchestrator handback`。已就绪但不符合激活条件的会话回落到旧交接路径；未就绪时不能执行交接。卡住或遗留的未决 `pendingActionId` 会阻断新派发，先用 `/orchestrator contract reconcile` 只读核对。
 - `orchestrator_handback_to_planner`：Executor（或在 Direct 模式下需要升级规划时）遇到阻碍、需要决策或触发 `Re-plan if:` 时调用，带着上下文与进展切回 Planner（契约执行活跃期除外）。
 
 ---
@@ -221,14 +199,26 @@ dsh plugin --profile desktop add "$(pwd)"
 
 - 全部配置键（含 `executionMode` / `maxParallelWorkers` / `fallbackExecutor*` / `blockShellInPlan` / `maxHandoffsPerTurn` / `compactBeforePlannerTokens` / `failoverConsecutiveErrors` / `reviewer*`）与默认值见 [docs/CONFIG.md](docs/CONFIG.md)。
 - 只读守卫的真实边界、冷启动行为、成本估算假设见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md) 与 [docs/DETAIL.md](docs/DETAIL.md)。
-- 兼容性：DSH `>=0.2.2-rc.2 <0.4.0-0`、Node.js `>=22`（通过 `engines` 声明，越界会被宿主拒装/禁用）。
+- 兼容性：DSH `>=0.2.2-rc.2 <0.4.0-0`、Node.js `>=22`（`engines` 声明，不是实测范围），须有 `remoteAccess`。可选同级依赖 `@deepseek-ai/dsh-llm` 在严格模式下必需，须与 Agent 循环共用提供 `isAgentLoopRequest` 的同一模块实例。
 - 预算与统计口径：`sessionBudgetUsd` / `sessionBudgetPlannerSteps` 通过 `/orchestrator budget`（CLI）或控制中心设置、通过 `/orchestrator status` 查看，并在 UI 中展示 80% 警告 / 100% 告警软预算提醒（步数仅软提醒；`contractMode: "on"` 下仅当 `sessionBudgetUsd > 0` 时在 `orchestrator_contract submit` 派发前对当前已记会话费用执行十进制定点域检查，非预留额度亦非逐请求硬帽）。零交接纯 `self` 轮次与 `paused`/`partial`/中止契约轮次均不计入 `completedTurns`（`0, 0, 0`）：实际进入契约执行的非纯 `self` 轮次须 `deliver_done`（`verified`）才计入 `completedTurns`，而走旧路径（含 `contractMode: "on"` 未激活时回落）按旧版已结案非 `self` 执行轮次统计（不保证外部验收通过）。即使 `completedTurns === 0`，USD 花费仍正常累计，此时单轮成本为 `null`（CSV 留空）；`impact` 同时暴露 `costPerCompletedTurn` 与旧兼容别名 `costPerPassedTurn`，单会话对象与 CSV 仅暴露 `costPerPassedTurn`。
 
 ### 兼容矩阵
 
-| 插件版本 | 支持的 DSH 宿主 | Node.js | 备注 |
+历史行保留制包时的说明。RC9 后续仅一次无命令、仅评审的实机任务达到 `3/3`（`done` / `verified`），越界被拒后仍自动继续；单次容例不追认合规，不能外推至 `1.0.0` 或 RC10。[实机证据边界](docs/LIMITATIONS.md#strict-file-acceptance)
+
+| 插件版本 | 声明的 DSH 范围 | Node.js | 备注 |
 |---|---|---|---|
-| `v0.9.0`（当前） | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增 `contractMode: off \| record \| on`（默认 `off`），引入独立观测账本、SHA-256 证据链、10 级纯函数决策器与 `/orchestrator contract` 命令，保持 `telemetry.json` v1 线协议零改动。 |
+| `v1.0.0-rc.10` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独立离线候选。专用越界锁停、工具与请求核查、所有者可见的宿主额度。 |
+| `v1.0.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 仅本地构建。需要 `remoteAccess`，声明范围不代表已逐一实测。 |
+| `v1.0.0-rc.9` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布，制包时仅供离线审阅，尚未实测。后续单次实测及例外见表前说明。拒绝不可执行的契约检查，新增两个可选宿主参数，仍需 `remoteAccess`。 |
+| `v1.0.0-rc.8` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布。实机混合 4+1 达到 `4/5`，仍待人工，未完成；仅评审项场景未确认完成结算。 |
+| `v1.0.0-rc.7` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布，实机未通过，不可回退。单次接手中模型自动切换成功，文件达标，但终审被跳过，同轮进度丢失。 |
+| `v1.0.0-rc.6` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布。仅一个纯文字场景有实测记录，原候选的文件交付存在阻断。 |
+| `v1.0.0-rc.5` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 未发布，实测未完成回交。标准 DSH `0.3.0-rc.4` Web 和 Desktop 均内置 `remoteAccess`；宿主不提供该服务时插件不激活。 |
+| `v1.0.0-rc.4` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独验通过后，标准宿主实测发现插件漏声明 `remoteAccess`，导致 owner 被拒。该次独验不适用于 RC5。 |
+| `v1.0.0-rc.3` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 独验有条件 GO，仅进入发布前核查，不适用于 RC4。 |
+| `v0.9.1` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增受控回交 `escalate`、验证责任分层（`machine / reviewer / human`）、按检查绑定摘要、单次测试计划和交付物终态检查。 |
+| `v0.9.0` | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | 新增 `contractMode: off \| record \| on`（默认 `off`），引入独立观测账本、SHA-256 证据链、10 级纯函数决策器与 `/orchestrator contract` 命令，保持 `telemetry.json` v1 线协议零改动。 |
 | `v0.8.6` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 拦截 `inline` 模式 `wait_agent` 死锁（无后台子 agent 时硬拦截并明确提示 `YOU are now the Executor`）；拦截 `isolated` 运行期间的 `wait_agent` 轮询以及 `mode: "self"` / `inline` 抢占。 |
 | `v0.8.5` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | P1–P3 只读 Shell 守卫加固（先 `unwrapCommandTokens` 再拆解 `bash -c`/`xargs`/`find -exec`/`eval`/`ssh`，封堵 `CI=1`/`timeout`/`nice` 前缀绕过；细化 `sort`/`uniq`/`yq`/`sed`/`awk`/`git remote`/`gh`/`go`/`cargo`/`npm` 只读子命令；收紧 `final_review` `verifyCommand` 放行并记录审计），README 补全实测版本号、`n` 与单通过成本 |
 | `v0.8.4` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 反事实 `plannerOnlyUsd` 增加 `1.5×` Planner 平均输出封顶与 Planner 稳态命中率归一化（消除啰嗦/低缓存 Executor 虚高），补齐 `command -v`/`-V`、`uv python list|find|dir`、`exit`/`return` 只读守卫边角 |
@@ -245,7 +235,7 @@ dsh plugin --profile desktop add "$(pwd)"
 | `v0.3.1`–`v0.3.2` | `>=0.2.2-rc.2 <0.3.0-0` | `>=22` | 统一配置 SSOT、冷重启保守回落、审批与路由同意门、诚实成本口径 |
 | `v0.3.0` | `>=0.2.2-rc.2 <0.3.0-0` | `>=18`（历史声明，现已更正） | 固定版本 peer 锁定过 typert，建议升到最新版 |
 
-> **安装建议**：推荐通过 `dsh plugin add github:godfatherqyx/dsh-orchestrator` 从本仓库安装，本地开发安装与 npm 同名旧包说明见 [docs/INSTALL.md](docs/INSTALL.md)。
+> **版本核对**：以交接清单中的版本和归档 SHA-256 为准。兼容范围不是安装许可。[包身份与限制](docs/INSTALL.md)。
 
 ## 常见问题（FAQ）
 

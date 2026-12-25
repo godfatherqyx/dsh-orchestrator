@@ -2,6 +2,126 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.0.0 (2026-12-25)
+
+正式发布 `dsh-orchestrator@1.0.0`（基于 RC10 验证通过的最终代码，基点 `6655a04`）。
+
+- **P0 · 越界停止。** 仅 `createOnlyTarget` 专用模式：识别到当前批次越界即同步锁住本次插件生命周期的后续派发，尽力取消本轮。同修订落账成功才记 `paused` / `guard_violation`。`guard_stopped` 不算完成，须人工核对，不能撤销已启动的操作。
+- **P1 · 角色与请求。** 严格模式只继承四个原生文件工具，本层按角色开放契约。移除旧交接及其催促，禁止子 Agent；换角须新步。步前核查工具与提示，流入口核查实际请求；须与 Agent 循环共用同一 `@deepseek-ai/dsh-llm` 实例。[专用宿主限制](docs/LIMITATIONS.md#strict-file-acceptance)
+- **P2 · 额度。** 保留 12 个 RPC。通过所有者与双信号复核的 `getState` 可返回共享额度和最近 20 条脱敏内存事件；会话侧栏展示，状态命令只引路。不是审计日志或账单。[核对方法](docs/TASK-PROGRESS.zh.md)
+- **验证结果。** 仓库检查与全量单测 `282/282` 通过；DSH `0.3.0-rc.5` 离线隔离容器反控验收 `20/20` 通过（含 `N5`/`N6a` 真实插件守卫强停与零工作区写入、`N6b` 两步五工具投影切换、`N7c` 31/32 步长程只读、`N7d` 脏表面拦截、`N8` 受控重试双占额、`N9a-limit` 额度门 `ORCHESTRATOR_REQUEST_LIMIT`）。
+
+Official release of `dsh-orchestrator@1.0.0` (promoted from verified RC10, based on `6655a04`).
+
+- **P0 · Violation stop.** Only in dedicated `createOnlyTarget` mode, a detected violation in the current batch synchronously locks further dispatch for this plugin lifetime and requests turn cancellation. Only a successful same-revision commit records `paused` / `guard_violation`. `guard_stopped` means incomplete. Inspect manually; started work cannot be undone.
+- **P1 · Roles and requests.** In strict mode, inherit only four native file tools and offer contracts locally by role. No legacy handoff or nudges, no child Agents. Role changes require a new step. Check tools and prompts before the step and the actual request at stream entry. Use the Agent loop's own `@deepseek-ai/dsh-llm` instance. [Dedicated host limits](docs/LIMITATIONS.md#strict-file-acceptance)
+- **P2 · Quota.** Still 12 RPCs. After owner and dual-signal rechecks, `getState` can include shared counts and up to 20 sanitized events in memory. The session sidebar shows them; status only points there. Neither an audit log nor a bill. [How to check](docs/TASK-PROGRESS.en.md)
+- **Verification.** Repo checks and full unit test suite `282/282` pass; DSH `0.3.0-rc.5` isolated offline container acceptance `20/20` pass (including real plugin guard stop with zero workspace writes on `N5`/`N6a`, 2-step 5-tool projection switch on `N6b`, 31/32-step read-only run on `N7c`, dirty surface rejection on `N7d`, controlled retry double quota on `N8`, and `ORCHESTRATOR_REQUEST_LIMIT` gate on `N9a-limit`).
+
+## 1.0.0-rc.10 (历史候选 / Historical candidate)
+
+基点 `6655a04`。原本地 `1.0.0` 另行封存；本候选按 SemVer 排在它之前，不是自动升级。未发布、未安装、未经实机验证。
+
+- **P0 · 越界停止。** 仅 `createOnlyTarget` 专用模式：识别到当前批次越界即同步锁住本次插件生命周期的后续派发，尽力取消本轮。同修订落账成功才记 `paused` / `guard_violation`。`guard_stopped` 不算完成，须人工核对，不能撤销已启动的操作。
+- **P1 · 角色与请求。** 严格模式只继承四个原生文件工具，本层按角色开放契约。移除旧交接及其催促，禁止子 Agent；换角须新步。步前核查工具与提示，流入口核查实际请求；须与 Agent 循环共用同一 `@deepseek-ai/dsh-llm` 实例。[专用宿主限制](docs/LIMITATIONS.md#strict-file-acceptance)
+- **P2 · 额度。** 保留 12 个 RPC。通过所有者与双信号复核的 `getState` 可返回共享额度和最近 20 条脱敏内存事件；会话侧栏展示，状态命令只引路。不是审计日志或账单。[核对方法](docs/TASK-PROGRESS.zh.md)
+
+PM 最近一次离线单测 `282/282`（`161 + 121`）。此前的 39 项和 green9 合成组件检查曾通过，最终包由 PM 另验。以上均不是真宿主验证。真实 DSH + 进程内模拟适配器零外联、实机和发布须分关另获授权。
+
+Based on `6655a04`. The separately archived local `1.0.0` has higher SemVer precedence. Do not expect an automatic upgrade. Not published, installed or live-tested.
+
+- **P0 · Violation stop.** Only in dedicated `createOnlyTarget` mode, a detected violation in the current batch synchronously locks further dispatch for this plugin lifetime and requests turn cancellation. Only a successful same-revision commit records `paused` / `guard_violation`. `guard_stopped` means incomplete. Inspect manually; started work cannot be undone.
+- **P1 · Roles and requests.** In strict mode, inherit only four native file tools and offer contracts locally by role. No legacy handoff or nudges, no child Agents. Role changes require a new step. Check tools and prompts before the step and the actual request at stream entry. Use the Agent loop's own `@deepseek-ai/dsh-llm` instance. [Dedicated host limits](docs/LIMITATIONS.md#strict-file-acceptance)
+- **P2 · Quota.** Still 12 RPCs. After owner and dual-signal rechecks, `getState` can include shared counts and up to 20 sanitized events in memory. The session sidebar shows them; status only points there. Neither an audit log nor a bill. [How to check](docs/TASK-PROGRESS.en.md)
+
+Latest PM offline unit run: `282/282` (`161 + 121`). The earlier 39 checks and green9 synthetic component checks passed previously. Final package checks are separate and pending PM verification. None establishes real-host behavior. Real DSH with a zero-network in-process mock adapter, live testing and publication require separate new approvals.
+
+## 1.0.0 (本地构建，未发布 / Local build, unpublished)
+
+- 沿用 RC9 程序，仅更新版本与文档。1.0.0 未安装、未经实机验证。新增[从 0.9.0 或 0.9.1 升级、核验与恢复](docs/UPGRADE-1.0.0.zh.md)说明。两个[宿主限制](docs/CONFIG.md#host-only-config-fields)默认均关闭。
+- **历史记录补充：** RC9 封存后在 DSH `0.3.0-rc.4` 上完成一次仅评审、无命令的文件任务，显示 `3/3` 已完成。越界工具虽被拒绝，整轮却未按约停止。该次例外不代表合规或修复。见[已知限制](docs/LIMITATIONS.md#strict-file-acceptance)。
+- Same runtime as RC9; only the version and documentation changed. 1.0.0 has not been installed or live-tested. See [upgrade, verification and recovery from 0.9.0 or 0.9.1](docs/UPGRADE-1.0.0.en.md). Both [host controls](docs/CONFIG.md#host-only-config-fields) default to off.
+- **Update to the historical record:** After packaging, RC9 completed one reviewer-only file task without commands on DSH `0.3.0-rc.4` (`3/3`). A prohibited tool was denied but the turn did not stop as required. The one-time exception establishes neither compliance nor a fix. See [known limitations](docs/LIMITATIONS.md#strict-file-acceptance).
+
+## 1.0.0-rc.9 (未发布，仅供离线审阅 / Unreleased, offline review only)
+
+- 禁止安装、覆盖现有环境、发送真实请求或发布。实机测试须另行授权，既往授权和豁免均不沿用。
+- 三项通过离线检查：拒绝缺少可用 Shell 的契约检查；新增两个可选[宿主参数](docs/CONFIG.md#host-only-config-fields)，`maxHostModelAttempts` 限制本次插件生命周期内的模型调用尝试，`createOnlyTarget` 仅允许原生 `write` 排他创建指定文件。未实机验证，不替代上游限额、沙箱或审批。
+- Do not install, overwrite an existing environment, send live requests or publish. Live testing requires fresh authorization. No prior permissions or waivers carry over.
+- Three changes passed offline checks: reject contract checks without a usable shell and add two optional [host fields](docs/CONFIG.md#host-only-config-fields). `maxHostModelAttempts` caps model attempts for one plugin lifetime. `createOnlyTarget` restricts writes to exclusive creation of one target by native `write`. No live validation. These controls do not replace upstream limits, sandboxing or approval.
+
+## 1.0.0-rc.8 (未发布，实机未完成全部验收 / Unreleased, live acceptance incomplete)
+
+- 修复混合验收跳过终审和同轮进度丢失。[4+1 实机记录](docs/TASK-PROGRESS.zh.md)：终审批准后达到 `4/5`，仍待人工，未完成。仅评审项场景未确认完成结算。
+- Fixed skipped final review of mixed items and loss of progress within a turn. The [4+1 live case](docs/TASK-PROGRESS.en.md) reached `4/5` after final approval, still awaiting human confirmation, not complete. The reviewer-only case did not establish verified completion and settlement.
+
+## 1.0.0-rc.7 (未发布，实机未通过 / Unreleased, failed live testing)
+
+单次实机接手中，模型自动切换成功，文件达标，但终审被跳过，同轮进度丢失。不可回退到 RC7。
+
+In one live handoff, the model switched automatically and the file met requirements, but final review was skipped and progress was lost in the same turn. Do not roll back to RC7.
+
+- **请勿安装。** 退回的文件须实改并重新终审；批准后、结算前发现文件变动，撤销批准并暂停。错写可能先落盘再冻结上报，不自动回滚，也不是沙箱隔离。
+- 冷启动归档时，临时选模不授予写权限。旧方案失效且排队的新方案被拒时，模型切回规划者。真实文件测试须另获授权。[使用与回退](docs/UPGRADE-1.0.0.zh.md)。
+- **Do not install.** A returned file needs a substantive correction and fresh final review. A change detected between approval and settlement revokes approval and pauses the task. Out-of-scope writes may reach disk before the task is frozen and escalated. There is no automatic rollback or filesystem sandbox.
+- During cold-start archiving, temporary model selection does not grant write access. If the first proposal becomes stale and the queued proposal is refused, routing returns to the Planner. Live file tests require fresh authorization. [Usage and rollback](docs/UPGRADE-1.0.0.en.md).
+
+## 1.0.0-rc.6 (unreleased, historical candidate)
+
+原候选后续只实测了一个纯文字场景。文件交付仍有已知阻断，不能作为生产回退目标；该结果不适用于 RC7。
+
+Later live testing covered one text-only scenario on the original candidate. Known file delivery blockers rule it out as a production rollback target. This result does not apply to RC7.
+
+- Match contract action descriptions to each role. For a text-only contract with no target files or checks, the Executor returns only the requested text and the host handles the handoff. Delivery is not approval.
+- Keep the self-review block, escalation path and approval rules intact. Only an authorized final reviewer may issue a verdict. The host must still provide `remoteAccess`. At the time of the original RC6 handoff, live verification was pending.
+- 契约终审保护（初次交接时待验证）：若宿主无法选定终审模型或缺少回交通道，任务暂停，不授予终审权限，也不计为已核验完成。RC5 实测未观察到这一情况。
+- Contract final review safeguard (pending verification at initial handoff): if the host cannot select the final review model or has no handback channel, pause the task without authorizing final review or counting it as verified completion. This case was not observed in the RC5 smoke test.
+
+## 1.0.0-rc.5 (unreleased, blocked after smoke testing)
+
+- Declare `remoteAccess` as a required host service. Standard DSH `0.3.0-rc.4` Web and Desktop include it. The plugin does not activate if the host lacks it. Authorization and approval rules are unchanged.
+- An RC5 smoke test reached the Executor, whose attempt to call `review` on its own work was blocked. The run ended before a valid handback or final verdict.
+
+## 1.0.0-rc.4 (unreleased, blocked after independent QA)
+
+- Independent QA passed for RC4. A subsequent standard-host test exposed a missing `remoteAccess` dependency declaration in the plugin, which caused owner access to be denied. The RC4 results do not cover RC5.
+
+- Only the host owner can change global settings or model pricing. Session access alone does not authorize either write. Contract mode still defaults to `off`.
+- Add a bilingual permission message. Use consistent Chinese step and Shell labels and a neutral example model ID.
+- Keep the S1 test child's environment minimal. Only propagate `ELECTRON_RUN_AS_NODE=1` when the parent is Electron in Node mode. Refuse to launch a detected Electron executable without that flag. RC4 passed 540/540 tests on each of standalone Node 22 and Electron's Node 24; these checks do not establish host compatibility.
+- Review [permissions, peer warnings and rollback risks](docs/UPGRADE-1.0.0.en.md) · [权限、依赖提示与回退风险](docs/UPGRADE-1.0.0.zh.md). Do not expose a 0.9.1 rollback to untrusted remote users. Real-model workflows, multi-account Gateway, Windows/Linux hosts and long-running stability remain unverified.
+
+## 1.0.0-rc.3 (unreleased, independent QA: conditional GO for pre-release checks only)
+
+- The RC3 result does not apply to RC4. Independent QA reported 535/535 tests passing on standalone Node 22.23.5 and five S1 failures on Electron's Node 24.22.3 (RES-004). Four missing-peer warnings were observed in the RC3 isolated profile (RES-005).
+
+- Bind Remote checks to the current Cordis invocation, including filtered lists and exports. Share mutation queues, never caller identities. Suppress provider errors after revocation.
+- Return the canonical session key in the snapshot so the client can confirm mode and ordinary setting updates without trusting an uncorrelated response. Do not persist an extra identity field.
+- Translate verification states in both session views and clarify who decides reviews and what to do when work pauses. Document removal checks without promising link cleanup.
+
+## 1.0.0-rc.2 (internal review baseline, not released)
+
+- Recheck session access at queued work and asynchronous response boundaries. Suppress restricted details and late telemetry. A confirmed save is distinct from an unknown outcome.
+- Localize task stages, rework and mode notices. Verify previous results before resending interrupted work; inspect deliverables after completion.
+- Rehearse [upgrade and rollback from 0.9.1](docs/UPGRADE-1.0.0.en.md) · [升级与回退](docs/UPGRADE-1.0.0.zh.md). No change to default contract mode.
+
+## 1.0.0-rc.1 (internal review baseline, not released)
+
+- Inspect verified item counts and outstanding reviews in the session sidebar or with `/orchestrator status`. Contract mode remains off by default.
+- Distinguish uncertain mode changes from confirmed saves with inaccessible details. Guard against stale responses when changing sessions.
+- Reject overlapping handoffs on the same controller and parent session. Check activity and completion notices before resending; this is not durable deduplication.
+- Recheck dependent comparisons after their baseline changes. Do not reuse a successful subcommand after a retry with unknown outcome.
+
+## 0.9.1
+
+- **Foreground checks**: Plan eligible single `npm test` Jest coverage checks before binding. Protect pre-existing reports, preserve coverage thresholds, and distinguish refused dispatch from a test failure. A blank check is not permission to execute a later command.
+- **Command permission**: Stop if a supported Jest plan requires flags the user explicitly forbade. A refused or expired plan does not authorize falling back to the original command or another shell invocation in that task.
+- **Known limitation**: After scope-only approval, late binding of `npm test` with explicit coverage and cache directories is not supported by the Jest planner. A refusal means no test ran. See [how to re-plan](docs/LIMITATIONS.md#contract-mode-contractmode).
+- **Delivery**: Check artifact type, freshness, coverage evidence and unexpected files including Git-ignored output. A successful process cannot by itself verify the task. See the [scope and rollback notes](docs/UPGRADE-0.9.1.zh.md). The default remains `off`.
+
+- **Controlled escalation & slim contract protocol**: Added `action: "escalate"` with pre-OOB/in-flight/active-writer guards and conservative revision carry-over (`carryOverOnRevision`); slimmed `orchestrator_contract` via role-scoped `tools.include`, controller-bound identity/revision checks, and compact `submit` (`plan / targets / verify / replanIf`).
+- **Verification split & ledger hardening**: Split verification into `machine / reviewer / human` (`verifyBy`), fixed O8/O10 spin/late-check edge cases, rejected unreferenced `after` checks while enforcing `unverifiedAfterChecks` in `decide()` Priority 8, bound input digests per check, and blocked `escalate` on unresolved `TOOL_OUTCOME_UNKNOWN` or `background_running` side effects.
+
 ## 0.9.0
 
 - **Contract & Evidence Verification (`contractMode: off | record | on`, default `off`)**:

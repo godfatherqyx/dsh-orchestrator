@@ -63,6 +63,7 @@ async function createP0Harness(dir, {
     steer: (msg) => steered.push(msg),
     followup: (msg) => followups.push(msg),
     ctx: {
+      tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
       on(ev, fn) {
         if (!aListeners.has(ev)) aListeners.set(ev, [])
         aListeners.get(ev).push(fn)
@@ -369,6 +370,11 @@ test('P0-3 User Interrupt & Host Cancel: read-only snapshot preserved, admitted 
     h.emitCheckBash('b1', 'npm test', { output: { exitCode: 1, stdout: 'fail' }, isError: true })
 
     // User interrupts with "不要停止，继续执行" (contains 停止 but is NOT an OS cancel!)
+    const sid = h.agent.id
+    const running = h.contracts.getCached(sid)
+    const handoffsAtInterrupt = h.store.getSession(sid).totalHandoffs
+    const steersAtInterrupt = h.steered.length
+    const followupsAtInterrupt = h.followups.length
     h.controller.onInboxClaimed(h.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: '不要停止，继续执行并顺便检查边界' }] }, 2)
     assert.equal(h.store.getSession(h.agent.id).phase, 'planning')
     // Read-only guard remains active in planning
@@ -386,15 +392,48 @@ test('P0-3 User Interrupt & Host Cancel: read-only snapshot preserved, admitted 
     assert.equal(h.controller.isToolAdmitted(HANDOFF_TOOL, h.agent), false)
     assert.equal(h.controller.isToolAdmitted(HANDBACK_TOOL, h.agent), true)
 
-    // Explicit host cancel (`turn/end` `aborted`) fires 0 steer/followup calls and persists paused/cancelled
-    await h.controller.executeContract({
+    // This pre-step only yields to microtasks. Submit snapshots the old cache before
+    // the interrupt's async file write can finish, then reads behind it in the queue.
+    assert.equal(h.contracts.getCached(sid), running)
+    assert.equal(running.workStatus, 'running')
+    const continuation = {
       action: 'submit',
       plan: 'Continue a.js',
       writeTargets: ['a.js'],
       replanIf: ['If uncertain'],
       items: [{ id: 'it-1', quote: '不要停止，继续执行', expect: 'passes', checks: ['c1'] }],
       checks: [{ id: 'c1', when: 'after', command: 'npm test' }],
+    }
+    const stale = await h.controller.executeContract(continuation, { agent: h.agent })
+    assert.equal(stale.ok, false)
+    assert.equal(stale.error, 'Contract ledger changed during submission; no execution authorized.')
+    assert.equal(h.store.getSession(sid).phase, 'planning')
+    assert.equal(h.store.getSession(sid).totalHandoffs, handoffsAtInterrupt)
+    assert.equal(h.getModel().model, PLANNER.model)
+    assert.equal(h.steered.length, steersAtInterrupt)
+    assert.equal(h.followups.length, followupsAtInterrupt)
+    const rt = h.controller._runtimeFor(sid)
+    assert.equal(rt.contract, null)
+    assert.equal(rt.contractTracker, null)
+    assert.equal(rt.contractPendingAction, null)
+    assert.equal(rt.contractPendingActionId, null)
+
+    // Verify the original task on disk before the Planner proposes the requested boundary checks.
+    const interrupted = await new ContractStore({ storageDir: dir }).loadSession(sid)
+    assert.equal(interrupted.taskId, sub.taskId)
+    assert.equal(interrupted.workStatus, 'paused')
+    assert.equal(interrupted.outcome, 'user_interrupt')
+    assert.deepEqual(interrupted.riskIds, ['user_interrupt'])
+    assert.equal(interrupted.pendingActionId, null)
+    const resumed = await h.controller.executeContract({
+      ...continuation,
+      plan: 'Continue a.js and check boundary cases',
     }, { agent: h.agent })
+    assert.equal(resumed.ok, true, resumed.error)
+    assert.equal(resumed.owner, 'inline')
+    assert.equal(h.store.getSession(sid).phase, 'executing')
+
+    // Explicit host cancel (`turn/end` `aborted`) fires 0 steer/followup calls and persists paused/cancelled
     const steerBefore = h.steered.length
     const followupBefore = h.followups.length
     h.controller.onSessionEvent(h.agent.session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
@@ -403,6 +442,7 @@ test('P0-3 User Interrupt & Host Cancel: read-only snapshot preserved, admitted 
     assert.equal(h.store.getSession(h.agent.id).phase, 'planning')
     await h.flush()
     const ledger = await h.contracts.readCommitted(h.agent.id)
+    assert.equal(ledger.taskId, resumed.taskId)
     assert.equal(ledger.workStatus, 'paused')
     assert.ok(ledger.riskIds.includes('cancelled'))
   } finally {

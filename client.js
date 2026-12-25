@@ -17,6 +17,58 @@ window.__ModuleLoader__.load({
     const RIGHT_TAB_KIND = 'orchestrator'
 
     const en = {
+      "task.title": "Task Progress",
+      "task.executor": "Executor",
+      "task.workerStats": "{executor} · Steps: {steps} · Tool calls: {tools} · Files: {files}",
+      "task.verification.not-observed": "Check not observed",
+      "task.verification.not-requested": "No check requested",
+      "task.verification.criteria-only": "Criteria only",
+      "task.verification.observed-pending": "Check pending",
+      "task.verification.unconfirmed": "Check unconfirmed",
+      "task.verification.failed": "Check failed",
+      "task.verification.passed": "Check passed",
+      "task.tokens": "Tokens: {count}",
+      "task.events": "Events: {count}",
+      "task.saved": "Changes saved. Details unavailable. Verify the current settings when access is restored. Do not resubmit.",
+      "task.error": "Unable to verify session state. Refresh to retry.",
+      "task.empty": "No session detail available.",
+      "task.unconfirmed": "Session update unconfirmed. Refresh to verify current state before retrying.",
+      "task.pending": "Updating mode... Waiting for confirmation.",
+      "task.mode": "Mode update unconfirmed. Refresh to verify current state before retrying.",
+      "task.rework": "Local rework count: {count}. Check the completion notice. Do not resend.",
+      "task.access": "Access unavailable. Verify the previous result before retrying.",
+      "task.completed.label": "Completed",
+      "task.completed.next": "Review the deliverables.",
+      "task.progress_unknown.label": "Progress unknown",
+      "task.progress_unknown.next": "Refresh or inspect session state.",
+      "task.progress_unconfirmed.label": "Progress unconfirmed",
+      "task.progress_unconfirmed.next": "Legacy data lacks verified progress.",
+      "task.evidence_inconsistent.label": "Evidence inconsistent",
+      "task.evidence_inconsistent.next": "Re-check evidence before proceeding.",
+      "task.guard_stopped.label": "Stopped by guard",
+      "task.guard_stopped.next": "Task incomplete. Manually check which side effects have occurred and which are still pending. Do not retry automatically.",
+      "task.interrupted_reconcile.label": "Interrupted (reconcile)",
+      "task.interrupted_reconcile.next": "Check what ran and verify the previous result. Do not resend blindly.",
+      "task.environment_blocked.label": "Environment blocked",
+      "task.environment_blocked.next": "Resolve environment issue first.",
+      "task.check_failed.label": "Check failed",
+      "task.check_failed.next": "Inspect the failed check before deciding whether to retry.",
+      "task.checking.label": "Checking",
+      "task.checking.next": "Wait for current check to finish.",
+      "task.awaiting_review_and_human.label": "Awaiting review & approval",
+      "task.awaiting_review_and_human.next": "Wait for the review decision and human confirmation.",
+      "task.awaiting_review.label": "Awaiting review",
+      "task.awaiting_review.next": "Wait for the review decision.",
+      "task.awaiting_human.label": "Awaiting approval",
+      "task.awaiting_human.next": "Ask the designated person for confirmation.",
+      "task.awaiting_final_review.label": "Awaiting final review",
+      "task.awaiting_final_review.next": "Wait for the final decision.",
+      "task.paused.label": "Paused",
+      "task.paused.next": "Check why work paused before deciding what to do next.",
+      "task.abandoned.label": "Abandoned",
+      "task.abandoned.next": "Start a new task if still needed.",
+      "task.in_progress.label": "In progress",
+      "task.in_progress.next": "Continue current task.",
       "panel": "Orchestrator",
       "tagline": "High-tier Planner orchestrates low-tier Executor in one session",
       "refresh": "Refresh",
@@ -79,6 +131,7 @@ window.__ModuleLoader__.load({
       "preset.apply": "Apply Suggested Pair",
       "preset.caveat": "Name-based suggestion; review providers and pricing before use.",
       "preset.saveGlobal": "Save suggested routes as global defaults",
+      "global.writeDenied": "Only the host owner can change global settings or model pricing.",
       "saved.global": "Global defaults saved.",
       "saved.session": "Session settings updated.",
       "chip.tooltip": "Configure Planner ↔ Executor orchestration",
@@ -154,6 +207,17 @@ window.__ModuleLoader__.load({
       "sidepane.open": "Side Panel",
       "sidepane.guideDesc": "Live session phase, mode switch, cost breakdown, and handoff timeline",
       "sidepane.headerTooltip": "Open session Orchestrator panel",
+      "quota.title": "Host llm/stream attempt limit",
+      "quota.unlimited": "Unlimited",
+      "quota.exhausted": "Exhausted",
+      "quota.counts": "Used {used} of {limit} · Remaining {remaining} · Blocked {blocked}",
+      "quota.scope": "All sessions share this limit for the lifetime of the plugin.",
+      "quota.events": "Counting rules and recent events ({count})",
+      "quota.rules": "Each attempt reserves a slot before dispatch. Failures still count, as do retries, auxiliary calls and child streams. These counts do not measure adapter dispatches, HTTP requests, costs or steps.",
+      "quota.retention": "Only the last 20 events are kept in memory, oldest first. This is not an audit log.",
+      "quota.admitted": "Admitted",
+      "quota.rejected": "Blocked at limit",
+      "quota.event": "{result}: used {used} · remaining {remaining} · blocked {blocked}",
       "sidepane.notEnabledTitle": "Orchestrator is off in this session",
       "sidepane.notEnabledBody": "Enable it from the composer chip below or click below to activate with your global defaults.",
       "sidepane.enableNow": "Enable in Session",
@@ -259,6 +323,58 @@ window.__ModuleLoader__.load({
       "workers.interrupted_restart": "interrupted by restart"
     }
     const zh = {
+      "task.title": "任务进度",
+      "task.executor": "执行者",
+      "task.workerStats": "{executor} · {steps} 步 · 调用工具 {tools} 次 · {files} 个文件",
+      "task.verification.not-observed": "未观察到检查",
+      "task.verification.not-requested": "未要求检查",
+      "task.verification.criteria-only": "仅有验收条件",
+      "task.verification.observed-pending": "等待检查结果",
+      "task.verification.unconfirmed": "检查结果未确认",
+      "task.verification.failed": "检查失败",
+      "task.verification.passed": "检查通过",
+      "task.tokens": "{count} 个词元",
+      "task.events": "{count} 条事件",
+      "task.saved": "更改已保存，详情不可用；恢复访问后刷新核实，请勿重复提交",
+      "task.error": "暂时无法核实会话状态，请刷新重试。",
+      "task.empty": "暂无会话详情。",
+      "task.unconfirmed": "会话更新未确认。请先刷新核实当前状态，再决定是否重试。",
+      "task.pending": "模式切换中，等待确认。",
+      "task.mode": "模式切换未确认。请先刷新核实当前模式，再决定是否重试。",
+      "task.rework": "本地已登记返工 {count} 次；请核对完成通知，勿重复发送",
+      "task.access": "无法访问会话，请先核实上次结果，勿重复提交。",
+      "task.completed.label": "已完成",
+      "task.completed.next": "请按要求查验交付物。",
+      "task.progress_unknown.label": "进度未知",
+      "task.progress_unknown.next": "请刷新或查看会话状态。",
+      "task.progress_unconfirmed.label": "进度未确认",
+      "task.progress_unconfirmed.next": "旧记录缺少可核实的进度。",
+      "task.evidence_inconsistent.label": "证据不一致",
+      "task.evidence_inconsistent.next": "请核对证据后再继续。",
+      "task.guard_stopped.label": "护栏已中止任务",
+      "task.guard_stopped.next": "任务未完成。请手动核对已发生的副作用和未决操作，勿自动重试。",
+      "task.interrupted_reconcile.label": "已中断，待核实",
+      "task.interrupted_reconcile.next": "先核实上次的执行结果，切勿盲目重发。",
+      "task.environment_blocked.label": "环境受阻",
+      "task.environment_blocked.next": "请先解决环境问题。",
+      "task.check_failed.label": "检查失败",
+      "task.check_failed.next": "请先检查失败原因，再决定是否重试。",
+      "task.checking.label": "检查中",
+      "task.checking.next": "请等待当前检查结束。",
+      "task.awaiting_review_and_human.label": "等待评审和人工确认",
+      "task.awaiting_review_and_human.next": "请等待评审结果和人工确认。",
+      "task.awaiting_review.label": "等待评审",
+      "task.awaiting_review.next": "请等待评审结果。",
+      "task.awaiting_human.label": "等待人工确认",
+      "task.awaiting_human.next": "请联系负责人确认。",
+      "task.awaiting_final_review.label": "等待终审",
+      "task.awaiting_final_review.next": "请等待最终裁决。",
+      "task.paused.label": "已暂停",
+      "task.paused.next": "请先核对暂停原因，再决定下一步。",
+      "task.abandoned.label": "已放弃",
+      "task.abandoned.next": "如仍有需要，请新建任务。",
+      "task.in_progress.label": "进行中",
+      "task.in_progress.next": "请继续处理剩余事项。",
       "panel": "编排器",
       "tagline": "高阶规划模型编排低阶执行模型，单会话无缝协作",
       "refresh": "刷新",
@@ -317,10 +433,11 @@ window.__ModuleLoader__.load({
       "policy.blockShell": "规划阶段完全禁止所有 Shell 命令（含只读查询）",
       "policy.requireApproval": "交接给执行模型前弹出用户确认",
       "policy.maxHandoffs": "单轮最大交接次数（熔断保护）",
-      "planner.effortHint": "建议：支持思考强度切换的模型（如 gpt-6.2-sol / qwen4-max）设为 medium 可显著降低规划耗时。",
+      "planner.effortHint": "如果规划模型（示例 ID：example-model）支持调整思考强度，可尝试 medium 以缩短规划时间。",
       "preset.apply": "一键应用推荐组合",
       "preset.caveat": "仅按模型名称推荐；使用前请核对供应商与价格。",
       "preset.saveGlobal": "将推荐路由保存为全局默认",
+      "global.writeDenied": "只有宿主所有者可以修改全局设置或模型价格。",
       "saved.global": "全局默认配置已保存。",
       "saved.session": "当前会话配置已更新。",
       "chip.tooltip": "配置 Planner ↔ Executor 双模型编排",
@@ -357,9 +474,9 @@ window.__ModuleLoader__.load({
       "breakdown.colTotal": "总 Token",
       "breakdown.colHit": "缓存命中率",
       "breakdown.colCost": "费用",
-      "breakdown.empty": "暂无 Step 遥测记录。",
+      "breakdown.empty": "暂无分步遥测记录。",
       "sessions.emptyTitle": "暂无会话记录",
-      "sessions.emptyBody": "在任意对话输入框开启编排器后，可在此查看状态切换时间线、交接计划与逐 Step 缓存命中详情。",
+      "sessions.emptyBody": "在任意对话输入框开启编排器后，可在此查看状态切换时间线、交接计划与每步的缓存命中详情。",
       "sessions.search": "搜索会话 ID 或计划摘要…",
       "sessions.filterAll": "全部",
       "sessions.filterOrch": "已编排",
@@ -368,8 +485,8 @@ window.__ModuleLoader__.load({
       "sessions.execSteps": "执行步",
       "sessions.timelineTitle": "阶段切换与交接时间线",
       "sessions.noHistory": "该会话暂未发生模型交接记录。",
-      "sessions.waterfallTitle": "逐 Step 模型角色与缓存命中率",
-      "sessions.noSteps": "该会话暂无 Step 遥测记录。",
+      "sessions.waterfallTitle": "每步的模型角色与缓存命中率",
+      "sessions.noSteps": "该会话暂无分步遥测记录。",
       "sessions.activePlan": "当前交接计划 (Active Plan)",
       "sessions.verifyEvidence": "验收证据",
       "sessions.viewImpact": "查看效果量化",
@@ -396,6 +513,17 @@ window.__ModuleLoader__.load({
       "sidepane.open": "侧边面板",
       "sidepane.guideDesc": "查看当前会话编排阶段、直连切换、成本明细与交接时间线",
       "sidepane.headerTooltip": "打开当前会话编排面板",
+      "quota.title": "宿主 llm/stream 尝试额度",
+      "quota.unlimited": "未启用",
+      "quota.exhausted": "已用尽",
+      "quota.counts": "已用 {used} / 上限 {limit} · 剩余 {remaining} · 已拦截 {blocked} 次",
+      "quota.scope": "所有会话在本次插件生命周期内共享额度。",
+      "quota.events": "计数规则与最近事件（{count} 条）",
+      "quota.rules": "每次尝试先占用额度，失败不退。重试、辅助调用和子流也计入。次数不代表适配器派发次数、HTTP 请求数、费用或步数。",
+      "quota.retention": "内存中只保留最近 20 条事件，按从早到晚排列，不作为审计日志。",
+      "quota.admitted": "已放行",
+      "quota.rejected": "超限拦截",
+      "quota.event": "{result}：已用 {used} · 剩余 {remaining} · 已拦截 {blocked} 次",
       "sidepane.notEnabledTitle": "当前会话未开启编排器",
       "sidepane.notEnabledBody": "可通过下方输入框编排胶囊开启，或点击下方按钮按全局默认路由启用。",
       "sidepane.enableNow": "在此会话启用",
@@ -434,8 +562,8 @@ window.__ModuleLoader__.load({
       "drawer.moreOptions": "更多选项",
       "policy.maxParallelWorkers": "最大并行隔离 Worker 数 (1–5)",
       "policy.finalReviewSub": "Executor 完成后，决定是否由 Planner/Reviewer 复核改动与验证证据。",
-      "policy.readOnlySub": "规划与终审阶段拦截文件写入与修改型 shell 命令。",
-      "policy.blockShellSub": "最严格锁定：规划期禁用一切 shell 工具（含只读）。",
+      "policy.readOnlySub": "规划与终审阶段拦截文件写入与修改型 Shell 命令。",
+      "policy.blockShellSub": "最严格锁定：规划期禁用一切 Shell 工具（含只读）。",
       "policy.requireApprovalSub": "每次交接前弹窗等待你确认计划再动手。",
       "policy.compactSub": "上下文超阈值时先在便宜的 Executor 上空闲压缩，再切回 Planner。",
       "policy.failoverSub": "Executor 连续 N 次工具报错后自动交回 Planner。",
@@ -624,6 +752,11 @@ window.__ModuleLoader__.load({
 `
 
     // --- 02-helpers.js ---
+    const verificationStatuses = new Set(['not-requested', 'criteria-only', 'not-observed', 'observed-pending', 'failed', 'passed', 'unconfirmed'])
+    function verificationLabel(t, status) {
+      return t(`task.verification.${verificationStatuses.has(status) ? status : 'unconfirmed'}`)
+    }
+
     function routeKey(route) {
       if (!route || !route.provider || !route.model) return ''
       return `${route.provider}/${route.model}`
@@ -831,6 +964,9 @@ window.__ModuleLoader__.load({
         const res = await conn.rpc.call('/api', `orchestrator/${method}`, { args: args || {} }, signal || timer?.signal)
         if (res && res.ok) return res.value
         const err = res && res.error
+        if (err?.code === 'remote-access/denied') {
+          throw Object.assign(new Error('Forbidden: access denied.'), { code: err.code })
+        }
         throw new Error((err && (err.message || err.code)) || 'RPC call failed')
       } finally {
         if (timeoutId) clearTimeout(timeoutId)
@@ -1121,7 +1257,140 @@ window.__ModuleLoader__.load({
     }
 
     // --- 03-store.js ---
+    const TASK_PROGRESS_ALLOWED_KEYS = ['v', 'stage', 'verified', 'total', 'complete']
+    const TASK_PROGRESS_UNKNOWN_STAGES = new Set(['progress_unknown', 'evidence_inconsistent'])
+    const TASK_PROGRESS_ACTIVE_STAGES = new Set([
+      'guard_stopped',
+      'interrupted_reconcile',
+      'environment_blocked',
+      'check_failed',
+      'checking',
+      'awaiting_review_and_human',
+      'awaiting_review',
+      'awaiting_human',
+      'awaiting_final_review',
+      'paused',
+      'abandoned',
+      'in_progress',
+    ])
+
+    function hasOwnKey(obj, key) {
+      return Boolean(obj && typeof obj === 'object' && Object.prototype.hasOwnProperty.call(obj, key))
+    }
+
+    function ownData(obj, key) {
+      return obj && typeof obj === 'object' ? Object.getOwnPropertyDescriptor(obj, key)?.value : undefined
+    }
+
+    // Accept only a complete, self-consistent owner projection from one getState.
+    function normalizeHostQuota(st) {
+      const exact = (obj, keys) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false
+        const proto = Object.getPrototypeOf(obj)
+        return (proto === Object.prototype || proto === null) && Reflect.ownKeys(obj).length === keys.length
+          && keys.every(key => ownData(obj, key) !== undefined)
+      }
+      if (!st || typeof st !== 'object' || Array.isArray(st) || st.ok === false || st.outcome || st.error) return null
+      const counts = ownData(st, 'hostLlmStreamAttempts')
+      const events = ownData(st, 'hostLlmStreamEvents')
+      if (!exact(counts, ['enabled', 'limit', 'used', 'remaining', 'blocked']) || !Array.isArray(events)
+        || events.length > 20 || Reflect.ownKeys(events).length !== events.length + 1) return null
+      const { enabled, limit, used, remaining, blocked } = counts
+      if (enabled === false) {
+        if (events.length || [limit, used, remaining, blocked].some(n => n !== null)) return null
+      } else if (enabled !== true || !Number.isSafeInteger(limit) || limit < 1
+        || !Number.isSafeInteger(used) || used < 0 || used > limit || remaining !== limit - used
+        || !Number.isSafeInteger(blocked) || blocked < 0 || (blocked > 0 && remaining !== 0)
+        || events.length !== Math.min(20, used + blocked)) return null
+
+      // Walk the bounded tail backwards: rejections can only follow all admissions.
+      const recent = []
+      let admitted = used, rejected = blocked
+      for (let i = events.length - 1; i >= 0; i--) {
+        const event = ownData(events, i)
+        const code = rejected > 0 ? 'LIMIT_REJECTED' : 'ADMITTED'
+        if (!exact(event, ['code', 'used', 'remaining', 'blocked']) || event.code !== code
+          || event.used !== admitted || event.remaining !== limit - admitted || event.blocked !== rejected) return null
+        recent[i] = { code, used: admitted, remaining: limit - admitted, blocked: rejected }
+        if (rejected > 0) rejected--
+        else admitted--
+      }
+      return { hostLlmStreamAttempts: { enabled, limit, used, remaining, blocked }, hostLlmStreamEvents: recent }
+    }
+
+    function isModeSwitchPatch(patch) {
+      return Boolean(
+        patch && typeof patch === 'object'
+        && (hasOwnKey(patch, 'executionMode') || hasOwnKey(patch, 'directExecutor')),
+      )
+    }
+
+    function isSavedWithoutDetails(res) {
+      if (!res || typeof res !== 'object' || Array.isArray(res)) return false
+      const proto = Object.getPrototypeOf(res)
+      if (proto !== Object.prototype && proto !== null) return false
+      if (Object.keys(res).length !== 3) return false
+      return (
+        hasOwnKey(res, 'ok') && res.ok === true
+        && hasOwnKey(res, 'outcome') && res.outcome === 'saved_without_details'
+        && hasOwnKey(res, 'notice') && typeof res.notice === 'string'
+      )
+    }
+
+    function normalizeTaskProgress(raw) {
+      if (raw === undefined) return { status: 'absent', progress: null }
+      if (raw === null) return { status: 'none', progress: null }
+      const invalid = {
+        status: 'invalid',
+        progress: { v: 1, stage: 'progress_unknown', verified: null, total: null, complete: null },
+      }
+      if (typeof raw !== 'object' || Array.isArray(raw)) return invalid
+      const proto = Object.getPrototypeOf(raw)
+      if (proto !== Object.prototype && proto !== null) return invalid
+      const keys = Object.keys(raw)
+      if (keys.length !== TASK_PROGRESS_ALLOWED_KEYS.length) return invalid
+      for (const k of keys) {
+        if (!TASK_PROGRESS_ALLOWED_KEYS.includes(k)) return invalid
+      }
+      if (raw.v !== 1 || typeof raw.stage !== 'string') return invalid
+      const { stage, verified, total, complete } = raw
+      if (TASK_PROGRESS_UNKNOWN_STAGES.has(stage)) {
+        if (verified !== null || total !== null || complete !== null) return invalid
+        return { status: 'ok', progress: { v: 1, stage, verified: null, total: null, complete: null } }
+      }
+      if (stage === 'completed') {
+        if (
+          complete !== true
+          || !Number.isSafeInteger(verified)
+          || !Number.isSafeInteger(total)
+          || total <= 0
+          || verified !== total
+        ) return invalid
+        return { status: 'ok', progress: { v: 1, stage, verified, total, complete: true } }
+      }
+      if (TASK_PROGRESS_ACTIVE_STAGES.has(stage)) {
+        if (stage === 'guard_stopped' && complete === false && verified === null && total === null) {
+          return { status: 'ok', progress: { v: 1, stage, verified, total, complete } }
+        }
+        if (
+          complete !== false
+          || !Number.isSafeInteger(verified)
+          || !Number.isSafeInteger(total)
+          || (stage === 'guard_stopped' && total < 1)
+          || verified < 0
+          || verified > total
+        ) return invalid
+        return { status: 'ok', progress: { v: 1, stage, verified, total, complete: false } }
+      }
+      return invalid
+    }
+
     function createStore(ctx, t = (k) => k) {
+      // Session IDs can be ordinary Object.prototype names. Preserve the null
+      // prototype on every copy, including replacements after a failed read.
+      const sessionMap = (...sources) => Object.assign(Object.create(null), ...sources)
+      const isSessionKey = (id) => typeof id === 'string' && id.length > 0
+        && id !== '__proto__' && id !== 'constructor' && id !== 'prototype'
       let state = {
         loading: true,
         error: null,
@@ -1132,8 +1401,12 @@ window.__ModuleLoader__.load({
         storageHealth: null,
         sessions: [],
         impact: null,
-        sessionSnapshots: {},
-        telemetryDetails: {},
+        sessionSnapshots: sessionMap(),
+        sessionFetchStates: sessionMap(),
+        sessionTaskProgress: sessionMap(),
+        sessionModeStates: sessionMap(),
+        sessionUpdateNotices: sessionMap(),
+        telemetryDetails: sessionMap(),
         telemetryError: null,
         flash: null,
       }
@@ -1141,8 +1414,14 @@ window.__ModuleLoader__.load({
       let disposed = false
       let globalInflight = null
       let globalRefreshSeq = 0
+      let catalogInflight = null
+      let catalogSeq = 0
       const sessionInflight = Object.create(null)
+      const modeWriteSeq = Object.create(null)
+      const modeWriteInflight = Object.create(null)
       const sessionRefreshSeq = Object.create(null)
+      const sessionObservedSeq = Object.create(null)
+      const modeConfirmedThrough = Object.create(null)
       const telemetrySeq = Object.create(null)
 
       const emit = () => {
@@ -1154,35 +1433,150 @@ window.__ModuleLoader__.load({
         emit()
       }
 
-      const refresh = async (sessionId, forceCatalog = false) => {
+      // Owner access is host-wide. Fence in-flight projections without invalidating
+      // the independent session, task, mode or telemetry sequences.
+      let quotaEpoch = 0
+      const clearHostQuota = () => {
+        quotaEpoch++
+        let next
+        for (const [id, snap] of Object.entries(state.sessionSnapshots)) {
+          if (!hasOwnKey(snap, 'hostLlmStreamAttempts') && !hasOwnKey(snap, 'hostLlmStreamEvents')) continue
+          if (!next) next = sessionMap(state.sessionSnapshots)
+          const { hostLlmStreamAttempts, hostLlmStreamEvents, ...detail } = snap
+          next[id] = detail
+        }
+        if (next) patchState({ sessionSnapshots: next })
+      }
+      const writeRpc = (method, args) => callRpc(ctx, method, args).finally(clearHostQuota)
+      const clearQuotaOnDenial = (err) => {
         if (disposed) return
-        if (sessionId) {
-          if (sessionInflight[sessionId] && !forceCatalog) return sessionInflight[sessionId]
+        if (err?.code === 'remote-access/denied' || /^Forbidden:/.test(err?.message)) clearHostQuota()
+      }
+
+      const refresh = async (sessionId, forceCatalog = false, freshState = false) => {
+        if (disposed) return
+        if (sessionId != null && sessionId !== '') {
+          if (!isSessionKey(sessionId)) return
+          if (sessionInflight[sessionId] && !forceCatalog && !freshState) return sessionInflight[sessionId]
           const seq = (sessionRefreshSeq[sessionId] || 0) + 1
+          const readEpoch = quotaEpoch
           sessionRefreshSeq[sessionId] = seq
+          if (!catalogInflight || forceCatalog) {
+            const cSeq = ++catalogSeq
+            const cPromise = callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }).then(
+              (catalog) => {
+                if (disposed || catalogSeq !== cSeq) return
+                patchState({ catalog: catalog || state.catalog })
+              },
+              clearQuotaOnDenial,
+            ).finally(() => {
+              if (catalogInflight === cPromise) catalogInflight = null
+            })
+            catalogInflight = cPromise
+          }
           const p = (async () => {
             try {
-              const [catalog, st] = await Promise.all([
-                callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }),
-                callRpc(ctx, 'getState', { sessionId }),
-              ])
-              if (disposed || sessionRefreshSeq[sessionId] !== seq) return
-              const nextSnaps = { ...state.sessionSnapshots }
-              if (st) {
-                nextSnaps[sessionId] = { effective: st.effective, session: st.session, pairEconomics: st.pairEconomics || null }
+              const st = await callRpc(ctx, 'getState', { sessionId })
+              if (disposed) return
+              const session = ownData(st, 'session')
+              const matched = !Array.isArray(session) && ownData(session, 'sessionId') === sessionId && st.ok !== false
+              const quota = matched && normalizeHostQuota(st)
+              // Superseded replies cannot publish details, but can still revoke access.
+              if (!quota) clearHostQuota()
+              if (sessionRefreshSeq[sessionId] !== seq) return
+              const nextSnaps = sessionMap(state.sessionSnapshots)
+              const nextTask = sessionMap(state.sessionTaskProgress)
+              const nextFetch = sessionMap(state.sessionFetchStates)
+              const nextTel = sessionMap(state.telemetryDetails)
+              const nextMode = sessionMap(state.sessionModeStates)
+              const nextUpd = sessionMap(state.sessionUpdateNotices)
+              if (!matched) {
+                delete nextSnaps[sessionId]
+                delete nextTask[sessionId]
+                telemetrySeq[sessionId] = (telemetrySeq[sessionId] || 0) + 1
+                delete nextTel[sessionId]
+                if (!nextMode[sessionId]?.pending) delete nextMode[sessionId]
+                if (!nextUpd[sessionId]?.pending) delete nextUpd[sessionId]
+                const isBrandNewDisabled = Boolean(
+                  st
+                  && hasOwnKey(st, 'session') && st.session === null
+                  && hasOwnKey(st, 'effective') && st.effective && typeof st.effective === 'object' && st.effective.enabled === false
+                  && hasOwnKey(st, 'taskProgress') && st.taskProgress === null,
+                )
+                sessionObservedSeq[sessionId] = seq
+                nextFetch[sessionId] = { seq, status: isBrandNewDisabled ? 'empty_disabled' : 'empty' }
+                patchState({
+                  loading: false,
+                  storageHealth: st?.storageHealth || state.storageHealth,
+                  sessionSnapshots: nextSnaps,
+                  sessionTaskProgress: nextTask,
+                  sessionFetchStates: nextFetch,
+                  telemetryDetails: nextTel,
+                  sessionModeStates: nextMode,
+                  sessionUpdateNotices: nextUpd,
+                })
+                return
+              }
+              // This poll may contain the old mode even though the write already succeeded.
+              // Recheck only positive detail; an empty or denied read must still hide it.
+              if (seq <= (modeConfirmedThrough[sessionId] || 0)) {
+                return refresh(sessionId, false, true)
+              }
+              const sessCaps = hasOwnKey(st, 'hostCapabilities') && st.hostCapabilities && typeof st.hostCapabilities === 'object'
+                ? st.hostCapabilities
+                : undefined
+              nextSnaps[sessionId] = {
+                effective: st.effective,
+                session,
+                pairEconomics: st.pairEconomics || null,
+                ...(sessCaps !== undefined ? { hostCapabilities: sessCaps } : {}),
+                ...(readEpoch === quotaEpoch ? quota : null),
+              }
+              const parsed = normalizeTaskProgress(st.taskProgress)
+              nextTask[sessionId] = { seq, status: parsed.status, progress: parsed.progress }
+              sessionObservedSeq[sessionId] = seq
+              nextFetch[sessionId] = { seq, status: 'ok' }
+              if (nextMode[sessionId] && !nextMode[sessionId].pending && nextMode[sessionId].status === 'error') {
+                delete nextMode[sessionId]
+              }
+              if (nextUpd[sessionId] && !nextUpd[sessionId].pending && nextUpd[sessionId].status === 'error') {
+                delete nextUpd[sessionId]
               }
               patchState({
                 loading: false,
-                error: null,
-                catalog: catalog || state.catalog,
                 storageHealth: st?.storageHealth || state.storageHealth,
                 sessionSnapshots: nextSnaps,
+                sessionTaskProgress: nextTask,
+                sessionFetchStates: nextFetch,
+                sessionModeStates: nextMode,
+                sessionUpdateNotices: nextUpd,
               })
-            } catch (err) {
-              if (disposed || sessionRefreshSeq[sessionId] !== seq) return
+            } catch {
+              if (disposed) return
+              clearHostQuota()
+              if (sessionRefreshSeq[sessionId] !== seq) return
+              const nextSnaps = sessionMap(state.sessionSnapshots)
+              const nextTask = sessionMap(state.sessionTaskProgress)
+              const nextFetch = sessionMap(state.sessionFetchStates)
+              const nextTel = sessionMap(state.telemetryDetails)
+              const nextMode = sessionMap(state.sessionModeStates)
+              const nextUpd = sessionMap(state.sessionUpdateNotices)
+              delete nextSnaps[sessionId]
+              delete nextTask[sessionId]
+              telemetrySeq[sessionId] = (telemetrySeq[sessionId] || 0) + 1
+              delete nextTel[sessionId]
+              if (!nextMode[sessionId]?.pending) delete nextMode[sessionId]
+              if (!nextUpd[sessionId]?.pending) delete nextUpd[sessionId]
+              sessionObservedSeq[sessionId] = seq
+              nextFetch[sessionId] = { seq, status: 'error' }
               patchState({
                 loading: false,
-                error: err instanceof Error ? err.message : String(err),
+                sessionSnapshots: nextSnaps,
+                sessionTaskProgress: nextTask,
+                sessionFetchStates: nextFetch,
+                telemetryDetails: nextTel,
+                sessionModeStates: nextMode,
+                sessionUpdateNotices: nextUpd,
               })
             } finally {
               if (sessionRefreshSeq[sessionId] === seq) delete sessionInflight[sessionId]
@@ -1194,19 +1588,30 @@ window.__ModuleLoader__.load({
 
         if (globalInflight && !forceCatalog) return globalInflight
         const seq = ++globalRefreshSeq
+        const cSeq = ++catalogSeq
         const p = (async () => {
           try {
+            // Observe each revocation even if the other RPC hangs or already failed.
             const [catalog, st] = await Promise.all([
-              callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }),
-              callRpc(ctx, 'getState', {}),
+              callRpc(ctx, 'getCatalog', { force: Boolean(forceCatalog) }).catch(err => {
+                clearQuotaOnDenial(err)
+                throw err
+              }),
+              callRpc(ctx, 'getState', {}).then(result => {
+                if (!disposed && !normalizeHostQuota(result)) clearHostQuota()
+                return result
+              }, err => {
+                if (!disposed) clearHostQuota()
+                throw err
+              }),
             ])
             if (disposed || seq !== globalRefreshSeq) return
             patchState({
               loading: false,
               error: null,
-              catalog: catalog || state.catalog,
+              catalog: (catalogSeq === cSeq && catalog) ? catalog : state.catalog,
               global: st?.global || state.global,
-              pairEconomics: st?.pairEconomics || catalog?.pairEconomics || state.pairEconomics,
+              pairEconomics: st?.pairEconomics || ((catalogSeq === cSeq && catalog?.pairEconomics) ? catalog.pairEconomics : state.pairEconomics),
               storageHealth: st?.storageHealth || state.storageHealth,
               hostCapabilities: st?.hostCapabilities || state.hostCapabilities,
               sessions: Array.isArray(st?.sessions) ? st.sessions : state.sessions,
@@ -1227,17 +1632,18 @@ window.__ModuleLoader__.load({
       }
 
       const loadSessionTelemetry = async (sessionId) => {
-        if (!sessionId || disposed) return null
+        if (!isSessionKey(sessionId) || disposed) return null
         const seq = (telemetrySeq[sessionId] || 0) + 1
         telemetrySeq[sessionId] = seq
         try {
           const telRes = await callRpc(ctx, 'getTelemetry', { sessionId })
           if (disposed || telemetrySeq[sessionId] !== seq) return null
-          const nextDetails = { ...state.telemetryDetails }
+          const nextDetails = sessionMap(state.telemetryDetails)
           if (telRes?.session) nextDetails[sessionId] = telRes.session
           patchState({ telemetryDetails: nextDetails, telemetryError: null })
           return telRes?.session || null
         } catch (err) {
+          clearQuotaOnDenial(err)
           if (disposed || telemetrySeq[sessionId] !== seq) return null
           // Surface the failure instead of silently leaving the waterfall blank.
           patchState({ telemetryError: `Telemetry: ${err instanceof Error ? err.message : String(err)}` })
@@ -1245,14 +1651,20 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const globalWriteFailed = (err) => {
+        const message = err instanceof Error ? err.message : String(err)
+        const denied = err?.code === 'remote-access/denied' || /^Forbidden:/.test(message)
+        patchState({ error: denied ? t('global.writeDenied') : message, flash: null })
+      }
+
       const updateGlobal = async (patch, flashMsg) => {
         try {
-          const res = await callRpc(ctx, 'updateGlobal', { patch })
-          if (res && res.ok === false) throw new Error(res.error || 'Failed to update global config')
+          const res = await writeRpc('updateGlobal', { patch })
+          if (res?.ok !== true) throw new Error(res?.error || 'Failed to update global config')
           await refresh()
           if (flashMsg) patchState({ flash: { text: flashMsg, ts: Date.now() } })
         } catch (err) {
-          patchState({ error: err instanceof Error ? err.message : String(err) })
+          globalWriteFailed(err)
         }
       }
 
@@ -1287,48 +1699,188 @@ window.__ModuleLoader__.load({
         return list.map((item) => (item.sessionId === sessionId ? { ...item, ...patch } : item))
       }
 
+      const invalidateDetails = (sessionId, status) => {
+        clearHostQuota()
+        const invalidatedSeq = (sessionRefreshSeq[sessionId] || 0) + 1
+        sessionRefreshSeq[sessionId] = invalidatedSeq
+        sessionObservedSeq[sessionId] = invalidatedSeq
+        telemetrySeq[sessionId] = (telemetrySeq[sessionId] || 0) + 1
+        delete sessionInflight[sessionId]
+        const nextSnaps = sessionMap(state.sessionSnapshots)
+        const nextTask = sessionMap(state.sessionTaskProgress)
+        const nextTel = sessionMap(state.telemetryDetails)
+        const nextMode = sessionMap(state.sessionModeStates)
+        const nextUpd = sessionMap(state.sessionUpdateNotices)
+        const nextFetch = sessionMap(state.sessionFetchStates)
+        delete nextSnaps[sessionId]
+        delete nextTask[sessionId]
+        delete nextTel[sessionId]
+        delete nextMode[sessionId]
+        delete nextUpd[sessionId]
+        nextFetch[sessionId] = { seq: invalidatedSeq, status }
+        patchState({
+          sessions: state.sessions.filter(item => item?.sessionId !== sessionId),
+          error: null,
+          flash: null,
+          sessionSnapshots: nextSnaps,
+          sessionTaskProgress: nextTask,
+          telemetryDetails: nextTel,
+          sessionModeStates: nextMode,
+          sessionUpdateNotices: nextUpd,
+          sessionFetchStates: nextFetch,
+        })
+      }
+
+      const detailsUnavailable = (sessionId, result) => {
+        if (disposed) return true
+        if (isSavedWithoutDetails(result)) {
+          invalidateDetails(sessionId, 'saved_without_details')
+          return true
+        }
+        if (result?.ok === false && /^Forbidden:/.test(result.error)) {
+          invalidateDetails(sessionId, 'forbidden')
+          return true
+        }
+        return false
+      }
+
       const updateSession = async (sessionId, patch, flashMsg) => {
+        if (disposed || !isSessionKey(sessionId)) return null
+        const isMode = isModeSwitchPatch(patch)
+        if (isMode && modeWriteInflight[sessionId]) return null
+        const startObservedSeq = sessionObservedSeq[sessionId] || 0
+        const wasBrandNewDisabled = state.sessionFetchStates?.[sessionId]?.status === 'empty_disabled'
+        let wSeq = 0
+        if (isMode) {
+          wSeq = (modeWriteSeq[sessionId] || 0) + 1
+          modeWriteSeq[sessionId] = wSeq
+          modeWriteInflight[sessionId] = true
+          patchState({
+            sessionModeStates: sessionMap(state.sessionModeStates, {
+              [sessionId]: { pending: true, seq: wSeq, status: 'pending' },
+            }),
+          })
+        } else {
+          patchState({
+            sessionUpdateNotices: sessionMap(state.sessionUpdateNotices, {
+              [sessionId]: { pending: true, status: 'pending' },
+            }),
+          })
+        }
+        const isWriteStale = () => {
+          const curObservedSeq = sessionObservedSeq[sessionId] || 0
+          const curFetchStatus = state.sessionFetchStates?.[sessionId]?.status
+          return curObservedSeq !== startObservedSeq || curFetchStatus === 'error' || curFetchStatus === 'empty'
+        }
+        const setOutcome = (status) => {
+          if (isMode) {
+            if (modeWriteSeq[sessionId] !== wSeq) return false
+            delete modeWriteInflight[sessionId]
+            patchState({
+              sessionModeStates: sessionMap(state.sessionModeStates, {
+                [sessionId]: { pending: false, seq: wSeq, status },
+              }),
+            })
+            return true
+          }
+          const nextUpd = sessionMap(state.sessionUpdateNotices)
+          if (status === 'error') nextUpd[sessionId] = { pending: false, status: 'error' }
+          else delete nextUpd[sessionId]
+          patchState({ sessionUpdateNotices: nextUpd })
+          return true
+        }
         try {
-          const res = await callRpc(ctx, 'updateSession', { sessionId, patch })
-          if (res && res.ok === false) throw new Error(res.error || 'Failed to update session config')
-          const nextSnaps = {
-            ...state.sessionSnapshots,
+          const res = await writeRpc('updateSession', { sessionId, patch })
+          if (disposed || (isMode && modeWriteSeq[sessionId] !== wSeq)) return null
+          if (res?.ok === false && /^Forbidden:/.test(res.error)) {
+            if (isMode) delete modeWriteInflight[sessionId]
+            invalidateDetails(sessionId, 'forbidden')
+            return null
+          }
+          if (isWriteStale()) {
+            setOutcome('idle')
+            return null
+          }
+          if (isSavedWithoutDetails(res)) {
+            if (isMode) delete modeWriteInflight[sessionId]
+            invalidateDetails(sessionId, 'saved_without_details')
+            return res
+          }
+          const isValidRes = Boolean(
+            res
+            && typeof res === 'object'
+            && res.ok === true
+            && res.effective && typeof res.effective === 'object' && !Array.isArray(res.effective)
+            && res.session && typeof res.session === 'object' && !Array.isArray(res.session)
+            && res.session.sessionId === sessionId,
+          )
+          if (!isValidRes) {
+            setOutcome('error')
+            return null
+          }
+          if (isMode) delete modeWriteInflight[sessionId]
+          const prevSnap = state.sessionSnapshots[sessionId]
+          const nextCaps = hasOwnKey(res, 'hostCapabilities') && res.hostCapabilities && typeof res.hostCapabilities === 'object'
+            ? res.hostCapabilities
+            : (prevSnap && hasOwnKey(prevSnap, 'hostCapabilities') ? prevSnap.hostCapabilities : undefined)
+          const nextSnaps = sessionMap(state.sessionSnapshots, {
             [sessionId]: {
               effective: res.effective,
               session: res.session,
-              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
+              pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (prevSnap?.pairEconomics || null),
+              ...(nextCaps !== undefined ? { hostCapabilities: nextCaps } : {}),
             },
-          }
+          })
           const autoMsg = res.preSwitchCompacted
             ? t('slim.preSwitchDone')
             : (res.preSwitchCompactQueued ? t('slim.preSwitchQueued') : flashMsg)
-          patchState({
-            error: null,
+          const nextPatch = {
             global: res.global || state.global,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
             impact: res.impact || state.impact,
             sessionSnapshots: nextSnaps,
             ...(autoMsg ? { flash: { text: autoMsg, ts: Date.now() } } : {}),
-          })
+          }
+          if (isMode) {
+            modeConfirmedThrough[sessionId] = sessionRefreshSeq[sessionId] || 0
+            nextPatch.sessionModeStates = sessionMap(state.sessionModeStates, {
+              [sessionId]: { pending: false, seq: wSeq, status: 'ok' },
+            })
+          } else {
+            const nextUpd = sessionMap(state.sessionUpdateNotices)
+            delete nextUpd[sessionId]
+            nextPatch.sessionUpdateNotices = nextUpd
+          }
+          patchState(nextPatch)
+          if (!isMode && wasBrandNewDisabled) {
+            void refresh(sessionId, false, true)
+          }
           return res
         } catch (err) {
-          patchState({ error: err instanceof Error ? err.message : String(err) })
+          if (disposed || (isMode && modeWriteSeq[sessionId] !== wSeq)) return null
+          if (err?.code === 'remote-access/denied') {
+            if (isMode) delete modeWriteInflight[sessionId]
+            invalidateDetails(sessionId, 'forbidden')
+            return null
+          }
+          setOutcome(isWriteStale() ? 'idle' : 'error')
           return null
         }
       }
 
       const resetSession = async (sessionId) => {
+        if (!isSessionKey(sessionId)) return null
         try {
-          const res = await callRpc(ctx, 'resetSession', { sessionId })
+          const res = await writeRpc('resetSession', { sessionId })
+          if (sessionId && detailsUnavailable(sessionId, res)) return null
           if (res && res.ok === false) throw new Error(res.error || 'Failed to reset session')
-          const nextSnaps = {
-            ...state.sessionSnapshots,
+          const nextSnaps = sessionMap(state.sessionSnapshots, {
             [sessionId]: {
               effective: res.effective,
               session: res.session,
               pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : null,
             },
-          }
+          })
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -1341,17 +1893,18 @@ window.__ModuleLoader__.load({
       }
 
       const forceHandback = async (sessionId) => {
+        if (!isSessionKey(sessionId)) return null
         try {
-          const res = await callRpc(ctx, 'forceHandback', { sessionId })
+          const res = await writeRpc('forceHandback', { sessionId })
+          if (sessionId && detailsUnavailable(sessionId, res)) return null
           if (res && res.ok === false) throw new Error(res.error || 'Handback failed')
-          const nextSnaps = {
-            ...state.sessionSnapshots,
+          const nextSnaps = sessionMap(state.sessionSnapshots, {
             [sessionId]: {
               effective: res.effective,
               session: res.session,
               pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
             },
-          }
+          })
           patchState({
             error: null,
             sessions: Array.isArray(res.sessions) ? res.sessions : mergeSessionIntoList(state.sessions, sessionId, res),
@@ -1365,8 +1918,8 @@ window.__ModuleLoader__.load({
 
       const updatePricingOverride = async (modelKey, pricing) => {
         try {
-          const res = await callRpc(ctx, 'updatePricingOverride', { modelKey, pricing })
-          if (res && res.ok === false) throw new Error(res.error || 'Failed to save pricing')
+          const res = await writeRpc('updatePricingOverride', { modelKey, pricing })
+          if (res?.ok !== true) throw new Error(res?.error || 'Failed to save pricing')
           patchState({
             error: null,
             ...(res.catalog ? { catalog: res.catalog } : {}),
@@ -1379,23 +1932,24 @@ window.__ModuleLoader__.load({
           }
           return res
         } catch (err) {
-          patchState({ error: err instanceof Error ? err.message : String(err) })
+          globalWriteFailed(err)
           return null
         }
       }
 
       const stopWorker = async (sessionId, workerId) => {
+        if (!isSessionKey(sessionId)) return null
         try {
-          const res = await callRpc(ctx, 'stopWorker', { sessionId, workerId })
+          const res = await writeRpc('stopWorker', { sessionId, workerId })
+          if (sessionId && detailsUnavailable(sessionId, res)) return null
           if (res && res.ok === false) throw new Error(res.error || 'Failed to stop worker')
-          const nextSnaps = {
-            ...state.sessionSnapshots,
+          const nextSnaps = sessionMap(state.sessionSnapshots, {
             [sessionId]: {
               effective: res.effective,
               session: res.session,
               pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
             },
-          }
+          })
           patchState({
             error: null,
             hostCapabilities: res.hostCapabilities || state.hostCapabilities,
@@ -1407,17 +1961,18 @@ window.__ModuleLoader__.load({
       }
 
       const compactSession = async (sessionId) => {
+        if (!isSessionKey(sessionId)) return null
         try {
-          const res = await callRpc(ctx, 'compactSession', { sessionId })
+          const res = await writeRpc('compactSession', { sessionId })
+          if (sessionId && detailsUnavailable(sessionId, res)) return null
           if (res && res.ok === false) throw new Error(res.error || 'Failed to slim session history')
-          const nextSnaps = {
-            ...state.sessionSnapshots,
+          const nextSnaps = sessionMap(state.sessionSnapshots, {
             [sessionId]: {
               effective: res.effective,
               session: res.session,
               pairEconomics: res.pairEconomics !== undefined ? res.pairEconomics : (state.sessionSnapshots[sessionId]?.pairEconomics || null),
             },
-          }
+          })
           const msg = res.queued ? t('slim.queued') : t('slim.done')
           patchState({
             error: null,
@@ -1432,6 +1987,7 @@ window.__ModuleLoader__.load({
       }
 
       const generateBrief = async (sessionId) => {
+        if (!isSessionKey(sessionId)) return null
         try {
           const res = await callRpc(ctx, 'generateBrief', { sessionId })
           if (!res || res.ok === false) throw new Error(res?.error || 'Failed to generate brief')
@@ -1442,14 +1998,17 @@ window.__ModuleLoader__.load({
           })
           return res
         } catch (err) {
+          clearQuotaOnDenial(err)
           patchState({ error: err instanceof Error ? err.message : String(err) })
           return null
         }
       }
 
       const exportReport = async (format = 'json', sessionId = '') => {
+        if (sessionId != null && sessionId !== '' && !isSessionKey(sessionId)) return null
         try {
           const res = await callRpc(ctx, 'exportReport', { format, sessionId: sessionId || '' })
+          if (sessionId && detailsUnavailable(sessionId, res)) return null
           if (!res || res.ok === false) throw new Error(res?.error || 'Failed to export report')
           downloadTextFile(res.filename || `dsh-orchestrator.${format}`, res.content || '', res.mimeType)
           patchState({
@@ -1458,6 +2017,7 @@ window.__ModuleLoader__.load({
           })
           return res
         } catch (err) {
+          clearQuotaOnDenial(err)
           patchState({ error: err instanceof Error ? err.message : String(err) })
           return null
         }
@@ -1470,6 +2030,7 @@ window.__ModuleLoader__.load({
           return () => listeners.delete(fn)
         },
         refresh,
+        getSessionRefreshSeq: (sessionId) => (isSessionKey(sessionId) ? (sessionRefreshSeq[sessionId] || 0) : 0),
         loadSessionTelemetry,
         updateGlobal,
         updateSession,
@@ -1484,6 +2045,7 @@ window.__ModuleLoader__.load({
         dispose: () => {
           disposed = true
           listeners.clear()
+          clearHostQuota()
         },
       }
     }
@@ -1895,7 +2457,7 @@ window.__ModuleLoader__.load({
                 })),
             activeSession.verification?.command && h('div', { className: 'dsho-row', style: { marginTop: 12, gap: 8, flexWrap: 'wrap' } },
               h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
-              h('span', { className: `dsho-badge ${activeSession.verification.status === 'failed' ? 'warn' : 'plan'}` }, activeSession.verification.status),
+              h('span', { className: `dsho-badge ${activeSession.verification.status === 'failed' ? 'warn' : 'plan'}` }, verificationLabel(t, activeSession.verification.status)),
             ),
             activePlanText && h('details', { style: { marginTop: 12 } },
               h('summary', { style: { cursor: 'pointer', fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
@@ -1966,16 +2528,16 @@ window.__ModuleLoader__.load({
         }
         setRateError('')
         setSaving(true)
-        await store.updatePricingOverride(key, rates)
+        const result = await store.updatePricingOverride(key, rates)
         setSaving(false)
-        setEditingKey(null)
+        if (result?.ok === true) setEditingKey(null)
       }
 
       const resetEdit = async (key) => {
         setSaving(true)
-        await store.updatePricingOverride(key, null)
+        const result = await store.updatePricingOverride(key, null)
         setSaving(false)
-        setEditingKey(null)
+        if (result?.ok === true) setEditingKey(null)
       }
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
@@ -2143,33 +2705,94 @@ window.__ModuleLoader__.load({
       ready && h('span', { className: `dsho-hdr-dot dsho-dot ${dotClass}` }))
     }
 
+    const TASK_BADGES = Object.freeze({
+      completed: 'exec',
+      progress_unknown: 'warn',
+      progress_unconfirmed: 'warn',
+      evidence_inconsistent: 'warn',
+      guard_stopped: 'bad',
+      interrupted_reconcile: 'bad',
+      environment_blocked: 'warn',
+      check_failed: 'bad',
+      checking: 'plan',
+      awaiting_review_and_human: 'warn',
+      awaiting_review: 'warn',
+      awaiting_human: 'warn',
+      awaiting_final_review: 'warn',
+      paused: 'plan',
+      abandoned: 'bad',
+      in_progress: 'plan',
+    })
+
+    function HostStreamQuota({ quota, t }) {
+      const { hostLlmStreamAttempts: counts, hostLlmStreamEvents: events } = quota
+      const { enabled, used, limit, remaining, blocked } = counts
+      return h('section', { className: 'dsho-card', style: { minWidth: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' } },
+        h('h3', { style: { flexWrap: 'wrap', marginBottom: enabled ? 4 : 0 } }, t('quota.title'),
+          (!enabled || remaining === 0) && h('strong', null, t(enabled ? 'quota.exhausted' : 'quota.unlimited'))),
+        enabled && h('div', null, t('quota.counts', { used, limit, remaining, blocked })),
+        enabled && h('p', { className: 'dsho-sub' }, t('quota.scope')),
+        enabled && h('details', { style: { marginTop: 6 } },
+          h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, t('quota.events', { count: events.length })),
+          h('p', { className: 'dsho-sub' }, t('quota.rules')),
+          h('p', { className: 'dsho-sub' }, t('quota.retention')),
+          events.length > 0 && h('ul', { style: { paddingInlineStart: '1.25em', margin: '6px 0 0' } },
+            events.map(event => h('li', { key: `${event.used}:${event.blocked}` }, t('quota.event', {
+              result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
+              used: event.used, remaining: event.remaining, blocked: event.blocked,
+            }))),
+          ),
+        ),
+      )
+    }
+
     function SessionSidePane({ store, ctx, sessionId, t }) {
       const snap = useStore(store)
-      const [optimisticMode, setOptimisticMode] = useState(null)
+      const [mountGate, setMountGate] = useState({ sessionId: null, store: null, minSeq: 0 })
 
       useEffect(() => {
-        if (!sessionId) return
-        void store.refresh(sessionId)
+        if (!sessionId) {
+          setMountGate({ sessionId: null, store, minSeq: 0 })
+          return
+        }
+        void store.refresh(sessionId, false, true)
+        const startedSeq = typeof store.getSessionRefreshSeq === 'function' ? store.getSessionRefreshSeq(sessionId) : 0
+        setMountGate({ sessionId, store, minSeq: startedSeq })
         void store.loadSessionTelemetry(sessionId)
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return
-          void store.refresh(sessionId)
+          void store.refresh(sessionId, false, false)
           void store.loadSessionTelemetry(sessionId)
         }, 8000)
         return () => clearInterval(timer)
       }, [sessionId, store])
 
-      const sessSnap = sessionId ? snap.sessionSnapshots[sessionId] : null
+      const sessFetch = sessionId ? (snap.sessionFetchStates?.[sessionId] || null) : null
+      const isFreshForMount = Boolean(
+        sessionId
+        && mountGate.store === store
+        && mountGate.sessionId === sessionId
+        && mountGate.minSeq > 0
+        && sessFetch
+        && sessFetch.seq >= mountGate.minSeq,
+      )
+      const isValidDetail = isFreshForMount && sessFetch.status === 'ok'
+      const isBrandNewDisabled = isFreshForMount && sessFetch.status === 'empty_disabled'
+      const sessSnap = (sessionId && isValidDetail) ? snap.sessionSnapshots[sessionId] : null
       const eff = sessSnap?.effective || snap.global || { enabled: false, planner: null, executor: null }
       const sess = sessSnap?.session || null
-      const detail = sessionId ? snap.telemetryDetails[sessionId] : null
+      const quota = isValidDetail && sess?.sessionId === sessionId && store.getState().sessionSnapshots[sessionId] === sessSnap
+        ? normalizeHostQuota(sessSnap) : null
+      const detail = (sessionId && isValidDetail) ? snap.telemetryDetails[sessionId] : null
       const tel = detail?.summary || null
       const sv = detail?.savings || null
       const phase = sess?.phase || 'planning'
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
       const history = Array.isArray(sess?.history) ? sess.history : []
-      useEffect(() => { setOptimisticMode(null) }, [phase, sess?.directOnce])
-      const activeModeId = optimisticMode || (phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch')
+      const activeModeId = phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch'
+      const modeState = (sessionId && isValidDetail) ? (snap.sessionModeStates?.[sessionId] || null) : null
+      const isModePending = Boolean(modeState?.pending)
+      const updateNotice = (sessionId && (isValidDetail || isBrandNewDisabled)) ? (snap.sessionUpdateNotices?.[sessionId] || null) : null
       const badgeClass = eff.enabled
         ? (phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')))
         : ''
@@ -2179,7 +2802,16 @@ window.__ModuleLoader__.load({
           : (phase === 'executing' ? t('executing') : (phase === 'reviewing' ? t('reviewing') : t('planning'))))
         : t('off')
       const singleSteps = tel?.byRole?.single?.stepCount || 0
-      const caps = snap.hostCapabilities
+      const caps = (isValidDetail && sessSnap && Object.prototype.hasOwnProperty.call(sessSnap, 'hostCapabilities'))
+        ? sessSnap.hostCapabilities
+        : snap.hostCapabilities
+      const rawTaskEntry = (sessionId && isValidDetail) ? (snap.sessionTaskProgress?.[sessionId] || null) : null
+      const taskEntry = (rawTaskEntry && rawTaskEntry.seq === sessFetch.seq) ? rawTaskEntry : null
+      const taskProg = taskEntry && (taskEntry.status === 'ok' || taskEntry.status === 'invalid') ? taskEntry.progress : null
+      const showLegacyUnconfirmed = Boolean(taskEntry && taskEntry.status === 'absent' && sess?.contract)
+      const taskStage = taskProg
+        ? (hasOwnKey(TASK_BADGES, taskProg.stage) ? taskProg.stage : 'progress_unknown')
+        : (showLegacyUnconfirmed ? 'progress_unconfirmed' : null)
       const workers = Array.isArray(sess?.workers) ? sess.workers : []
       const modFiles = Array.isArray(sess?.modifiedFiles) ? sess.modifiedFiles : []
       const oobFiles = Array.isArray(sess?.outOfBoundsFiles) ? sess.outOfBoundsFiles : []
@@ -2198,9 +2830,12 @@ window.__ModuleLoader__.load({
       )
 
       return h('div', { className: 'dsho-sidepane' },
+        isFreshForMount && sessFetch.status === 'saved_without_details' && h('div', { className: 'dsho-warn-banner' }, t('task.saved')),
+        isFreshForMount && sessFetch.status === 'forbidden' && h('div', { className: 'dsho-err' }, t('task.access')),
+        isFreshForMount && sessFetch.status === 'error' && h('div', { className: 'dsho-err' }, t('task.error')),
+        isFreshForMount && sessFetch.status === 'empty' && h('div', { className: 'dsho-sub' }, t('task.empty')),
+        updateNotice?.status === 'error' && h('div', { className: 'dsho-err' }, t('task.unconfirmed')),
         snap.error && h('div', { className: 'dsho-err' }, snap.error),
-        snap.telemetryError && h('div', { className: 'dsho-err' },
-          t('sessions.telemetryError', { error: snap.telemetryError })),
         sess?.lastExecutorError && h('div', { className: 'dsho-err' },
           t('sidepane.execError', { model: sess.lastExecutorError.model || 'Executor', message: sess.lastExecutorError.message || '' })),
         showSwitchTaxWarn && h('div', { className: 'dsho-warn-banner' },
@@ -2232,7 +2867,7 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'dsho-sub dsho-mono', style: { marginTop: 6 } },
             `${routeKey(eff.planner) || t('unconfigured')}${eff.planner?.reasoningEffort ? `@${eff.planner.reasoningEffort}` : ''} → ${routeKey(eff.executor) || t('unconfigured')}${eff.executor?.reasoningEffort ? `@${eff.executor.reasoningEffort}` : ''}${eff.reviewer ? ` → R: ${routeKey(eff.reviewer)}${eff.reviewer.reasoningEffort ? `@${eff.reviewer.reasoningEffort}` : ''}` : ''}`),
-          !eff.enabled && sessionId && h('div', { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,128,.08)' } },
+          ((isValidDetail && sess && !eff.enabled) || isBrandNewDisabled) && sessionId && h('div', { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,128,.08)' } },
             h('div', { style: { fontWeight: 600, fontSize: 12 } }, t('sidepane.notEnabledTitle')),
             h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 2 } }, t('sidepane.notEnabledBody')),
             h('button', {
@@ -2242,7 +2877,7 @@ window.__ModuleLoader__.load({
               onClick: () => void store.updateSession(sessionId, { enabled: true }),
             }, t('sidepane.enableNow')),
           ),
-          ready && sessionId && h('div', { style: { marginTop: 8 } },
+          isValidDetail && sess && ready && sessionId && h('div', { style: { marginTop: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
                 {
@@ -2250,34 +2885,34 @@ window.__ModuleLoader__.load({
                   label: t('execMode.auto'),
                   active: activeModeId === 'orch' && execMode === 'auto',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'auto', directExecutor: false } : { executionMode: 'auto' },
-                  opt: 'orch',
                 },
                 {
                   id: 'isolated',
                   label: t('execMode.isolated'),
                   active: activeModeId === 'orch' && execMode === 'isolated',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'isolated', directExecutor: false } : { executionMode: 'isolated' },
-                  opt: 'orch',
                 },
                 {
                   id: 'inline',
                   label: t('execMode.inline'),
                   active: activeModeId === 'orch' && execMode === 'inline',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'inline', directExecutor: false } : { executionMode: 'inline' },
-                  opt: 'orch',
                 },
-                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
-                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
+                disabled: isModePending || undefined,
                 onClick: () => {
-                  setOptimisticMode(m.opt)
+                  if (isModePending) return
                   void store.updateSession(sessionId, m.patch)
                 },
               }, m.label)),
             ),
+            isModePending && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4 } }, t('task.pending')),
+            modeState?.status === 'error' && h('div', { className: 'dsho-err', style: { marginTop: 4 } }, t('task.mode')),
             h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t(forecastKey)),
             sess?.contextHealth?.autoIsolatedActive && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 3, marginBottom: 0, color: 'var(--color-emerald-500,#10b981)' } },
               t('sidepane.autoIsolated', { k: Math.round((sess.contextHealth.billedInput || 0) / 1000) })),
@@ -2295,12 +2930,15 @@ window.__ModuleLoader__.load({
           ),
         ),
 
+        quota && h(HostStreamQuota, { quota, t }),
+
         workers.length > 0 && h('section', { className: 'dsho-card' },
           h('h3', null, t('workers.title'), h('span', { className: 'dsho-badge dsho-mono' }, String(workers.length))),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             workers.map((w) => {
               const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' ? 'warn' : ''))
               const wStatusLabel = t(`workers.${w.status}`) || w.status
+              const showLocalRework = Boolean(w && typeof w === 'object' && w.reattached === false && Number.isSafeInteger(w.reworkCount) && w.reworkCount > 0)
               return h('div', { key: w.workerId, className: 'dsho-worker-item' },
                 h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', gap: 6 } },
                   h('span', { className: 'dsho-row', style: { gap: 6, minWidth: 0 } },
@@ -2318,7 +2956,10 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  `${w.executor || 'Executor'} · ${w.steps || 0}s · ${w.toolCalls || 0} tools · ${(w.modifiedFiles || []).length} files${w.verifyStatus && w.verifyStatus !== 'not-requested' ? ` · ${w.verifyStatus}` : ''}`),
+                  t('task.workerStats', { executor: w.executor || t('task.executor'), steps: w.steps || 0, tools: w.toolCalls || 0, files: (w.modifiedFiles || []).length }),
+                  w.verifyStatus && w.verifyStatus !== 'not-requested' && ` · ${verificationLabel(t, w.verifyStatus)}`),
+                showLocalRework && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 2 } },
+                  t('task.rework', { count: w.reworkCount })),
                 Array.isArray(w.outOfBoundsFiles) && w.outOfBoundsFiles.length > 0 && h('div', { className: 'dsho-warn-banner', style: { padding: '4px 7px', fontSize: 11 } },
                   t('workers.outOfBounds', { count: w.outOfBoundsFiles.length, files: w.outOfBoundsFiles.slice(0, 4).join(', ') })),
               )
@@ -2326,16 +2967,17 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        (sess?.activePlan || sess?.contract || sess?.verification?.command || sess?.suggestedVerifyCommand?.command || modFiles.length > 0 || missedTargets.length > 0 || touchedTests.length > 0) && h('section', { className: 'dsho-card' },
-          sess?.contract && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: 6 } },
-            h('span', { className: 'dsho-strip-label' }, 'Contract'),
-            h('span', { className: 'dsho-badge plan' }, sess.contract.workStatus || 'running'),
-            h('span', { className: `dsho-badge ${sess.contract.verificationStatus === 'verified' ? 'exec' : 'warn'}` },
-              `${sess.contract.verifiedItems || 0}/${sess.contract.totalItems || 0} ${sess.contract.verificationStatus || 'pending'}`),
+        (taskStage || sess?.activePlan || sess?.verification?.command || sess?.suggestedVerifyCommand?.command || modFiles.length > 0 || missedTargets.length > 0 || touchedTests.length > 0) && h('section', { className: 'dsho-card' },
+          taskStage && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: 6, overflowWrap: 'anywhere' } },
+            h('span', { className: 'dsho-strip-label' }, t('task.title')),
+            h('span', { className: `dsho-badge ${TASK_BADGES[taskStage]}`, style: { whiteSpace: 'normal' } }, t(`task.${taskStage}.label`)),
+            (taskProg && typeof taskProg.verified === 'number' && typeof taskProg.total === 'number') && h('span', { className: 'dsho-badge dsho-mono', style: { whiteSpace: 'normal' } }, `${taskProg.verified}/${taskProg.total}`),
+            taskStage === 'guard_stopped' && taskProg.verified === null && h('span', { className: 'dsho-sub' }, t('task.progress_unconfirmed.label')),
+            h('span', { className: 'dsho-sub', style: { fontSize: 11 } }, t(`task.${taskStage}.next`)),
           ),
           sess?.verification?.command && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: (sess?.activePlan || modFiles.length > 0) ? 6 : 0 } },
             h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
-            h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, sess.verification.status),
+            h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, verificationLabel(t, sess.verification.status)),
             h('span', { className: 'dsho-mono', style: { fontSize: 11, opacity: 0.8 } }, sess.verification.command),
           ),
           !sess?.verification?.command && sess?.suggestedVerifyCommand?.command && h('div', { className: 'dsho-sub dsho-mono', style: { fontSize: 11, marginBottom: 6 } },
@@ -2377,7 +3019,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dsho-strip-item' },
               h('span', { className: 'dsho-strip-label' }, t('impact.offload')),
               h('span', { className: 'dsho-strip-val' }, fmtPct(tel.executorOffloadRate)),
-              h('span', { className: 'dsho-strip-sub' }, `${fmtNum(tel.total || 0)} tokens`),
+              h('span', { className: 'dsho-strip-sub' }, t('task.tokens', { count: fmtNum(tel.total || 0) })),
             ),
             h('div', { className: 'dsho-strip-item' },
               h('span', { className: 'dsho-strip-label' }, t('impact.cacheHit')),
@@ -2422,7 +3064,7 @@ window.__ModuleLoader__.load({
         ),
 
         h('section', { className: 'dsho-card' },
-          h('h3', null, t('sessions.timelineTitle'), h('span', { className: 'dsho-badge dsho-mono' }, `${history.length} events`)),
+          h('h3', null, t('sessions.timelineTitle'), h('span', { className: 'dsho-badge dsho-mono' }, t('task.events', { count: history.length }))),
           history.length === 0
             ? h('p', { className: 'dsho-sub' }, t('sessions.noHistory'))
             : h('div', { className: 'dsho-tl' }, history.map((ev, idx) => {

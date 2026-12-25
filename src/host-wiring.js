@@ -2,10 +2,15 @@
  * Host lifecycle & tool wiring for OrchestratorService, extracted so both index.js
  * and FakeCordisHost contract tests execute the exact same hook/event/tool logic.
  */
+import { randomUUID } from 'node:crypto'
 import { handleOrchestratorCommand } from './commands.js'
+import { isArtifactPathRequested, IsolationRootError, scanFilesystemArtifactDigests } from './artifact-isolation.js'
 import { CONTRACT_TOOL } from './contract.js'
+import { bindCreateOnly } from './create-only.js'
 import { calculateStepsCostExact } from './pricing.js'
-import { HANDBACK_TOOL, HANDOFF_TOOL } from './protocol.js'
+import { HANDBACK_TOOL, HANDOFF_TOOL, SHELL_TOOLS } from './protocol.js'
+import { createStrictSurface } from './strict-surface.js'
+import { bindStrictTurn } from './strict-turn.js'
 import { aggregateSessionTelemetry } from './telemetry.js'
 
 export function createSessionUsdReader({ telemetry, store, canAccessSession = () => true }) {
@@ -32,18 +37,24 @@ export function createSessionUsdReader({ telemetry, store, canAccessSession = ()
   return reader
 }
 
-export function createSessionAccessCheck(ctx) {
+export function createSessionAccessCheck(ctx, invocation = undefined) {
   return (sessionId) => {
-    const ra = typeof ctx.get === 'function' ? ctx.get('remoteAccess') : undefined
-    if (ra && typeof ra.allows === 'function') {
-      try {
-        return Boolean(ra.allows({ kind: 'session', id: sessionId }))
-      } catch (err) {
-        ctx.logger?.warn?.('[dsh-orchestrator] remoteAccess.allows threw (%s); denying session access fail-closed', err instanceof Error ? err.message : String(err))
-        return false
+    try {
+      if (invocation !== undefined) {
+        // RemoteAccess treats a missing invocation as trusted local code. Never
+        // downgrade a Remote call to that branch, even after an async wait.
+        if (ctx.invocation !== invocation || !invocation.peer?.principal?.kind) return false
+        return ctx.remoteAccess?.allows({ kind: 'session', id: sessionId }) === true
       }
+      const ra = typeof ctx.get === 'function' ? ctx.get('remoteAccess') : undefined
+      // Local-only hosts may not provide the service. A present but broken
+      // policy, including a non-boolean decision, must never become a grant.
+      if (ra == null) return true
+      return typeof ra.allows === 'function' && ra.allows({ kind: 'session', id: sessionId }) === true
+    } catch {
+      ctx.logger?.warn?.('[dsh-orchestrator] session authorization unavailable; denying access')
+      return false
     }
-    return true
   }
 }
 
@@ -112,7 +123,38 @@ export function buildToolDefinitions({ controller }) {
           error: { type: 'string' },
         },
       },
-      render: (_args, res) => {
+      render: (args, res) => {
+        const notice = text => [{ type: 'text', text: `${text} Do not resend automatically.` }]
+        const uncertain = () => notice('Handoff outcome needs reconciliation.')
+        if (!res || typeof res !== 'object' || Array.isArray(res)) return uncertain()
+        const has = key => Object.hasOwn(res, key)
+        if (['handedOff', 'executor', 'summary'].some(key => !has(key))) return uncertain()
+        if (typeof res.handedOff !== 'boolean' || typeof res.executor !== 'string' || typeof res.summary !== 'string') return uncertain()
+        if (['resumed', 'mode', 'workerId', 'advisory'].some(key => key in res && !has(key))) return uncertain()
+        if (has('resumed') && typeof res.resumed !== 'boolean') return uncertain()
+        const requested = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
+        if (!res.handedOff) {
+          if (res.resumed === true) return uncertain()
+          if (requested) return notice('Resume outcome needs reconciliation. Check the current session for worker activity and completion notices. A missing entry does not rule out delivery.')
+          const ordinary = args && typeof args === 'object' && !Array.isArray(args)
+            && Object.hasOwn(args, 'plan') && typeof args.plan === 'string' && args.plan.trim().length > 0
+            && !('resumeWorkerId' in args) && !has('workerId') && !has('resumed')
+            && (!('mode' in args) || ['auto', 'inline', 'isolated', 'self'].includes(args.mode))
+          if (!ordinary) return uncertain()
+          return [{ type: 'text', text: 'Handoff paused. Review the request and execution constraints before proceeding.' }]
+        }
+        if (res.mode === 'isolated' && (!has('workerId') || typeof res.workerId !== 'string'
+          || !res.workerId.trim() || res.workerId.trim() !== res.workerId || has('error'))) return uncertain()
+        if (res.resumed === true) {
+          if (res.mode !== 'isolated' || has('fallbackReason') || (requested && requested !== res.workerId)) return uncertain()
+          if (args?.resumeWorkerId !== undefined && typeof args.resumeWorkerId !== 'string') return uncertain()
+          if (has('workerName') && typeof res.workerName !== 'string') return uncertain()
+          // The old output shape conveys the presence of a note, not its category.
+          if (has('advisory') && typeof res.advisory !== 'string') return uncertain()
+          const warning = res.advisory?.trim() ? ' An additional advisory needs review.' : ''
+          return notice(`Worker resume registered.${warning} Durability and completion are not confirmed. Use the completion notice to verify the result. End your turn without polling.`)
+        }
+        if (requested && !['self', 'isolated', 'inline'].includes(res.mode)) return uncertain()
         const extras = []
         if (Array.isArray(res.targetFiles) && res.targetFiles.length > 0) extras.push(`Target files: ${res.targetFiles.join(', ')}`)
         if (res.verifyCommand) extras.push(`Verify (run verbatim, no | tail/| head): ${res.verifyCommand}`)
@@ -122,12 +164,8 @@ export function buildToolDefinitions({ controller }) {
         if (res.advisory) extras.push(`Advisory: ${res.advisory}`)
         const extraText = extras.length > 0 ? `\n${extras.join('\n')}` : ''
         let text
-        if (!res.handedOff) {
-          text = `Handoff paused (${res.error || res.summary}); remaining in Planning phase.`
-        } else if (res.mode === 'self') {
+        if (res.mode === 'self') {
           text = `[orchestrator: planner self-execute] Keeping this turn on Planner (${res.executor}): ${res.summary}.${extraText}\nFile tools (edit/write) and shell commands are UNLOCKED on Planner for THIS turn only (Read-Only Guard restores automatically on the next turn). Complete the task cleanly and verify real output.`
-        } else if (res.mode === 'isolated' && res.resumed) {
-          text = `[orchestrator: isolated worker resumed] Sent follow-up fix instructions to Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax). END YOUR TURN immediately with a brief status line — do NOT call wait_agent, send_message, or bash to poll or micromanage the running Worker; DSH delivers the completion notice automatically.`
         } else if (res.mode === 'isolated') {
           text = `[orchestrator: isolated worker started] Delegated to isolated Worker ${res.workerId} (${res.executor}): ${res.summary}.${extraText}\nMain Planner stays in Planning phase (zero switch tax). Unless spawning another independent parallel Worker right now, END YOUR TURN immediately with a brief status line — do NOT call wait_agent, send_message, or bash to poll or micromanage the running Worker; DSH delivers the completion notice automatically.`
         } else {
@@ -209,74 +247,141 @@ export function buildToolDefinitions({ controller }) {
     }),
   }
 
+  const contractParams = {
+    action: {
+      type: 'string',
+      enum: ['submit', 'bind', 'escalate', 'review'],
+      required: true,
+      description: 'Action: submit (Planner), bind (Executor, unbound checks only), escalate (Executor, before OOB edits/blocker), or review (Reviewer/Planner only, never Executor).',
+    },
+    plan: { type: 'string', description: 'Concise milestone plan (submit).' },
+    targets: { type: 'array', items: { type: 'string' }, description: 'Target file paths alias (compact submit).' },
+    verify: {
+      type: 'array',
+      items: {
+        oneOf: [
+          { type: 'string' },
+          { type: 'object', additionalProperties: true },
+        ],
+      },
+      description: 'Executable verification command strings or check objects (compact submit).',
+    },
+    criteria: {
+      type: 'array',
+      items: {
+        oneOf: [
+          { type: 'string' },
+          { type: 'object', additionalProperties: true },
+        ],
+      },
+      description: 'Optional grounded criteria strings or {id?, quote?, expect, verifyBy?, checks?} objects (compact submit). Keep runnable tests/examples as verifyBy: "machine".',
+    },
+    summary: { type: 'string', description: 'Short 3-8 word summary.' },
+    writeTargets: { type: 'array', items: { type: 'string' }, description: 'Target file paths (submit).' },
+    findings: {
+      type: 'array',
+      items: { type: 'object', additionalProperties: true },
+      description: 'Delta findings [{path, note}] (max 12, submit).',
+    },
+    items: {
+      type: 'array',
+      items: { type: 'object', additionalProperties: true },
+      description: 'Grounded requirement items [{id, quote, expect, verifyBy?, checks?, judgment?, deliverAt?}] (max 8, submit). verifyBy: "machine" (default, requires checks: [checkId] matching checks[].id), "reviewer" (Reviewer/Planner judges quality; checks optional, never judgment: true), or "human" / judgment: true (user decision only). Keep runnable tests/examples machine-verified.',
+    },
+    checks: {
+      type: 'array',
+      items: { type: 'object', additionalProperties: true },
+      description: 'Verification checks [{id, when, command?, cwd?, artifact?, compareTo?, assertions?}] (submit; IDs referenced by items[].checks).',
+    },
+    verifyCommand: { type: 'string', description: 'Repo regression command (submit).' },
+    replanIf: { type: 'array', items: { type: 'string' }, description: 'Escalation triggers (submit).' },
+    review: { type: 'string', enum: ['auto', 'required', 'skip'], description: 'Final review hint (submit).' },
+    taskId: { type: 'string', description: 'Optional contract taskId (controller-bound automatically).' },
+    contractRev: { type: 'number', description: 'Optional contract revision (controller-bound automatically).' },
+    workRev: { type: 'number', description: 'Optional work revision (controller-bound automatically).' },
+    bindings: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Check bindings [{id, command, cwd?, artifact?, assertions?}] for unbound checks only (bind).' },
+    id: { type: 'string', description: 'Single check ID shorthand (bind).' },
+    command: { type: 'string', description: 'Single check command shorthand (bind).' },
+    verdict: { type: 'string', enum: ['approved', 'changes_requested'], description: 'Review verdict (review).' },
+    issueIds: { type: 'array', items: { type: 'string' }, description: 'Issue IDs if changes_requested (review).' },
+    reason: { type: 'string', description: 'Escalation reason code or phrase. To escalate, provide both reason and summary.' },
+    proposedTargets: { type: 'array', items: { type: 'string' }, description: 'Proposed additional/revised writeTargets (escalate).' },
+    options: { type: 'array', items: { type: 'string' }, description: 'Candidate resolution options seen (escalate).' },
+  }
+
+  const contractOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ok: { type: 'boolean', required: true },
+        action: { type: 'string', required: true },
+        taskId: { type: 'string' },
+        contractRev: { type: 'number' },
+        workRev: { type: 'number' },
+        owner: { type: 'string' },
+        executor: { type: 'string' },
+        planner: { type: 'string' },
+        pendingActionId: { type: 'string' },
+        summary: { type: 'string' },
+        error: { type: 'string' },
+      },
+    },
+    render: (_args, res) => [{
+      type: 'text',
+      text: !res.ok
+        ? `Contract ${res.action} paused/rejected: ${res.error || res.summary}`
+        : res.action === 'escalate'
+          ? `[orchestrator: phase -> planning] [plan review] Contract escalated to Planner (${res.planner || ''}).\n${res.summary || ''}`
+          : `[orchestrator: contract ${res.action}] owner=${res.owner || 'n/a'} (${res.executor || ''}) taskId=${res.taskId || ''} rev=${res.contractRev ?? 0}.${res.summary ? ` ${res.summary}` : ''}`,
+    }],
+  }
+
+  const makeContractVariant = ({ description, actions, keys }) => {
+    const parameters = {
+      action: {
+        ...contractParams.action,
+        enum: actions,
+        description: `Allowed action: ${actions.join(' or ')}.`,
+      },
+    }
+    for (const k of keys) {
+      if (k !== 'action' && Object.hasOwn(contractParams, k)) {
+        parameters[k] = contractParams[k]
+      }
+    }
+    return {
+      name: CONTRACT_TOOL,
+      description,
+      parameters,
+      output: contractOutput,
+      execute: (args, exec) => controller.executeContract(args, exec),
+      presentCall: (args) => ({
+        card: 'generic',
+        title: `Contract ${args.action || 'action'}: ${args.summary || args.reason || args.taskId || ''}`.trim(),
+        kind: 'other',
+        content: [{ type: 'text', text: args.plan || args.summary || args.reason || JSON.stringify(args) }],
+      }),
+      presentResult: (_args, result) => ({
+        card: 'generic',
+        title: 'Orchestrator Contract',
+        content: result.content,
+      }),
+    }
+  }
+
   const contractToolDef = {
     name: CONTRACT_TOOL,
     description:
-      'Contract-mode lifecycle tool (submit by Planner, bind by Executor ONLY for unbound checks lacking a command, review by Reviewer/Planner ONLY — never Executor).',
-    parameters: {
-      action: {
-        type: 'string',
-        enum: ['submit', 'bind', 'review'],
-        required: true,
-        description: 'Action: submit (Planner), bind (Executor, unbound checks only), or review (Reviewer/Planner only, never Executor).',
-      },
-      plan: { type: 'string', description: 'Concise milestone plan (submit).' },
-      summary: { type: 'string', description: 'Short 3-8 word summary (submit/review).' },
-      writeTargets: { type: 'array', items: { type: 'string' }, description: 'Target file paths (submit).' },
-      findings: {
-        type: 'array',
-        items: { type: 'object', additionalProperties: true },
-        description: 'Delta findings [{path, note}] (max 12, submit).',
-      },
-      items: {
-        type: 'array',
-        items: { type: 'object', additionalProperties: true },
-        description: 'Grounded requirement items [{id, quote, expect, checks?, judgment?, deliverAt?}] (max 8, submit). Every item MUST include either non-empty checks: [checkId] (matching checks[].id) OR judgment: true (e.g. {id:"it-1", quote:"...", expect:"...", checks:["chk-1"]} or {id:"it-2", quote:"...", expect:"...", judgment:true}).',
-      },
-      checks: {
-        type: 'array',
-        items: { type: 'object', additionalProperties: true },
-        description: 'Verification checks [{id, when, command?, cwd?, artifact?, compareTo?, assertions?}] (submit; IDs referenced by items[].checks).',
-      },
-      verifyCommand: { type: 'string', description: 'Repo regression command (submit).' },
-      replanIf: { type: 'array', items: { type: 'string' }, description: 'Escalation triggers (submit).' },
-      review: { type: 'string', enum: ['auto', 'required', 'skip'], description: 'Final review hint (submit).' },
-      taskId: { type: 'string', description: 'Contract taskId (bind/review).' },
-      contractRev: { type: 'number', description: 'Contract revision (bind/review).' },
-      workRev: { type: 'number', description: 'Work revision (review).' },
-      bindings: { type: 'array', items: { type: 'object', additionalProperties: true }, description: 'Check bindings [{id, command, cwd?, artifact?, assertions?}] for unbound checks only (bind).' },
-      verdict: { type: 'string', enum: ['approved', 'changes_requested'], description: 'Review verdict (review).' },
-      issueIds: { type: 'array', items: { type: 'string' }, description: 'Issue IDs if changes_requested (review).' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          ok: { type: 'boolean', required: true },
-          action: { type: 'string', required: true },
-          taskId: { type: 'string' },
-          contractRev: { type: 'number' },
-          workRev: { type: 'number' },
-          owner: { type: 'string' },
-          executor: { type: 'string' },
-          summary: { type: 'string' },
-          error: { type: 'string' },
-        },
-      },
-      render: (_args, res) => [{
-        type: 'text',
-        text: !res.ok
-          ? `Contract ${res.action} paused/rejected: ${res.error || res.summary}`
-          : `[orchestrator: contract ${res.action}] owner=${res.owner || 'n/a'} (${res.executor || ''}) taskId=${res.taskId || ''} rev=${res.contractRev ?? 0}.${res.summary ? ` ${res.summary}` : ''}`,
-      }],
-    },
+      'Contract-mode lifecycle tool (submit by Planner, bind by Executor ONLY for unbound checks lacking a command, escalate by Executor BEFORE out-of-bounds edits or when blocked, review by Reviewer/Planner ONLY — never Executor).',
+    parameters: contractParams,
+    output: contractOutput,
     execute: (args, exec) => controller.executeContract(args, exec),
     presentCall: (args) => ({
       card: 'generic',
-      title: `Contract ${args.action || 'action'}: ${args.summary || args.taskId || ''}`.trim(),
+      title: `Contract ${args.action || 'action'}: ${args.summary || args.reason || args.taskId || ''}`.trim(),
       kind: 'other',
-      content: [{ type: 'text', text: args.plan || args.summary || JSON.stringify(args) }],
+      content: [{ type: 'text', text: args.plan || args.summary || args.reason || JSON.stringify(args) }],
     }),
     presentResult: (_args, result) => ({
       card: 'generic',
@@ -285,7 +390,36 @@ export function buildToolDefinitions({ controller }) {
     }),
   }
 
-  return { handoffToolDef, handbackToolDef, contractToolDef }
+  const plannerSubmitKeys = ['plan', 'targets', 'verify', 'replanIf', 'summary', 'review', 'criteria', 'writeTargets', 'findings', 'items', 'checks', 'verifyCommand']
+  const contractToolVariants = {
+    planner_plan: makeContractVariant({
+      description: 'Submit or revise the execution contract (controller assigns owner and binds task/revision IDs).',
+      actions: ['submit'],
+      keys: plannerSubmitKeys,
+    }),
+    planner_review: makeContractVariant({
+      description: 'Submit final read-only review verdict (approved / changes_requested) or revise the contract.',
+      actions: ['review', 'submit'],
+      keys: ['verdict', 'issueIds', ...plannerSubmitKeys],
+    }),
+    reviewer: makeContractVariant({
+      description: 'Record read-only Final Review verdict (task/revision IDs are controller-bound).',
+      actions: ['review'],
+      keys: ['verdict', 'issueIds', 'summary'],
+    }),
+    executor_unbound: makeContractVariant({
+      description: 'Execution: bind missing check commands. Escalate only for a blocker, replan trigger or before out-of-bounds edits. No self-approval.',
+      actions: ['bind', 'escalate'],
+      keys: ['bindings', 'id', 'command', 'reason', 'summary', 'proposedTargets', 'options'],
+    }),
+    executor_bound: makeContractVariant({
+      description: 'Execution: escalate only for a blocker, replan trigger or before out-of-bounds edits. Otherwise deliver the result and stop; no self-approval.',
+      actions: ['escalate'],
+      keys: ['reason', 'summary', 'proposedTargets', 'options'],
+    }),
+  }
+
+  return { handoffToolDef, handbackToolDef, contractToolDef, contractToolVariants }
 }
 
 function extractRouteFromModel(modelLike) {
@@ -298,7 +432,75 @@ function extractRouteFromModel(modelLike) {
   return effort ? { provider, model, reasoningEffort: effort } : { provider, model }
 }
 
-export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, defineTool, canAccessSession }) {
+// One dedicated host, one plugin lifetime. Cordis owns this listener, not any Agent.
+function bindHostAttemptLimit(ctx, limit) {
+  // Optional Schemastery fields preserve explicit null; only omission disables the cap.
+  const enabled = limit !== undefined
+  if (enabled && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new TypeError('maxHostModelAttempts must be a positive safe integer')
+  }
+  let used = 0
+  let blocked = 0
+  let live = true
+  const events = []
+  function record(code) {
+    if (events.length === 20) events.shift()
+    events.push({ code, used, remaining: limit - used, blocked })
+  }
+  function admit(_options, next) {
+    if (used >= limit) {
+      blocked++
+      record('LIMIT_REJECTED')
+      const code = 'ORCHESTRATOR_REQUEST_LIMIT'
+      throw Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
+    }
+    // Reserve synchronously before downstream dispatch. Failed attempts never refund a slot.
+    used++
+    record('ADMITTED')
+    return next()
+  }
+  ctx.effect(() => {
+    const off = enabled ? ctx.on('llm/stream', admit, { global: true, prepend: true }) : undefined
+    return () => {
+      live = false
+      events.length = 0
+      return off?.()
+    }
+  }, 'dsh-orchestrator: host stream attempts')
+  return {
+    readHostLlmStreamAttempts() {
+      if (!live) return
+      return enabled
+        ? { enabled, limit, used, remaining: limit - used, blocked }
+        : { enabled, limit: null, used: null, remaining: null, blocked: null }
+    },
+    readHostLlmStreamEvents() {
+      if (live) return events.map(event => ({ ...event }))
+    },
+  }
+}
+
+export function wireOrchestratorHost({ ctx, controller, store, telemetry, observations = null, contracts = null, defineTool, canAccessSession, maxHostModelAttempts, createOnlyTarget, isAgentLoopRequest }) {
+  // Both stream gates prepend: install the quota first so a stop never spends a slot.
+  const hostStreams = bindHostAttemptLimit(ctx, maxHostModelAttempts)
+  // Existing Agents may be attached immediately. Resolve the very same tool
+  // objects for registration, snapshot validation and dispatch.
+  const { handoffToolDef, handbackToolDef, contractToolDef, contractToolVariants } = buildToolDefinitions({ controller })
+  const contractTool = defineTool(contractToolDef)
+  const contractToolsByRole = new Map(
+    Object.entries(contractToolVariants).map(([role, def]) => [role, defineTool(def)]),
+  )
+  const resolveContractTool = (agent) => {
+    if (typeof controller.getContractToolRole !== 'function') return contractTool
+    // A dedicated reviewer without a live dispatch has no contract actions.
+    return contractToolsByRole.get(controller.getContractToolRole(agent))
+  }
+  const surface = createOnlyTarget === undefined ? null : createStrictSurface(ctx, controller, resolveContractTool,
+    [contractTool, ...contractToolsByRole.values()])
+  const strict = surface && bindStrictTurn(ctx, controller, surface, isAgentLoopRequest)
+  const guard = strict
+    ? bindCreateOnly(ctx, controller, createOnlyTarget, strict)
+    : execution => controller.checkGuard(execution)
   const agentHooks = new Map()
   const childAgentRoutes = new Map()
   const rememberChildRoute = (agent) => {
@@ -317,6 +519,11 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
 
   const attachAgent = (agent) => {
     if (!agent || agentHooks.has(agent)) return
+    if (strict) {
+      // Missing/retired scopes are denied by the global strict gates.
+      try { if (ctx.agents.get(agent.id) !== agent || typeof agent.ctx?.on !== 'function') return } catch { return }
+      for (const [previous, dispose] of agentHooks) if (previous.id === agent.id) dispose()
+    }
     if (controller.isSubagentSession(agent) || controller.resolveParentSessionId(agent?.session || agent)) {
       rememberChildRoute(agent)
       return
@@ -324,12 +531,13 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     const disposers = []
     controller.onAgentCreated(agent)
     disposers.push(agent.ctx.on('agent/inbox/claimed', ({ agent: target, message, turn }) => {
-      controller.onInboxClaimed(target, message, turn)
+      if (!strict?.stopped) controller.onInboxClaimed(target, message, turn)
     }))
-    disposers.push(agent.ctx.on('agent/pre-step', (payload, next) => {
+    disposers.push(strict ? strict.attach(agent) : agent.ctx.on('agent/pre-step', (payload, next) => {
       return controller.onPreStep(payload, next)
     }))
     disposers.push(agent.ctx.on('agent/turn-stopping', (payload) => {
+      if (strict?.stopped) return
       return controller.onTurnStopping(payload)
     }))
     disposers.push(agent.ctx.on('agent/status', ({ status }) => {
@@ -433,17 +641,83 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     name: 'orchestrator:protocol',
     // Place after static tool docs so toggling or switching never invalidates the earlier prefix.
     order: (ctx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_SUFFIX') ?? 10200) - 5,
-    text: (context) => controller.getPromptSection(context),
+    ...(strict ? { interpolate: false, text: surface.prompt } : { text: (context) => controller.getPromptSection(context) }),
   }), 'dsh-orchestrator: system prompt section')
 
-  ctx.effect(() => ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
-    const assembly = await next()
-    return controller.stabilizePromptAssembly(assembly, context?.agent)
-  }), 'dsh-orchestrator: stabilize model prompt variables')
+  ctx.effect(() => ctx.on('system-prompt/assemble', async (raw, context, next) => {
+    const candidate = strict?.observeStep(context, raw)
+    const result = await next()
+    const assembly = controller.stabilizePromptAssembly(result, context?.agent)
+    strict?.finishAssembly(candidate, context, result, assembly)
+    return assembly
+  }, strict ? { global: true, prepend: true } : undefined), 'dsh-orchestrator: stabilize model prompt variables')
 
-  ctx.effect(() => ctx.tools.guard((execution) => {
-    return controller.checkGuard(execution)
-  }), 'dsh-orchestrator: phase tool guard')
+  ctx.effect(() => ctx.tools.guard(guard), 'dsh-orchestrator: phase tool guard')
+
+  ctx.effect(() => ctx.on('tools/execute', async (exec, next) => {
+    if (!exec || !SHELL_TOOLS.has(String(exec.name || '')) || !exec.arguments || typeof exec.arguments.command !== 'string') {
+      return next()
+    }
+    // Already planned and guarded. Do not propose a second command or add
+    // asynchronous advisory scans between authorization and the tool body.
+    const stopped = message => ({ isError: true, error: { message, info: { name: 'ContractGuard', code: 'CONTRACT_NOT_EXECUTED' } },
+      content: [{ type: 'text', text: message }] })
+    const planned = controller.contractRuntime?.startPlannedCheck?.(exec)
+    if (planned?.denied) return stopped(`Check paused: ${planned.denied}. Not executed. Re-plan.`)
+    if (planned) return next()
+    let iso = null
+    let beforeDigests = null
+    try {
+      iso = controller.prepareBashExecutionIsolation?.(exec, ctx) || null
+      if (iso?.workspaceRoot && iso.reason !== 'orchestrator_disabled' && iso.reason !== 'contract_mode_inactive' && iso.reason !== 'no_session') {
+        const beforeScan = await scanFilesystemArtifactDigests(iso.workspaceRoot).catch(() => ({ ok: false }))
+        beforeDigests = beforeScan.ok ? beforeScan.digests : null
+      }
+      if (iso?.isoRoot) {
+        controller.artifactIsolation.confirmSessionRoot(controller.resolveParentSessionId(exec.agent) || exec.agent.id, iso.isoRoot)
+      }
+    } catch (err) {
+      if (err instanceof IsolationRootError || iso?.isoRoot) {
+        const failure = err instanceof IsolationRootError ? err : new IsolationRootError(err)
+        const id = controller.resolveParentSessionId(exec.agent) || exec.agent.id
+        const rt = controller.runtime.get(id)
+        if (rt?.contract) controller.contractRuntime.pauseIsolation(rt, failure, 'execute', id === exec.agent.id ? exec.callId : null)
+        return stopped(failure.message)
+      }
+      iso = null
+      beforeDigests = null
+    }
+    const result = await next()
+    try {
+      if (beforeDigests && iso?.workspaceRoot && iso.reason !== 'orchestrator_disabled' && iso.reason !== 'contract_mode_inactive' && iso.reason !== 'no_session') {
+        const afterScan = await scanFilesystemArtifactDigests(iso.workspaceRoot)
+        if (afterScan.ok) {
+          const created = [...afterScan.digests.entries()]
+            .filter(([rel, sha]) => beforeDigests.get(rel) !== sha && !isArtifactPathRequested(rel, iso.requested, iso.targetNormSet))
+            .map(([rel]) => rel)
+          if (created.length > 0 && typeof exec.deferContext === 'function') {
+            const preview = created.slice(0, 5).join(', ') + (created.length > 5 ? ', ...' : '')
+            exec.deferContext({
+              role: 'user',
+              id: randomUUID(),
+              source: { kind: 'dsh-orchestrator' },
+              content: [{
+                type: 'text',
+                text: `[dsh-orchestrator] Notice: command generated ${created.length} un-isolated workspace artifact(s) (${preview}). Preserved untouched to avoid deleting user files; clean up or isolate before finishing if not part of deliverables.`,
+              }],
+            })
+          }
+        }
+      }
+    } catch {
+      // non-fatal observation notice
+    }
+    return result
+  }), 'dsh-orchestrator: pre-exec artifact isolation')
+
+  ctx.effect(() => () => {
+    controller.artifactIsolation?.disposeAll?.()
+  }, 'dsh-orchestrator: dispose artifact isolation')
 
   ctx.effect(() => ctx.on('tools/post-execute', (exec, result, next) => {
     try {
@@ -458,18 +732,9 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     } catch { /* ignore */ }
   }), 'dsh-orchestrator: tool frozen result')
 
-  const { handoffToolDef, handbackToolDef, contractToolDef } = buildToolDefinitions({ controller })
-  const handoffTool = defineTool(handoffToolDef)
-  const contractTool = defineTool(contractToolDef)
-  const handbackTool = defineTool(handbackToolDef)
-  const scopedTools = [handoffTool, contractTool, handbackTool]
-  const scopedToolMap = new Map([
-    [HANDOFF_TOOL, handoffTool],
-    [CONTRACT_TOOL, contractTool],
-    [HANDBACK_TOOL, handbackTool],
-  ])
-
-  if (typeof ctx.tools?.include === 'function') {
+  if (!strict && typeof ctx.tools?.include === 'function') {
+    const scopedTools = [defineTool(handoffToolDef), contractTool, defineTool(handbackToolDef)]
+    const scopedToolMap = new Map(scopedTools.map(def => [def.name, def]))
     const resolveScopedAgent = (scope) => {
       if (!scope || typeof scope !== 'object') return null
       if (typeof scope.id !== 'string' || !scope.id.trim()) return null
@@ -482,18 +747,22 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
         if (!agent) return undefined
         const def = scopedToolMap.get(name)
         if (!def) return undefined
-        return controller.isToolAdmitted(name, agent) ? def : undefined
+        if (!controller.isToolAdmitted(name, agent)) return undefined
+        return name === CONTRACT_TOOL ? resolveContractTool(agent) : def
       },
       getAll(scope) {
         const agent = resolveScopedAgent(scope)
         if (!agent) return []
-        return scopedTools.filter((t) => controller.isToolAdmitted(t.name, agent))
+        return scopedTools
+          .filter((t) => controller.isToolAdmitted(t.name, agent))
+          .map((t) => (t.name === CONTRACT_TOOL ? resolveContractTool(agent) : t))
+          .filter(Boolean)
       },
     }), 'dsh-orchestrator: scoped tools')
-  } else if (typeof ctx.tools?.register === 'function') {
+  } else if (!strict && typeof ctx.tools?.register === 'function') {
     ctx.logger?.warn?.('[dsh-orchestrator] ctx.tools.include unavailable; falling back to legacy single-arg register without contract tool')
-    ctx.effect(() => ctx.tools.register(handoffTool), 'dsh-orchestrator: handoff tool')
-    ctx.effect(() => ctx.tools.register(handbackTool), 'dsh-orchestrator: handback tool')
+    ctx.effect(() => ctx.tools.register(defineTool(handoffToolDef)), 'dsh-orchestrator: handoff tool')
+    ctx.effect(() => ctx.tools.register(defineTool(handbackToolDef)), 'dsh-orchestrator: handback tool')
   }
 
   if (typeof ctx.inject === 'function') {
@@ -515,4 +784,5 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       })
     })
   }
+  return hostStreams
 }

@@ -1,3 +1,8 @@
+    const verificationStatuses = new Set(['not-requested', 'criteria-only', 'not-observed', 'observed-pending', 'failed', 'passed', 'unconfirmed'])
+    function verificationLabel(t, status) {
+      return t(`task.verification.${verificationStatuses.has(status) ? status : 'unconfirmed'}`)
+    }
+
     function routeKey(route) {
       if (!route || !route.provider || !route.model) return ''
       return `${route.provider}/${route.model}`
@@ -205,6 +210,9 @@
         const res = await conn.rpc.call('/api', `orchestrator/${method}`, { args: args || {} }, signal || timer?.signal)
         if (res && res.ok) return res.value
         const err = res && res.error
+        if (err?.code === 'remote-access/denied') {
+          throw Object.assign(new Error('Forbidden: access denied.'), { code: err.code })
+        }
         throw new Error((err && (err.message || err.code)) || 'RPC call failed')
       } finally {
         if (timeoutId) clearTimeout(timeoutId)
@@ -493,4 +501,3 @@
         ),
       )
     }
-

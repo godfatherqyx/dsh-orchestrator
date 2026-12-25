@@ -103,6 +103,7 @@ async function openHarness(storageDir, { mode = 'on', approval = false, userQues
     steer(m) { notices.push(m.content[0].text) },
     followup() {},
     ctx: {
+      tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
       on: (ev, fn) => {
         const l = agentListeners.get(ev) || []
         l.push(fn)
@@ -555,7 +556,14 @@ test('v0.9.0-fix #7: index.js wires getSessionUsd via createSessionUsdReader to 
     })
 
     const sid = 'sess-usd-1'
-    const agent = { id: sid, session: { id: sid, header: { cwd: dir } }, model: { ...PLANNER, select() {} } }
+    const agent = {
+      id: sid,
+      session: { id: sid, header: { cwd: dir } },
+      model: { ...PLANNER, select() {} },
+      ctx: {
+        tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
+      },
+    }
     assert.equal(controller.getSessionUsd(sid), 0)
 
     telemetry.recordSessionEvent(agent.session, {

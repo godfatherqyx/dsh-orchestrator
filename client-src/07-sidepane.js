@@ -34,33 +34,94 @@
       ready && h('span', { className: `dsho-hdr-dot dsho-dot ${dotClass}` }))
     }
 
+    const TASK_BADGES = Object.freeze({
+      completed: 'exec',
+      progress_unknown: 'warn',
+      progress_unconfirmed: 'warn',
+      evidence_inconsistent: 'warn',
+      guard_stopped: 'bad',
+      interrupted_reconcile: 'bad',
+      environment_blocked: 'warn',
+      check_failed: 'bad',
+      checking: 'plan',
+      awaiting_review_and_human: 'warn',
+      awaiting_review: 'warn',
+      awaiting_human: 'warn',
+      awaiting_final_review: 'warn',
+      paused: 'plan',
+      abandoned: 'bad',
+      in_progress: 'plan',
+    })
+
+    function HostStreamQuota({ quota, t }) {
+      const { hostLlmStreamAttempts: counts, hostLlmStreamEvents: events } = quota
+      const { enabled, used, limit, remaining, blocked } = counts
+      return h('section', { className: 'dsho-card', style: { minWidth: 0, overflowWrap: 'anywhere', fontVariantNumeric: 'tabular-nums' } },
+        h('h3', { style: { flexWrap: 'wrap', marginBottom: enabled ? 4 : 0 } }, t('quota.title'),
+          (!enabled || remaining === 0) && h('strong', null, t(enabled ? 'quota.exhausted' : 'quota.unlimited'))),
+        enabled && h('div', null, t('quota.counts', { used, limit, remaining, blocked })),
+        enabled && h('p', { className: 'dsho-sub' }, t('quota.scope')),
+        enabled && h('details', { style: { marginTop: 6 } },
+          h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, t('quota.events', { count: events.length })),
+          h('p', { className: 'dsho-sub' }, t('quota.rules')),
+          h('p', { className: 'dsho-sub' }, t('quota.retention')),
+          events.length > 0 && h('ul', { style: { paddingInlineStart: '1.25em', margin: '6px 0 0' } },
+            events.map(event => h('li', { key: `${event.used}:${event.blocked}` }, t('quota.event', {
+              result: t(event.code === 'ADMITTED' ? 'quota.admitted' : 'quota.rejected'),
+              used: event.used, remaining: event.remaining, blocked: event.blocked,
+            }))),
+          ),
+        ),
+      )
+    }
+
     function SessionSidePane({ store, ctx, sessionId, t }) {
       const snap = useStore(store)
-      const [optimisticMode, setOptimisticMode] = useState(null)
+      const [mountGate, setMountGate] = useState({ sessionId: null, store: null, minSeq: 0 })
 
       useEffect(() => {
-        if (!sessionId) return
-        void store.refresh(sessionId)
+        if (!sessionId) {
+          setMountGate({ sessionId: null, store, minSeq: 0 })
+          return
+        }
+        void store.refresh(sessionId, false, true)
+        const startedSeq = typeof store.getSessionRefreshSeq === 'function' ? store.getSessionRefreshSeq(sessionId) : 0
+        setMountGate({ sessionId, store, minSeq: startedSeq })
         void store.loadSessionTelemetry(sessionId)
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return
-          void store.refresh(sessionId)
+          void store.refresh(sessionId, false, false)
           void store.loadSessionTelemetry(sessionId)
         }, 8000)
         return () => clearInterval(timer)
       }, [sessionId, store])
 
-      const sessSnap = sessionId ? snap.sessionSnapshots[sessionId] : null
+      const sessFetch = sessionId ? (snap.sessionFetchStates?.[sessionId] || null) : null
+      const isFreshForMount = Boolean(
+        sessionId
+        && mountGate.store === store
+        && mountGate.sessionId === sessionId
+        && mountGate.minSeq > 0
+        && sessFetch
+        && sessFetch.seq >= mountGate.minSeq,
+      )
+      const isValidDetail = isFreshForMount && sessFetch.status === 'ok'
+      const isBrandNewDisabled = isFreshForMount && sessFetch.status === 'empty_disabled'
+      const sessSnap = (sessionId && isValidDetail) ? snap.sessionSnapshots[sessionId] : null
       const eff = sessSnap?.effective || snap.global || { enabled: false, planner: null, executor: null }
       const sess = sessSnap?.session || null
-      const detail = sessionId ? snap.telemetryDetails[sessionId] : null
+      const quota = isValidDetail && sess?.sessionId === sessionId && store.getState().sessionSnapshots[sessionId] === sessSnap
+        ? normalizeHostQuota(sessSnap) : null
+      const detail = (sessionId && isValidDetail) ? snap.telemetryDetails[sessionId] : null
       const tel = detail?.summary || null
       const sv = detail?.savings || null
       const phase = sess?.phase || 'planning'
       const ready = Boolean(eff.enabled && eff.planner && eff.executor)
       const history = Array.isArray(sess?.history) ? sess.history : []
-      useEffect(() => { setOptimisticMode(null) }, [phase, sess?.directOnce])
-      const activeModeId = optimisticMode || (phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch')
+      const activeModeId = phase === 'direct' ? (sess?.directOnce ? 'once' : 'direct') : 'orch'
+      const modeState = (sessionId && isValidDetail) ? (snap.sessionModeStates?.[sessionId] || null) : null
+      const isModePending = Boolean(modeState?.pending)
+      const updateNotice = (sessionId && (isValidDetail || isBrandNewDisabled)) ? (snap.sessionUpdateNotices?.[sessionId] || null) : null
       const badgeClass = eff.enabled
         ? (phase === 'direct' ? 'direct' : (phase === 'executing' ? 'exec' : (phase === 'reviewing' ? 'rev' : 'plan')))
         : ''
@@ -70,7 +131,16 @@
           : (phase === 'executing' ? t('executing') : (phase === 'reviewing' ? t('reviewing') : t('planning'))))
         : t('off')
       const singleSteps = tel?.byRole?.single?.stepCount || 0
-      const caps = snap.hostCapabilities
+      const caps = (isValidDetail && sessSnap && Object.prototype.hasOwnProperty.call(sessSnap, 'hostCapabilities'))
+        ? sessSnap.hostCapabilities
+        : snap.hostCapabilities
+      const rawTaskEntry = (sessionId && isValidDetail) ? (snap.sessionTaskProgress?.[sessionId] || null) : null
+      const taskEntry = (rawTaskEntry && rawTaskEntry.seq === sessFetch.seq) ? rawTaskEntry : null
+      const taskProg = taskEntry && (taskEntry.status === 'ok' || taskEntry.status === 'invalid') ? taskEntry.progress : null
+      const showLegacyUnconfirmed = Boolean(taskEntry && taskEntry.status === 'absent' && sess?.contract)
+      const taskStage = taskProg
+        ? (hasOwnKey(TASK_BADGES, taskProg.stage) ? taskProg.stage : 'progress_unknown')
+        : (showLegacyUnconfirmed ? 'progress_unconfirmed' : null)
       const workers = Array.isArray(sess?.workers) ? sess.workers : []
       const modFiles = Array.isArray(sess?.modifiedFiles) ? sess.modifiedFiles : []
       const oobFiles = Array.isArray(sess?.outOfBoundsFiles) ? sess.outOfBoundsFiles : []
@@ -89,9 +159,12 @@
       )
 
       return h('div', { className: 'dsho-sidepane' },
+        isFreshForMount && sessFetch.status === 'saved_without_details' && h('div', { className: 'dsho-warn-banner' }, t('task.saved')),
+        isFreshForMount && sessFetch.status === 'forbidden' && h('div', { className: 'dsho-err' }, t('task.access')),
+        isFreshForMount && sessFetch.status === 'error' && h('div', { className: 'dsho-err' }, t('task.error')),
+        isFreshForMount && sessFetch.status === 'empty' && h('div', { className: 'dsho-sub' }, t('task.empty')),
+        updateNotice?.status === 'error' && h('div', { className: 'dsho-err' }, t('task.unconfirmed')),
         snap.error && h('div', { className: 'dsho-err' }, snap.error),
-        snap.telemetryError && h('div', { className: 'dsho-err' },
-          t('sessions.telemetryError', { error: snap.telemetryError })),
         sess?.lastExecutorError && h('div', { className: 'dsho-err' },
           t('sidepane.execError', { model: sess.lastExecutorError.model || 'Executor', message: sess.lastExecutorError.message || '' })),
         showSwitchTaxWarn && h('div', { className: 'dsho-warn-banner' },
@@ -123,7 +196,7 @@
           ),
           h('div', { className: 'dsho-sub dsho-mono', style: { marginTop: 6 } },
             `${routeKey(eff.planner) || t('unconfigured')}${eff.planner?.reasoningEffort ? `@${eff.planner.reasoningEffort}` : ''} → ${routeKey(eff.executor) || t('unconfigured')}${eff.executor?.reasoningEffort ? `@${eff.executor.reasoningEffort}` : ''}${eff.reviewer ? ` → R: ${routeKey(eff.reviewer)}${eff.reviewer.reasoningEffort ? `@${eff.reviewer.reasoningEffort}` : ''}` : ''}`),
-          !eff.enabled && sessionId && h('div', { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,128,.08)' } },
+          ((isValidDetail && sess && !eff.enabled) || isBrandNewDisabled) && sessionId && h('div', { style: { marginTop: 8, padding: '8px 10px', borderRadius: 8, background: 'rgba(128,128,128,.08)' } },
             h('div', { style: { fontWeight: 600, fontSize: 12 } }, t('sidepane.notEnabledTitle')),
             h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 2 } }, t('sidepane.notEnabledBody')),
             h('button', {
@@ -133,7 +206,7 @@
               onClick: () => void store.updateSession(sessionId, { enabled: true }),
             }, t('sidepane.enableNow')),
           ),
-          ready && sessionId && h('div', { style: { marginTop: 8 } },
+          isValidDetail && sess && ready && sessionId && h('div', { style: { marginTop: 8 } },
             h('div', { className: 'dsho-pill-group' },
               [
                 {
@@ -141,34 +214,34 @@
                   label: t('execMode.auto'),
                   active: activeModeId === 'orch' && execMode === 'auto',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'auto', directExecutor: false } : { executionMode: 'auto' },
-                  opt: 'orch',
                 },
                 {
                   id: 'isolated',
                   label: t('execMode.isolated'),
                   active: activeModeId === 'orch' && execMode === 'isolated',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'isolated', directExecutor: false } : { executionMode: 'isolated' },
-                  opt: 'orch',
                 },
                 {
                   id: 'inline',
                   label: t('execMode.inline'),
                   active: activeModeId === 'orch' && execMode === 'inline',
                   patch: (activeModeId === 'direct' || activeModeId === 'once') ? { executionMode: 'inline', directExecutor: false } : { executionMode: 'inline' },
-                  opt: 'orch',
                 },
-                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true }, opt: 'direct' },
-                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' }, opt: 'once' },
+                { id: 'direct', label: t('mode.direct'), active: activeModeId === 'direct', patch: { directExecutor: true } },
+                { id: 'once', label: t('mode.directOnce'), active: activeModeId === 'once', patch: { directExecutor: 'once' } },
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
+                disabled: isModePending || undefined,
                 onClick: () => {
-                  setOptimisticMode(m.opt)
+                  if (isModePending) return
                   void store.updateSession(sessionId, m.patch)
                 },
               }, m.label)),
             ),
+            isModePending && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4 } }, t('task.pending')),
+            modeState?.status === 'error' && h('div', { className: 'dsho-err', style: { marginTop: 4 } }, t('task.mode')),
             h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 4, marginBottom: 0 } }, t(forecastKey)),
             sess?.contextHealth?.autoIsolatedActive && h('p', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 3, marginBottom: 0, color: 'var(--color-emerald-500,#10b981)' } },
               t('sidepane.autoIsolated', { k: Math.round((sess.contextHealth.billedInput || 0) / 1000) })),
@@ -186,12 +259,15 @@
           ),
         ),
 
+        quota && h(HostStreamQuota, { quota, t }),
+
         workers.length > 0 && h('section', { className: 'dsho-card' },
           h('h3', null, t('workers.title'), h('span', { className: 'dsho-badge dsho-mono' }, String(workers.length))),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             workers.map((w) => {
               const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' ? 'warn' : ''))
               const wStatusLabel = t(`workers.${w.status}`) || w.status
+              const showLocalRework = Boolean(w && typeof w === 'object' && w.reattached === false && Number.isSafeInteger(w.reworkCount) && w.reworkCount > 0)
               return h('div', { key: w.workerId, className: 'dsho-worker-item' },
                 h('div', { className: 'dsho-row', style: { justifyContent: 'space-between', gap: 6 } },
                   h('span', { className: 'dsho-row', style: { gap: 6, minWidth: 0 } },
@@ -209,7 +285,10 @@
                   ),
                 ),
                 h('div', { className: 'dsho-mono', style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  `${w.executor || 'Executor'} · ${w.steps || 0}s · ${w.toolCalls || 0} tools · ${(w.modifiedFiles || []).length} files${w.verifyStatus && w.verifyStatus !== 'not-requested' ? ` · ${w.verifyStatus}` : ''}`),
+                  t('task.workerStats', { executor: w.executor || t('task.executor'), steps: w.steps || 0, tools: w.toolCalls || 0, files: (w.modifiedFiles || []).length }),
+                  w.verifyStatus && w.verifyStatus !== 'not-requested' && ` · ${verificationLabel(t, w.verifyStatus)}`),
+                showLocalRework && h('div', { className: 'dsho-sub', style: { fontSize: 11, marginTop: 2 } },
+                  t('task.rework', { count: w.reworkCount })),
                 Array.isArray(w.outOfBoundsFiles) && w.outOfBoundsFiles.length > 0 && h('div', { className: 'dsho-warn-banner', style: { padding: '4px 7px', fontSize: 11 } },
                   t('workers.outOfBounds', { count: w.outOfBoundsFiles.length, files: w.outOfBoundsFiles.slice(0, 4).join(', ') })),
               )
@@ -217,16 +296,17 @@
           ),
         ),
 
-        (sess?.activePlan || sess?.contract || sess?.verification?.command || sess?.suggestedVerifyCommand?.command || modFiles.length > 0 || missedTargets.length > 0 || touchedTests.length > 0) && h('section', { className: 'dsho-card' },
-          sess?.contract && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: 6 } },
-            h('span', { className: 'dsho-strip-label' }, 'Contract'),
-            h('span', { className: 'dsho-badge plan' }, sess.contract.workStatus || 'running'),
-            h('span', { className: `dsho-badge ${sess.contract.verificationStatus === 'verified' ? 'exec' : 'warn'}` },
-              `${sess.contract.verifiedItems || 0}/${sess.contract.totalItems || 0} ${sess.contract.verificationStatus || 'pending'}`),
+        (taskStage || sess?.activePlan || sess?.verification?.command || sess?.suggestedVerifyCommand?.command || modFiles.length > 0 || missedTargets.length > 0 || touchedTests.length > 0) && h('section', { className: 'dsho-card' },
+          taskStage && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: 6, overflowWrap: 'anywhere' } },
+            h('span', { className: 'dsho-strip-label' }, t('task.title')),
+            h('span', { className: `dsho-badge ${TASK_BADGES[taskStage]}`, style: { whiteSpace: 'normal' } }, t(`task.${taskStage}.label`)),
+            (taskProg && typeof taskProg.verified === 'number' && typeof taskProg.total === 'number') && h('span', { className: 'dsho-badge dsho-mono', style: { whiteSpace: 'normal' } }, `${taskProg.verified}/${taskProg.total}`),
+            taskStage === 'guard_stopped' && taskProg.verified === null && h('span', { className: 'dsho-sub' }, t('task.progress_unconfirmed.label')),
+            h('span', { className: 'dsho-sub', style: { fontSize: 11 } }, t(`task.${taskStage}.next`)),
           ),
           sess?.verification?.command && h('div', { className: 'dsho-row', style: { gap: 6, flexWrap: 'wrap', marginBottom: (sess?.activePlan || modFiles.length > 0) ? 6 : 0 } },
             h('span', { className: 'dsho-strip-label' }, t('sessions.verifyEvidence')),
-            h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, sess.verification.status),
+            h('span', { className: `dsho-badge ${sess.verification.status === 'failed' ? 'warn' : 'plan'}` }, verificationLabel(t, sess.verification.status)),
             h('span', { className: 'dsho-mono', style: { fontSize: 11, opacity: 0.8 } }, sess.verification.command),
           ),
           !sess?.verification?.command && sess?.suggestedVerifyCommand?.command && h('div', { className: 'dsho-sub dsho-mono', style: { fontSize: 11, marginBottom: 6 } },
@@ -268,7 +348,7 @@
             h('div', { className: 'dsho-strip-item' },
               h('span', { className: 'dsho-strip-label' }, t('impact.offload')),
               h('span', { className: 'dsho-strip-val' }, fmtPct(tel.executorOffloadRate)),
-              h('span', { className: 'dsho-strip-sub' }, `${fmtNum(tel.total || 0)} tokens`),
+              h('span', { className: 'dsho-strip-sub' }, t('task.tokens', { count: fmtNum(tel.total || 0) })),
             ),
             h('div', { className: 'dsho-strip-item' },
               h('span', { className: 'dsho-strip-label' }, t('impact.cacheHit')),
@@ -313,7 +393,7 @@
         ),
 
         h('section', { className: 'dsho-card' },
-          h('h3', null, t('sessions.timelineTitle'), h('span', { className: 'dsho-badge dsho-mono' }, `${history.length} events`)),
+          h('h3', null, t('sessions.timelineTitle'), h('span', { className: 'dsho-badge dsho-mono' }, t('task.events', { count: history.length }))),
           history.length === 0
             ? h('p', { className: 'dsho-sub' }, t('sessions.noHistory'))
             : h('div', { className: 'dsho-tl' }, history.map((ev, idx) => {
@@ -346,4 +426,3 @@
         ),
       )
     }
-

@@ -13,11 +13,12 @@ import vm from 'node:vm'
 
 const CLIENT = await readFile(new URL('../client.js', import.meta.url), 'utf8')
 
-function loadClientFactory() {
+function loadClientFactory(timers = {}) {
   let captured = null
   const sandbox = {
     console,
     setTimeout, clearTimeout, setInterval, clearInterval,
+    ...timers,
     AbortController: class { constructor() { this.signal = {} } abort() {} },
     document: {
       hidden: false,
@@ -39,9 +40,16 @@ function loadClientFactory() {
 
 function makeReact(forcedTab, seededStoreState = null) {
   const setter = () => {}
+  let frame = null
   const React = {
     Fragment: 'Fragment',
     useState(init) {
+      if (frame) {
+        const { slots } = frame
+        const i = frame.index++
+        if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init
+        return [slots[i], (next) => { slots[i] = typeof next === 'function' ? next(slots[i]) : next }]
+      }
       const value = typeof init === 'function' ? init() : init
       // ControlPanel owns the `tab` state (useState('overview')). Force it so a
       // single render pass can exercise every tab's component tree.
@@ -51,7 +59,7 @@ function makeReact(forcedTab, seededStoreState = null) {
       }
       return [value, setter]
     },
-    useEffect() { return undefined },
+    useEffect(fn) { frame?.effects?.push(fn) },
     useMemo(fn) { return fn() },
     useRef(init) { return { current: init } },
     createElement(type, props, ...children) {
@@ -60,7 +68,12 @@ function makeReact(forcedTab, seededStoreState = null) {
   }
   const ReactDOM = { createPortal: (el) => el }
   const requireStub = (name) => (name === 'react' ? React : (name === 'react-dom' ? ReactDOM : {}))
-  return { factoryArgs: requireStub }
+  // Only the mounted element retains hooks. Children and the header stay independent.
+  function renderWithHooks(el, slots, effects) {
+    frame = { slots, effects, index: 0 }
+    try { return el.type(el.props) } finally { frame = null }
+  }
+  return { factoryArgs: requireStub, renderWithHooks }
 }
 
 function renderElement(el, depth = 0, textOut = null) {
@@ -228,8 +241,8 @@ test('client inject contract: factory services and manifest packages are both de
     'client.js must explain why factory inject and package.json inject differ')
 })
 
-test('client.js registers and renders per-session right sidebar pane and header utility button', async () => {
-  const factory = loadClientFactory()
+test('client.js registers and renders per-session right sidebar pane and header utility button', async (t) => {
+  const factory = loadClientFactory({ setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {} })
   const state = makeState()
   const session = state.sessions[0]
   session.executor = { provider: 'workbuddy', model: 'hy4flash', reasoningEffort: 'high' }
@@ -293,12 +306,13 @@ test('client.js registers and renders per-session right sidebar pane and header 
       { turn: 1, step: 1, role: 'planner', provider: 'openai', model: 'gpt-x', billedInput: 1000, cacheRead: 900, cacheHitRate: 0.9, output: 100 },
     ],
   }
-  const { factoryArgs } = makeReact('overview', state)
+  const { factoryArgs, renderWithHooks } = makeReact()
   const mod = factory(factoryArgs)
 
   const tabDefs = []
   const rightRegs = []
   const opened = []
+  const compacted = []
   const ctx = {
     effect: (fn) => (typeof fn === 'function' ? fn() : () => {}),
     locale: { register() {}, bind: () => (key, vars) => (vars ? `${key}:${JSON.stringify(vars)}` : key) },
@@ -309,9 +323,17 @@ test('client.js registers and renders per-session right sidebar pane and header 
     layout: { selectPanel() {} },
     connection: {
       rpc: {
-        call: async (_ns, method) => {
+        call: async (_ns, method, { args }) => {
+          if (method === 'orchestrator/getCatalog') return { ok: true, value: state.catalog }
+          if (method === 'orchestrator/getState') {
+            return { ok: true, value: { ...state.sessionSnapshots[args.sessionId], hostCapabilities: state.hostCapabilities } }
+          }
+          if (method === 'orchestrator/getTelemetry') {
+            return { ok: true, value: { session: state.telemetryDetails[args.sessionId] } }
+          }
           if (method === 'orchestrator/compactSession') {
-            return { ok: true, value: { ok: true, compacted: true, effective: session, session } }
+            compacted.push(args.sessionId)
+            return { ok: true, value: { ok: true, compacted: true, ...state.sessionSnapshots[args.sessionId] } }
           }
           if (method === 'orchestrator/updateSession') {
             return { ok: true, value: { ok: true, preSwitchCompacted: true, effective: session, session } }
@@ -359,8 +381,36 @@ test('client.js registers and renders per-session right sidebar pane and header 
   assert.ok(paneReg, 'sidebar.right.pane.tab must be registered')
   assert.ok(hdrReg, 'conversation.session.header.utilities must be registered')
 
+  // Prime a real cached success; neither the first render nor the pending mount
+  // refresh may expose controls from that older response.
+  const pane = paneReg.Component({ sessionId: session.sessionId })
+  const { store, sessionId } = pane.props
+  await store.refresh(sessionId)
+  const cached = store.getState().sessionFetchStates[sessionId]
+  assert.equal(cached.status, 'ok')
+  const slots = []
+  const renderPane = (effects) => renderWithHooks(pane, slots, effects)
+  const effects = []
+  const beforeMount = []
+  renderElement(renderPane(effects), 0, beforeMount)
+  const controls = /mode\.direct|workers\.stop|slim\.btn|brief\.btn/
+  assert.doesNotMatch(beforeMount.join(' '), controls)
+  for (const effect of effects) {
+    const cleanup = effect()
+    if (cleanup) t.after(cleanup)
+  }
+  const mountSeq = store.getSessionRefreshSeq(sessionId)
+  assert.ok(mountSeq > cached.seq)
+  const pending = []
+  renderElement(renderPane(), 0, pending)
+  assert.doesNotMatch(pending.join(' '), controls)
+
+  await new Promise(setImmediate) // Drain the in-memory state and telemetry RPCs.
+  const fresh = store.getState().sessionFetchStates[sessionId]
+  assert.equal(fresh.seq, mountSeq)
+  assert.equal(fresh.status, 'ok')
   const paneText = []
-  assert.doesNotThrow(() => renderElement(paneReg.Component({ sessionId: session.sessionId }), 0, paneText))
+  assert.doesNotThrow(() => renderElement(renderPane(), 0, paneText))
   const paneJoined = paneText.join(' ')
   assert.match(paneJoined, /mode\.direct/)
   assert.match(paneJoined, /sidepane\.execError/)
@@ -409,10 +459,13 @@ test('client.js registers and renders per-session right sidebar pane and header 
     }
     return findButtonByText(el.children, needle)
   }
-  const slimBtn = findButtonByText(paneReg.Component({ sessionId: session.sessionId }), 'slim.btn')
+  const slimBtn = findButtonByText(renderPane(), 'slim.btn')
   assert.ok(slimBtn && typeof slimBtn.props.onClick === 'function', 'SessionSidePane must render slim.btn when recommendSlim is true')
   await slimBtn.props.onClick()
-  const briefBtn = findButtonByText(paneReg.Component({ sessionId: session.sessionId }), 'brief.btn')
+  await new Promise(setImmediate)
+  assert.deepEqual(compacted, [sessionId])
+  assert.equal(store.getState().error, null)
+  const briefBtn = findButtonByText(renderPane(), 'brief.btn')
   assert.ok(briefBtn && typeof briefBtn.props.onClick === 'function', 'SessionSidePane must render brief.btn')
   await briefBtn.props.onClick()
 })

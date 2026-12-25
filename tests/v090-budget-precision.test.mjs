@@ -73,7 +73,10 @@ async function createBudgetHarness(dir, { sessionBudgetUsd = 0.8, pricingOverrid
     },
     steer() {},
     followup() {},
-    ctx: { on: () => () => {} },
+    ctx: {
+      tools: { get: (name, scope) => name === 'bash' && scope === agent ? { name } : undefined },
+      on: () => () => {},
+    },
   }
   const ctx = {
     logger: { warn() {}, info() {}, error() {} },

@@ -56,16 +56,16 @@
         }
         setRateError('')
         setSaving(true)
-        await store.updatePricingOverride(key, rates)
+        const result = await store.updatePricingOverride(key, rates)
         setSaving(false)
-        setEditingKey(null)
+        if (result?.ok === true) setEditingKey(null)
       }
 
       const resetEdit = async (key) => {
         setSaving(true)
-        await store.updatePricingOverride(key, null)
+        const result = await store.updatePricingOverride(key, null)
         setSaving(false)
-        setEditingKey(null)
+        if (result?.ok === true) setEditingKey(null)
       }
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
@@ -195,4 +195,3 @@
         ),
       )
     }
-
