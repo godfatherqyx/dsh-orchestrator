@@ -10,7 +10,7 @@ Say you need to fix CSV export: preserve Chinese headers, leave null cells blank
 
 | Release source | Declared DSH range | Node.js | Required host service |
 | --- | --- | --- | --- |
-| [v1.1.5](https://github.com/godfatherqyx/dsh-orchestrator/releases/tag/v1.1.5) | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | `remoteAccess` |
+| [v1.1.6](https://github.com/godfatherqyx/dsh-orchestrator/releases/tag/v1.1.6) | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | `remoteAccess` |
 
 1. Download **Source code (zip)** from the release above and extract it. In DSH, open **Plugins → Add plugin** and select the extracted project root. Use this repository's source, not the similarly named npm package. [Installation and upgrades](docs/INSTALL.md#english)
 2. In a new conversation, open **Orchestrator** beside the composer. Choose a Planner and an Executor and enable orchestration for this session. A separate final Reviewer is optional.

@@ -2,6 +2,33 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.6 (2026-12-26)
+
+`v1.2` Benchmark 准入前维护版：一次性收口 `v1.1.4` 独立复核清单中的全部 **22 项插件断言**（P1–P3、L1–L6、Q1–Q3、V1–V3、A1–A4）与离线比较器 **B1–B8**（`contractMode` 仍默认 `off`；12 RPC 合同不变；未启动任何付费模型评测）：
+
+- **PR1 · 价目刷新与预算准入（P1–P3，`index.js`、`src/remote.js`）**：目录刷新时通过 `onCatalogUpdated` 同步更新 `_cachedRuntimeCosts`，确保面板、CLI 与契约提交使用同一版阶梯价表，超预算（如显示 `$1.00`、预算 `$0.50`）不再按旧费率放行。
+- **PR2 · 累计账本与净节省范围一致性（L1–L6，`src/telemetry-ledger.js`、`src/telemetry.js`、`src/remote.js`）**：
+  - `mergeBucketsInto` 保留显式分桶 `band`，跨档两桶（`65,536` / `65,537`）重启后金额完全一致。
+  - 淘汰无关旧归档不再污染全局 `archivedEvicted`，仅标记对应父会话为不完整。
+  - `v1.1.3` 已折入父账的 Worker 在升级后再次归档时，新增步单独写入并持久化 `postLegacyBuckets`，父树不丢新增消费、也不双计旧桶。
+  - `getTelemetry` 与全局 `impact` 统一校验累计裁剪/不完整状态（修复 `getCumulativeUsageEntries` 调用名），避免混算不同范围的基线与净节省。
+- **PR3 · Owner 额度恢复事务（Q1–Q3，`src/host-wiring.js`、`src/quota-store.js`）**：注册的 `/orchestrator quota recover` 命令正确透传 `recoverHostQuota`；恢复后同步内存 `events` 尾部与磁盘一致；恢复事务期间 `admit` 同步拒绝并返回 `ORCHESTRATOR_REQUEST_LIMIT`，防止并发覆盖已放行且落盘的用量。
+- **PR4 · 验证证据与安全测试脚本识别（V1–V3，`src/verify-tracker.js`、`src/evidence.js`、`src/protocol.js`）**：
+  - 同一验证命令包含多个同名子命令（如 `cd a && node --test ... && cd ../b && node --test ...`）时按 `dir::sub` 分键匹配，禁止只跑 A 代替 B。
+  - Node test runner 汇总按段扫描，联合命令中任一独立段全为 `TODO`/空套件即判定为未有效通过。
+  - `SAFE_VERIFY_SCRIPT_RE` 补充 `smoke` 后缀，无写入的 `npm run test:smoke` 不再误触发终审。
+- **PR5 · 429 备用路由对齐与换题清理（A1–A4，`src/contract-runtime.js`、`src/state-machine.js`）**：重提切模统一使用 `resolveActiveContractRoute` 与审批展示一致；429 换题时一并清空 `state.activePlan`，不再泄漏旧计划正文到交接 brief。
+- **PR6 · 离线比较器 B1–B8（`src/benchmark-accounting.js`）**：新增超预算整对不排名（`over_budget`）、完全平手返回 `tie`、预分配题号校验（`mismatched_tasks`）、首稿已对但复核不计救回、外验待定单独归类（不计 `falsePass`）、同题多尝试合并费用并按 step ID 去重、已开始但无用量证据拒绝排名。
+
+Pre-`v1.2` Benchmark readiness maintenance release resolving all **22 plugin checks** (`P1`–`P3`, `L1`–`L6`, `Q1`–`Q3`, `V1`–`V3`, `A1`–`A4`) and offline comparator checks **`B1`–`B8`** (`contractMode` remains default `off`; 12 RPC contract unchanged; zero paid model runs):
+
+- **PR1 (`P1`–`P3`)**: Propagates refreshed catalog costs via `onCatalogUpdated` so panel, CLI, and contract budget admission share the same tiered pricing.
+- **PR2 (`L1`–`L6`)**: Preserves explicit bucket `band` across reload; scopes archive eviction to the owning parent session instead of global `archivedEvicted`; retains `postLegacyBuckets` on re-archived legacy v1.1.3 Workers across reload; aligns `getTelemetry` and `impact` net-savings withholding via `getCumulativeUsageEntries`.
+- **PR3 (`Q1`–`Q3`)**: Wires `recoverHostQuota` into the registered Owner slash command, syncs recovered `events` tail to memory, and serializes `admit` during recovery commit to prevent lost increments.
+- **PR4 (`V1`–`V3`)**: Scopes duplicate verify subcommands by `dir::sub`, inspects individual Node test runner summary blocks for empty/TODO-only suites, and adds `smoke` to `SAFE_VERIFY_SCRIPT_RE`.
+- **PR5 (`A1`–`A4`)**: Selects `resolveActiveContractRoute` on contract submit to match fallback approval prompts, and clears `state.activePlan` on 429 topic switches.
+- **PR6 (`B1`–`B8`)**: Updates `src/benchmark-accounting.js` to block over-budget winners, return `tie` deterministically, reject mismatched preassigned task sets, avoid counting already-correct reviewed runs as rescues, treat pending external acceptance as non-failure, merge multi-attempt task costs with deduplication, and withhold rankings when started runs lack usage evidence.
+
 ## 1.1.5 (2026-12-26)
 
 状态机阶段写入收口重构与 Worker 生命周期修复补丁。按独立复核清单完成 `R1`–`R5`、`W1`–`W12`、`F1`–`F10` 收口（`contractMode` 仍默认 `off`；不改变现有默认模型角色、12 RPC 合同与 `v1.1.4` 其余已知条目）：
