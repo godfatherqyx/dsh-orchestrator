@@ -2,6 +2,12 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.2.0-alpha.3 (2026-12-26)
+
+- Persisted `cumulativeIncomplete = true` by calling `scheduleSave()` on live conflict early-return in `src/telemetry.js` (covering live, folded, and archived paths without resurrecting archived sessions into active `sessions`).
+- Rejected contradictory inner vs outer `sessionId` / `parentSessionId` ownership claims in `src/benchmark-accounting.js` as `event_conflict` instead of allowing `lower_cost` wins.
+- Added regression tests covering both edge controls in `tests/v12-stable-event-id.test.mjs` (391/391 pass).
+
 ## 1.2.0-alpha.2 (2026-12-26)
 
 - Unified live `recordSessionEvent` deduplication and conflict detection with folded/archived WAL signatures (`rec.foldedWalKeys` / `rec.foldedWalSignatures` and `archivedLedgers[sid]`), preventing double counting and silent payload drift after overflow folding.

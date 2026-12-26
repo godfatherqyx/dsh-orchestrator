@@ -328,3 +328,91 @@ test('benchmark accounting resolves outer parent/child ownership and ignores 1ms
   assert.equal(tsDrift.totalStepCount, 1)
   assert.equal(Math.round(tsDrift.totalSpendUsd * 1e6), 100)
 })
+
+test('conflict incomplete flag persists across flush and cold reload for live, folded, and archived paths', async () => {
+  const mkEv = (eventId, inputTokens) => ({
+    type: 'assistant/attempt',
+    eventId,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { source: { provider: 'fixture', model: 'low' } },
+      stream: [{ type: 'usage', usage: { inputTokens, outputTokens: 0 } }],
+    },
+  })
+  for (const mode of ['live', 'folded', 'archived']) {
+    const storageDir = await mkdtemp(join(tmpdir(), `orch-a3-persist-${mode}-`))
+    const open = async () => {
+      const db = new TelemetryStore({
+        storageDir,
+        maxStepsPerSession: mode === 'live' ? 4 : 1,
+        maxSessions: 1,
+        maxArchivedLedgers: 4,
+      })
+      await db.load()
+      return db
+    }
+    const db = await open()
+    db.recordSessionEvent({ id: 'root' }, mkEv('evt-a', 100), 'executor')
+    db.recordSessionEvent({ id: 'root' }, mkEv('evt-b', 200), 'executor')
+    if (mode === 'archived') {
+      db.recordSessionEvent({ id: 'other' }, mkEv('evt-c', 7), 'executor')
+    }
+    await db.flush()
+    db.recordSessionEvent({ id: 'root' }, mkEv('evt-a', 101), 'executor')
+    assert.equal(db.walConflicts.length, 1, `${mode}: conflict count`)
+    assert.equal(db.getCumulativeUsageEntries('root').incomplete, true, `${mode}: hot incomplete`)
+    await db.flush()
+    const reloaded = await open()
+    const cold = reloaded.getCumulativeUsageEntries('root')
+    assert.equal(cold.incomplete, true, `${mode}: cold incomplete must persist`)
+    assert.equal(cold.entries.reduce((n, e) => n + e.uncachedInput, 0), 300, `${mode}: total input stays 300`)
+    if (mode === 'archived') {
+      assert.equal(Object.hasOwn(reloaded.data.sessions, 'root'), false, 'archived session must not resurrect')
+    }
+  }
+})
+
+test('benchmark accounting rejects contradictory inner vs outer parent/child ownership', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  const baseStep = {
+    eventId: 'shared-evt',
+    ts: 1000,
+    turn: 1,
+    step: 1,
+    provider: 'fixture',
+    model: 'low',
+    role: 'executor',
+    uncachedInput: 100,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+  }
+  const makeCohort = (strategy, childFields) => evaluateTaskCohort({
+    strategy,
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      sessionId: 'root',
+      steps: [{ ...baseStep }],
+      childSessions: [{ sessionId: 'worker', parentSessionId: 'root', steps: [{ ...baseStep, ...childFields }] }],
+    }],
+  })
+  const control = makeCohort('distinct', { eventId: 'other-evt' })
+  for (const childFields of [
+    { sessionId: 'root' },
+    { parentSessionId: null },
+    { sessionId: 'root', parentSessionId: null },
+  ]) {
+    const probe = makeCohort('probe', childFields)
+    assert.equal(probe.eventConflictCount, 1, JSON.stringify(childFields))
+    const cmp = compareStrategyCohorts([control, probe])
+    assert.equal(cmp.winner, null)
+    assert.equal(cmp.reason, 'event_conflict')
+  }
+})

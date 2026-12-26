@@ -188,6 +188,13 @@ export function evaluateTaskCohort({
       for (let i = 0; i < group.steps.length; i += 1) {
         const st = group.steps[i]
         const dk = stepDedupKey(group.sid, st, i)
+        const hasSidMismatch = st?.sessionId != null && String(st.sessionId) !== String(group.sid)
+        const hasParentMismatch = st?.parentSessionId !== undefined && (st.parentSessionId ?? null) !== (group.parentSessionId ?? null)
+        if (hasSidMismatch || hasParentMismatch) {
+          eventConflictCount += 1
+          eventConflicts.push(dk)
+          continue
+        }
         const sig = stepContentSignature(st, group)
         if (seenById.has(dk)) {
           if (seenById.get(dk) !== sig) {

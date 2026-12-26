@@ -832,7 +832,8 @@ export class TelemetryStore {
       providerBillingId,
     })
 
-    if (!Object.hasOwn(this.data.sessions, sessionId)) {
+    const hadActiveSession = Object.hasOwn(this.data.sessions, sessionId)
+    if (!hadActiveSession) {
       this.data.sessions[sessionId] = { updatedAt: entry.ts, steps: [] }
     }
     const rec = this.data.sessions[sessionId]
@@ -868,8 +869,12 @@ export class TelemetryStore {
           this.walConflicts.push({ sid: sessionId, key: entryKey })
           rec.cumulativeIncomplete = true
           if (arch) arch.cumulativeIncomplete = true
+          if (arch && !hadActiveSession) delete this.data.sessions[sessionId]
           this._summaryCache.delete(sessionId)
+          this.scheduleSave()
           this.logger?.warn?.(`[dsh-orchestrator] Telemetry event conflict detected for ${sessionId}; marking session incomplete.`)
+        } else if (arch && !hadActiveSession) {
+          delete this.data.sessions[sessionId]
         }
         return existingMatch || entry
       }
