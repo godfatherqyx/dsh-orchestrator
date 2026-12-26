@@ -23,6 +23,7 @@
       ]
       const hasAnyReviewerSteps = (s.byRole?.reviewer?.stepCount || 0) > 0 || orchSessions.some((x) => (x.telemetry?.byRole?.reviewer?.stepCount || 0) > 0)
       const isQuotaMode = impact.billingMode === 'token-plan' || impact.billingMode === 'free'
+      const hasUnpriced = Array.isArray(impact.unpricedModels) && impact.unpricedModels.length > 0
       const trackRecords = Array.isArray(impact.pairTrackRecords) ? impact.pairTrackRecords : []
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
@@ -33,11 +34,13 @@
         h('div', { className: 'dsho-strip' },
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, isQuotaMode ? t('impact.quotaOffloaded') : t('impact.totalSaved')),
-            h('span', { className: 'dsho-strip-val', style: { color: (impact.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)' } },
+            h('span', { className: 'dsho-strip-val', style: { color: (hasUnpriced && impact.savedUsd == null) ? 'var(--color-amber-500,#f59e0b)' : ((impact.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)') } },
               isQuotaMode
                 ? `${impact.quotaSavedSteps ?? s.byRole?.executor?.stepCount ?? 0} ${t('sessions.steps')}`
-                : (impact.savedUsd != null ? `${fmtUsd(impact.savedUsd)} (${fmtPct(impact.savedPct)})` : '—')),
-            h('span', { className: 'dsho-strip-sub' }, `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.orchestrationTaxUsd != null ? ` · ${t('impact.orchTax')} ~${fmtUsd(impact.orchestrationTaxUsd)}` : (impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : '')}${impact.costPerPassedTurn != null ? ` · ${t('impact.costPerPassedTurn')} ${fmtUsd(impact.costPerPassedTurn)}` : ''}${impact.singleSteps > 0 ? ` · Direct/Single ${impact.singleSteps}s (${fmtUsd(impact.singleUsd)}) excl.` : ''}`),
+                : (impact.savedUsd != null ? `${fmtUsd(impact.savedUsd)} (${fmtPct(impact.savedPct)})` : (hasUnpriced ? t('impact.savingsUnavailable') : '—'))),
+            h('span', { className: 'dsho-strip-sub' }, hasUnpriced && impact.savedUsd == null
+              ? `>= ${fmtUsd(impact.actualUsd)} (${impact.pricedStepCount ?? 0}/${impact.totalStepCount ?? s.stepCount ?? 0} ${t('sessions.steps')} priced)`
+              : `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.orchestrationTaxUsd != null ? ` · ${t('impact.orchTax')} ~${fmtUsd(impact.orchestrationTaxUsd)}` : (impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : '')}${impact.costPerPassedTurn != null ? ` · ${t('impact.costPerPassedTurn')} ${fmtUsd(impact.costPerPassedTurn)}` : ''}${impact.singleSteps > 0 ? ` · Direct/Single ${impact.singleSteps}s (${fmtUsd(impact.singleUsd)}) excl.` : ''}`),
           ),
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, t('impact.offload')),

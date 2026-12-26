@@ -138,6 +138,7 @@ window.__ModuleLoader__.load({
       "impact.emptyTitle": "No orchestrated sessions recorded yet",
       "impact.emptyBody": "Enable Orchestrator in any chat session and send a multi-step task. Quantified savings, offload rate, and KV-cache metrics will appear here automatically.",
       "impact.totalSaved": "Est. Net Savings",
+      "impact.savingsUnavailable": "Unavailable",
       "impact.offload": "Executor Offload",
       "impact.cacheHit": "Overall Cache Hit",
       "impact.sessionsCount": "Orchestrated Sessions",
@@ -202,7 +203,7 @@ window.__ModuleLoader__.load({
       "models.failures": "Provider Warnings",
       "models.invalidRate": "Rates must be non-negative numbers.",
       "models.invalidKey": "Invalid model key.",
-      "impact.unpricedWarn": "Some models have no price data ({models}). They are counted as $0, so net savings may be overstated. Edit rates in Models & Pricing.",
+      "impact.unpricedWarn": "Some models have no price data ({models}). Only a known spend floor is shown and net savings are unavailable until rates are configured in Models & Pricing.",
       "sessions.telemetryError": "Telemetry could not be loaded: {error}",
       "sidepane.open": "Side Panel",
       "sidepane.guideDesc": "Live session phase, mode switch, cost breakdown, and handoff timeline",
@@ -462,6 +463,7 @@ window.__ModuleLoader__.load({
       "impact.emptyTitle": "暂无已记录的编排会话",
       "impact.emptyBody": "在任意对话输入框开启编排器并执行多步任务后，这里会自动统计实际节省成本、工作量卸载比例与 KV 缓存命中率。",
       "impact.totalSaved": "估算净节省",
+      "impact.savingsUnavailable": "暂不可算",
       "impact.offload": "执行卸载率",
       "impact.cacheHit": "全量缓存命中率",
       "impact.sessionsCount": "已编排会话",
@@ -526,7 +528,7 @@ window.__ModuleLoader__.load({
       "models.failures": "厂商探测告警",
       "models.invalidRate": "费率必须是非负数字。",
       "models.invalidKey": "模型键名无效。",
-      "impact.unpricedWarn": "部分模型缺少价格数据（{models}），按 $0 计入，净节省可能被高估。请在「可用模型与价格」中补录费率。",
+      "impact.unpricedWarn": "部分模型缺少价格数据（{models}）。当前仅展示已知支出下界，净节省暂不可算；请在「可用模型与价格」中补录费率。",
       "sessions.telemetryError": "遥测数据加载失败：{error}",
       "sidepane.open": "侧边面板",
       "sidepane.guideDesc": "查看当前会话编排阶段、直连切换、成本明细与交接时间线",
@@ -2138,6 +2140,7 @@ window.__ModuleLoader__.load({
       ]
       const hasAnyReviewerSteps = (s.byRole?.reviewer?.stepCount || 0) > 0 || orchSessions.some((x) => (x.telemetry?.byRole?.reviewer?.stepCount || 0) > 0)
       const isQuotaMode = impact.billingMode === 'token-plan' || impact.billingMode === 'free'
+      const hasUnpriced = Array.isArray(impact.unpricedModels) && impact.unpricedModels.length > 0
       const trackRecords = Array.isArray(impact.pairTrackRecords) ? impact.pairTrackRecords : []
 
       return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
@@ -2148,11 +2151,13 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsho-strip' },
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, isQuotaMode ? t('impact.quotaOffloaded') : t('impact.totalSaved')),
-            h('span', { className: 'dsho-strip-val', style: { color: (impact.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)' } },
+            h('span', { className: 'dsho-strip-val', style: { color: (hasUnpriced && impact.savedUsd == null) ? 'var(--color-amber-500,#f59e0b)' : ((impact.savedUsd ?? 0) >= 0 ? 'var(--color-emerald-500,#10b981)' : 'var(--color-amber-500,#f59e0b)') } },
               isQuotaMode
                 ? `${impact.quotaSavedSteps ?? s.byRole?.executor?.stepCount ?? 0} ${t('sessions.steps')}`
-                : (impact.savedUsd != null ? `${fmtUsd(impact.savedUsd)} (${fmtPct(impact.savedPct)})` : '—')),
-            h('span', { className: 'dsho-strip-sub' }, `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.orchestrationTaxUsd != null ? ` · ${t('impact.orchTax')} ~${fmtUsd(impact.orchestrationTaxUsd)}` : (impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : '')}${impact.costPerPassedTurn != null ? ` · ${t('impact.costPerPassedTurn')} ${fmtUsd(impact.costPerPassedTurn)}` : ''}${impact.singleSteps > 0 ? ` · Direct/Single ${impact.singleSteps}s (${fmtUsd(impact.singleUsd)}) excl.` : ''}`),
+                : (impact.savedUsd != null ? `${fmtUsd(impact.savedUsd)} (${fmtPct(impact.savedPct)})` : (hasUnpriced ? t('impact.savingsUnavailable') : '—'))),
+            h('span', { className: 'dsho-strip-sub' }, hasUnpriced && impact.savedUsd == null
+              ? `>= ${fmtUsd(impact.actualUsd)} (${impact.pricedStepCount ?? 0}/${impact.totalStepCount ?? s.stepCount ?? 0} ${t('sessions.steps')} priced)`
+              : `${fmtUsd(impact.actualUsd)} vs ${fmtUsd(impact.plannerOnlyUsd)}${impact.orchestrationTaxUsd != null ? ` · ${t('impact.orchTax')} ~${fmtUsd(impact.orchestrationTaxUsd)}` : (impact.switchTaxUsd != null ? ` · Switch tax ~${fmtUsd(impact.switchTaxUsd)}` : '')}${impact.costPerPassedTurn != null ? ` · ${t('impact.costPerPassedTurn')} ${fmtUsd(impact.costPerPassedTurn)}` : ''}${impact.singleSteps > 0 ? ` · Direct/Single ${impact.singleSteps}s (${fmtUsd(impact.singleUsd)}) excl.` : ''}`),
           ),
           h('div', { className: 'dsho-strip-item' },
             h('span', { className: 'dsho-strip-label' }, t('impact.offload')),

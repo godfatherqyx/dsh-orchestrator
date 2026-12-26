@@ -889,6 +889,16 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
   const orchSteps = list.filter((s) => s?.role !== 'single')
   const orchActual = calculateStepsCost(orchSteps, overrides, runtimeCostsByKey)
   const singleUsd = actual.byRole?.single || 0
+  let pricedStepCount = 0
+  for (const s of orchSteps) {
+    const sp = String(s?.provider || '').trim()
+    const sm = String(s?.model || '').trim()
+    const sk = sp && sm ? `${sp}/${sm}` : (sm || sp || '')
+    const pr = resolveModelPricing(sp, sm, overrides, sk ? (runtimeCostsByKey[sk] || null) : null)
+    if (pr && pr.matched) pricedStepCount += 1
+  }
+  const totalStepCount = orchSteps.length
+  const hasUnpricedUsage = Array.isArray(orchActual.unpricedModels) && orchActual.unpricedModels.length > 0
 
   const pProv = String(plannerRoute?.provider || '').trim()
   const pModel = String(plannerRoute?.model || '').trim()
@@ -926,6 +936,9 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
       byRoleModel: actual.byRoleModel,
       unpricedModels: actual.unpricedModels,
       approximateModels: actual.approximateModels,
+      pricedStepCount,
+      totalStepCount,
+      fullyPriced: false,
     }
   }
 
@@ -1072,8 +1085,9 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
     reviewerUsd,
     reworkUsd,
   }
-  const savedUsd = plannerOnlyUsd - orchActual.totalUsd
-  const savedPct = plannerOnlyUsd > 0 ? savedUsd / plannerOnlyUsd : null
+  const fullyPriced = !hasUnpricedUsage && hasAnyPlannerPricing
+  const savedUsd = fullyPriced ? (plannerOnlyUsd - orchActual.totalUsd) : null
+  const savedPct = (fullyPriced && plannerOnlyUsd > 0) ? savedUsd / plannerOnlyUsd : null
   return {
     actualUsd: orchActual.totalUsd,
     singleUsd,
@@ -1090,6 +1104,9 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
     byRoleModel: actual.byRoleModel,
     unpricedModels: actual.unpricedModels,
     approximateModels: actual.approximateModels,
+    pricedStepCount,
+    totalStepCount,
+    fullyPriced,
   }
 }
 

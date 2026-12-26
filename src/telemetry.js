@@ -6,7 +6,85 @@ import { defaultStorageDir, isValidSessionId } from './storage.js'
 
 export const DEFAULT_MAX_TELEMETRY_SESSIONS = 100
 export const DEFAULT_MAX_STEPS_PER_SESSION = 1000
+export const DEFAULT_MAX_ARCHIVED_LEDGERS = 5000
 export const CURRENT_TELEMETRY_VERSION = 1
+
+// Canonical long-context tier boundaries used to keep pruned cumulative buckets exact
+// under tiered pricing without retaining every individual step row.
+const TIER_BANDS = [0, 128001, 200001, 272001, 500001, 1000001]
+
+function billedInputBand(billedInput) {
+  const bi = num(billedInput)
+  let band = 0
+  for (const t of TIER_BANDS) {
+    if (bi >= t) band = t
+  }
+  return band
+}
+
+function foldStepIntoBuckets(buckets, step) {
+  if (!buckets || !step || typeof step !== 'object') return
+  const role = step.role === 'planner' || step.role === 'executor' || step.role === 'reviewer' ? step.role : 'single'
+  const provider = String(step.provider || '').trim()
+  const model = String(step.model || '').trim()
+  const band = billedInputBand(step.billedInput ?? (num(step.uncachedInput) + num(step.cacheRead) + num(step.cacheWrite)))
+  const key = `${role}|${provider}|${model}|${band}`
+  if (!Object.hasOwn(buckets, key)) {
+    buckets[key] = {
+      role,
+      provider,
+      model,
+      billedInput: band,
+      uncachedInput: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 0,
+      stepCount: 0,
+    }
+  }
+  const b = buckets[key]
+  b.uncachedInput += num(step.uncachedInput)
+  b.cacheRead += num(step.cacheRead)
+  b.cacheWrite += num(step.cacheWrite)
+  b.output += num(step.output)
+  b.stepCount += num(step.stepCount) || 1
+}
+
+function mergeBucketsInto(target, source) {
+  if (!target || !source || typeof source !== 'object') return
+  for (const b of Object.values(source)) {
+    if (b && typeof b === 'object') foldStepIntoBuckets(target, b)
+  }
+}
+
+function foldOverflowSteps(rec, maxSteps) {
+  if (!rec || !Array.isArray(rec.steps) || rec.steps.length <= maxSteps) return
+  if (!rec.prunedBuckets || typeof rec.prunedBuckets !== 'object') rec.prunedBuckets = Object.create(null)
+  const overflow = rec.steps.splice(0, rec.steps.length - maxSteps)
+  for (const s of overflow) {
+    foldStepIntoBuckets(rec.prunedBuckets, s)
+    rec.prunedStepCount = (rec.prunedStepCount || 0) + 1
+  }
+}
+
+function bucketEntriesToSteps(buckets) {
+  if (!buckets || typeof buckets !== 'object') return []
+  const out = []
+  for (const b of Object.values(buckets)) {
+    if (!b || typeof b !== 'object') continue
+    out.push({
+      role: b.role || 'single',
+      provider: b.provider || '',
+      model: b.model || '',
+      billedInput: num(b.billedInput),
+      uncachedInput: num(b.uncachedInput),
+      cacheRead: num(b.cacheRead),
+      cacheWrite: num(b.cacheWrite),
+      output: num(b.output),
+    })
+  }
+  return out
+}
 
 function num(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
@@ -481,6 +559,7 @@ export class TelemetryStore {
     this.walPath = `${this.filePath}.wal.jsonl`
     this.maxSessions = options.maxSessions || DEFAULT_MAX_TELEMETRY_SESSIONS
     this.maxStepsPerSession = options.maxStepsPerSession || DEFAULT_MAX_STEPS_PER_SESSION
+    this.maxArchivedLedgers = options.maxArchivedLedgers || DEFAULT_MAX_ARCHIVED_LEDGERS
     this.logger = options.logger || null
     this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     this._stepStarts = new Map()
@@ -519,19 +598,50 @@ export class TelemetryStore {
         this.logger?.warn?.(`[dsh-orchestrator] telemetry.json version ${prevVersion} is newer than supported ${CURRENT_TELEMETRY_VERSION}; refusing to overwrite.`)
       }
       const sessions = Object.create(null)
-      if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
-        for (const [sid, val] of Object.entries(parsed.sessions)) {
-          if (isValidSessionId(sid) && val && Array.isArray(val.steps)) {
-            sessions[sid] = {
-              updatedAt: num(val.updatedAt) || Date.now(),
-              steps: val.steps.slice(-this.maxStepsPerSession),
+      const archivedLedgers = Object.create(null)
+      if (parsed && parsed.archivedLedgers && typeof parsed.archivedLedgers === 'object') {
+        for (const [sid, val] of Object.entries(parsed.archivedLedgers)) {
+          if (isValidSessionId(sid) && val && typeof val === 'object') {
+            const prunedBuckets = Object.create(null)
+            if (val.prunedBuckets && typeof val.prunedBuckets === 'object') mergeBucketsInto(prunedBuckets, val.prunedBuckets)
+            archivedLedgers[sid] = {
+              updatedAt: num(val.updatedAt) || 0,
+              prunedBuckets,
+              prunedStepCount: num(val.prunedStepCount),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
-              ...(typeof val.workerKind === 'string' && val.workerKind ? { workerKind: val.workerKind } : {}),
+              ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
+              ...(val.cumulativeIncomplete ? { cumulativeIncomplete: true } : {}),
             }
           }
         }
       }
-      this.data = { version: this.newerVersionDetected ? prevVersion : CURRENT_TELEMETRY_VERSION, sessions }
+      if (parsed && parsed.sessions && typeof parsed.sessions === 'object') {
+        for (const [sid, val] of Object.entries(parsed.sessions)) {
+          if (isValidSessionId(sid) && val && Array.isArray(val.steps)) {
+            const prunedBuckets = Object.create(null)
+            if (val.prunedBuckets && typeof val.prunedBuckets === 'object') mergeBucketsInto(prunedBuckets, val.prunedBuckets)
+            const hasLedgerFields = val.prunedStepCount !== undefined || val.prunedBuckets !== undefined
+            const rec = {
+              updatedAt: num(val.updatedAt) || Date.now(),
+              steps: val.steps.slice(),
+              ...(val.prunedBuckets && typeof val.prunedBuckets === 'object' ? { prunedBuckets } : {}),
+              ...(val.prunedStepCount !== undefined ? { prunedStepCount: num(val.prunedStepCount) } : {}),
+              ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
+              ...(val.cumulativeIncomplete || (!hasLedgerFields && val.steps.length >= this.maxStepsPerSession) ? { cumulativeIncomplete: true } : {}),
+              ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
+              ...(typeof val.workerKind === 'string' && val.workerKind ? { workerKind: val.workerKind } : {}),
+            }
+            foldOverflowSteps(rec, this.maxStepsPerSession)
+            sessions[sid] = rec
+          }
+        }
+      }
+      const hasArchived = Object.keys(archivedLedgers).length > 0
+      this.data = {
+        version: this.newerVersionDetected ? prevVersion : CURRENT_TELEMETRY_VERSION,
+        sessions,
+        ...(hasArchived ? { archivedLedgers } : {}),
+      }
       this._prune()
     } catch (err) {
       if (err && err.code !== 'ENOENT') {
@@ -604,9 +714,7 @@ export class TelemetryStore {
         rec.workerKind = item.meta.workerKind
       }
       rec.steps.push(entry)
-      if (rec.steps.length > this.maxStepsPerSession) {
-        rec.steps.splice(0, rec.steps.length - this.maxStepsPerSession)
-      }
+      foldOverflowSteps(rec, this.maxStepsPerSession)
       rec.updatedAt = Math.max(rec.updatedAt || 0, num(entry.ts) || Date.now())
       this._summaryCache.delete(sid)
       replayed += 1
@@ -668,9 +776,7 @@ export class TelemetryStore {
       rec.workerKind = meta.workerKind
     }
     rec.steps.push(entry)
-    if (rec.steps.length > this.maxStepsPerSession) {
-      rec.steps.splice(0, rec.steps.length - this.maxStepsPerSession)
-    }
+    foldOverflowSteps(rec, this.maxStepsPerSession)
     rec.updatedAt = entry.ts
     this._summaryCache.delete(sessionId)
     this._prune(sessionId)
@@ -766,16 +872,123 @@ export class TelemetryStore {
     }
   }
 
+  /**
+   * Return cumulative usage entries (surviving steps + pruned tier-banded buckets
+   * + surviving/archived child sessions) without double-counting or losing pruned spend.
+   */
+  getCumulativeUsageEntries(sessionId, { canAccessSession = () => true } = {}) {
+    if (!isValidSessionId(sessionId) || typeof canAccessSession !== 'function' || canAccessSession(sessionId) !== true) {
+      return { incomplete: false, entries: [], childCount: 0 }
+    }
+    const entries = []
+    let incomplete = false
+    const folded = new Set()
+    const seenChildren = new Set()
+
+    const rec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
+    const arch = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
+      ? this.data.archivedLedgers[sessionId]
+      : null
+
+    if (rec) {
+      if (rec.cumulativeIncomplete) incomplete = true
+      for (const cid of rec.foldedChildIds || []) folded.add(cid)
+      if (rec.prunedBuckets) entries.push(...bucketEntriesToSteps(rec.prunedBuckets))
+      entries.push(...(rec.steps || []))
+    }
+    if (arch) {
+      if (arch.cumulativeIncomplete) incomplete = true
+      for (const cid of arch.foldedChildIds || []) folded.add(cid)
+      if (arch.prunedBuckets) entries.push(...bucketEntriesToSteps(arch.prunedBuckets))
+    }
+
+    for (const [cid, crec] of Object.entries(this.data.sessions)) {
+      if (cid === sessionId || crec?.parentSessionId !== sessionId) continue
+      if (folded.has(cid)) continue
+      if (canAccessSession(cid) !== true) continue
+      seenChildren.add(cid)
+      if (crec.cumulativeIncomplete) incomplete = true
+      if (crec.prunedBuckets) entries.push(...bucketEntriesToSteps(crec.prunedBuckets))
+      entries.push(...(crec.steps || []))
+    }
+
+    if (this.data.archivedLedgers) {
+      for (const [cid, carec] of Object.entries(this.data.archivedLedgers)) {
+        if (cid === sessionId || carec?.parentSessionId !== sessionId) continue
+        if (folded.has(cid) || seenChildren.has(cid)) continue
+        if (canAccessSession(cid) !== true) continue
+        seenChildren.add(cid)
+        if (carec.cumulativeIncomplete) incomplete = true
+        if (carec.prunedBuckets) entries.push(...bucketEntriesToSteps(carec.prunedBuckets))
+      }
+    }
+
+    return { incomplete, entries, childCount: seenChildren.size }
+  }
+
   _prune(protectedSessionId = null) {
     const keys = Object.keys(this.data.sessions)
     if (keys.length <= this.maxSessions) return
+    if (!this.data.archivedLedgers) this.data.archivedLedgers = Object.create(null)
     const candidates = protectedSessionId ? keys.filter((k) => k !== protectedSessionId) : keys
     candidates.sort((a, b) => (this.data.sessions[a]?.updatedAt || 0) - (this.data.sessions[b]?.updatedAt || 0))
     const drop = keys.length - this.maxSessions
     for (let i = 0; i < drop && i < candidates.length; i += 1) {
       const k = candidates[i]
+      const evicted = this.data.sessions[k]
+      if (evicted) {
+        const ledgerBuckets = Object.create(null)
+        if (evicted.prunedBuckets) mergeBucketsInto(ledgerBuckets, evicted.prunedBuckets)
+        let prunedStepCount = num(evicted.prunedStepCount)
+        for (const s of (evicted.steps || [])) {
+          foldStepIntoBuckets(ledgerBuckets, s)
+          prunedStepCount += 1
+        }
+        const foldedChildIds = Array.isArray(evicted.foldedChildIds) ? evicted.foldedChildIds.slice() : []
+        const parentId = evicted.parentSessionId
+        if (parentId && isValidSessionId(parentId)) {
+          const parentTarget = Object.hasOwn(this.data.sessions, parentId)
+            ? this.data.sessions[parentId]
+            : (Object.hasOwn(this.data.archivedLedgers, parentId) ? this.data.archivedLedgers[parentId] : null)
+          if (parentTarget) {
+            if (!Array.isArray(parentTarget.foldedChildIds)) parentTarget.foldedChildIds = []
+            if (!parentTarget.foldedChildIds.includes(k)) {
+              if (!parentTarget.prunedBuckets || typeof parentTarget.prunedBuckets !== 'object') {
+                parentTarget.prunedBuckets = Object.create(null)
+              }
+              mergeBucketsInto(parentTarget.prunedBuckets, ledgerBuckets)
+              parentTarget.prunedStepCount = num(parentTarget.prunedStepCount) + prunedStepCount
+              if (evicted.cumulativeIncomplete) parentTarget.cumulativeIncomplete = true
+              parentTarget.foldedChildIds.push(k)
+            }
+          }
+        }
+        const prevArch = Object.hasOwn(this.data.archivedLedgers, k) ? this.data.archivedLedgers[k] : null
+        if (prevArch) {
+          if (prevArch.prunedBuckets) mergeBucketsInto(ledgerBuckets, prevArch.prunedBuckets)
+          prunedStepCount += num(prevArch.prunedStepCount)
+          for (const cid of prevArch.foldedChildIds || []) {
+            if (!foldedChildIds.includes(cid)) foldedChildIds.push(cid)
+          }
+        }
+        this.data.archivedLedgers[k] = {
+          updatedAt: num(evicted.updatedAt) || Date.now(),
+          prunedBuckets: ledgerBuckets,
+          prunedStepCount,
+          ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
+          ...(parentId ? { parentSessionId: parentId } : {}),
+          ...((evicted.cumulativeIncomplete || prevArch?.cumulativeIncomplete) ? { cumulativeIncomplete: true } : {}),
+        }
+      }
       delete this.data.sessions[k]
       this._summaryCache.delete(k)
+    }
+    const archKeys = Object.keys(this.data.archivedLedgers)
+    if (archKeys.length > this.maxArchivedLedgers) {
+      archKeys.sort((a, b) => (this.data.archivedLedgers[a]?.updatedAt || 0) - (this.data.archivedLedgers[b]?.updatedAt || 0))
+      for (let i = 0; i < archKeys.length - this.maxArchivedLedgers; i += 1) {
+        delete this.data.archivedLedgers[archKeys[i]]
+      }
     }
   }
 

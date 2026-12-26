@@ -186,7 +186,11 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
     }
   }
   if (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0) {
-    lines.push(`\nUnpriced models (counted as $0 in display): ${cost.unpricedModels.join(', ')}`)
+    const pricedSteps = sessionTel.steps.filter((st) => {
+      const mKey = st?.provider && st?.model ? `${st.provider}/${st.model}` : (st?.model || st?.provider || 'unknown')
+      return !cost.unpricedModels.includes(mKey)
+    }).length
+    lines.push(`\nKnown spend >= $${cost.totalUsd.toFixed(4)} (${pricedSteps}/${sessionTel.steps.length} steps priced; net savings unavailable). Unpriced models: ${cost.unpricedModels.join(', ')}`)
   }
   return lines.join('\n')
 }

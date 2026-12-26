@@ -11,7 +11,7 @@ import { OrchestratorController } from '../src/state-machine.js'
 import { assessCheckOutputHealth, EVIDENCE_STATUS, EvidenceTracker } from '../src/evidence.js'
 import { handleOrchestratorCommand } from '../src/commands.js'
 import { HostQuotaStore } from '../src/quota-store.js'
-import { wireOrchestratorHost } from '../src/host-wiring.js'
+import { createSessionUsdReader, wireOrchestratorHost } from '../src/host-wiring.js'
 import { createOrchestratorRemote } from '../src/remote.js'
 import { TelemetryStore } from '../src/telemetry.js'
 import { chmod, stat } from 'node:fs/promises'
@@ -591,4 +591,120 @@ test('Review §4: scheduled checkpoint on errored step triggers fallbackExecutor
     await rm(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
     await rm(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
+})
+
+// ---------------------------------------------------------------------------
+// Wave 3 (P1-4a, P1-4b): Cumulative budget & honest unpriced savings
+// ---------------------------------------------------------------------------
+
+test('P1-4a: cumulative session USD budget never drops after 1,000-step or 100-session pruning, and legacy truncated history fails closed', async () => {
+  await withFixture('p14a-budget', async ({ root, store, ctrl, user, submit }) => {
+    const telemetry = new TelemetryStore({ storageDir: join(root, 'db') })
+    await telemetry.load()
+    store.setPricingOverride('local/heavy', { input: 2, output: 10, cacheRead: 2, cacheWrite: 2 })
+    store.setPricingOverride('local/light', { input: 0.1, output: 0.2, cacheRead: 0.1, cacheWrite: 0.1 })
+    store.updateGlobal({ sessionBudgetUsd: 5 })
+    ctrl.getSessionUsd = createSessionUsdReader({ telemetry, store })
+
+    // 200 heavy steps: 200 * (20k*2 + 1k*10) / 1e6 = $10.00
+    for (let i = 1; i <= 200; i += 1) {
+      telemetry.recordSessionEvent({ id: 'p14a-budget' }, {
+        type: 'assistant/message',
+        data: { turn: 1, step: i, message: { source: { provider: 'local', model: 'heavy' } }, usage: { inputTokens: 20000, outputTokens: 1000 } },
+      }, 'planner')
+    }
+    assert.equal(ctrl.getSessionUsd.readExact('p14a-budget').usdDecimal, '10')
+
+    // 1,000 light steps: 1,000 * (5k*0.1 + 1k*0.2) / 1e6 = $0.70 -> total $10.70 (must NOT drop to $0.70!)
+    for (let i = 201; i <= 1200; i += 1) {
+      telemetry.recordSessionEvent({ id: 'p14a-budget' }, {
+        type: 'assistant/message',
+        data: { turn: 1, step: i, message: { source: { provider: 'local', model: 'light' } }, usage: { inputTokens: 5000, outputTokens: 1000 } },
+      }, 'executor')
+    }
+    const exact = ctrl.getSessionUsd.readExact('p14a-budget')
+    assert.equal(exact.ok, true)
+    assert.equal(exact.usdDecimal, '10.7')
+
+    user('small fix')
+    const denied = await submit({
+      action: 'submit',
+      plan: 'small fix',
+      writeTargets: [],
+      items: [{ id: 'i1', quote: 'fix', expect: 'ok', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'node -e "process.exit(0)"' }],
+    })
+    assert.equal(denied.ok, false)
+    assert.match(denied.error, /USD budget cap reached/i)
+
+    // Cold reload preserves cumulative total without double-counting
+    await telemetry.flush()
+    const t2 = new TelemetryStore({ storageDir: join(root, 'db') })
+    await t2.load()
+    const reader2 = createSessionUsdReader({ telemetry: t2, store })
+    assert.equal(reader2.readExact('p14a-budget').usdDecimal, '10.7')
+
+    // >100 sessions pruning archives parent/child usage without losing spend
+    const tSmall = new TelemetryStore({ storageDir: join(root, 'db-small'), maxSessions: 2, maxStepsPerSession: 5 })
+    await tSmall.load()
+    tSmall.recordSessionEvent({ id: 'parent-1' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'local', model: 'heavy' } }, usage: { inputTokens: 100000, outputTokens: 0 } } }, 'planner')
+    tSmall.recordSessionEvent({ id: 'child-1' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'local', model: 'heavy' } }, usage: { inputTokens: 100000, outputTokens: 0 } } }, 'executor', null, { parentSessionId: 'parent-1' })
+    tSmall.recordSessionEvent({ id: 'other-1' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'local', model: 'light' } }, usage: { inputTokens: 1000, outputTokens: 0 } } }, 'planner')
+    tSmall.recordSessionEvent({ id: 'other-2' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: { provider: 'local', model: 'light' } }, usage: { inputTokens: 1000, outputTokens: 0 } } }, 'planner')
+    const rSmall = createSessionUsdReader({ telemetry: tSmall, store })
+    assert.equal(rSmall.readExact('parent-1').usdDecimal, '0.4')
+
+    // Pre-upgrade legacy truncated file (len === maxStepsPerSession, no prunedBuckets/prunedStepCount) fails closed
+    const legacyDir = join(root, 'db-legacy')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(join(legacyDir, 'telemetry.json'), JSON.stringify({
+      version: 1,
+      sessions: {
+        'legacy-s': {
+          updatedAt: Date.now(),
+          steps: Array.from({ length: 5 }, (_, i) => ({ ts: i + 1, turn: 1, step: i + 1, provider: 'local', model: 'light', role: 'planner', uncachedInput: 1000, cacheRead: 0, cacheWrite: 0, billedInput: 1000, output: 0 })),
+        },
+      },
+    }), 'utf8')
+    const tLeg = new TelemetryStore({ storageDir: legacyDir, maxStepsPerSession: 5 })
+    await tLeg.load()
+    const rLeg = createSessionUsdReader({ telemetry: tLeg, store })
+    assert.equal(rLeg.readExact('legacy-s').ok, false)
+    assert.equal(rLeg.readExact('legacy-s').error, 'cumulative_history_incomplete')
+  })
+})
+
+test('P1-4b: unpriced steps withhold net savings (savedUsd/savedPct = null) and report priced coverage; explicit free model computes savings', async () => {
+  await withFixture('p14b-pricing', async ({ root, store, ctrl }) => {
+    const telemetry = new TelemetryStore({ storageDir: join(root, 'db') })
+    await telemetry.load()
+    const s = store.ensureSession('p14b-pricing')
+    Object.assign(s, { enabled: true, entered: true, planner: { provider: 'local', model: 'plan-test' }, executor: { provider: 'local', model: 'exec-test' }, totalHandoffs: 1, completedTurns: 1, firstPassTurns: 1 })
+    const rates = (n) => ({ input: n, output: n, cacheRead: n, cacheWrite: n })
+    store.setPricingOverride('local/plan-test', rates(1))
+    telemetry.recordSessionEvent({ id: 'p14b-pricing' }, { type: 'assistant/message', data: { turn: 1, step: 1, message: { source: s.planner }, usage: { inputTokens: 10000, outputTokens: 1000 } } }, 'planner', s.planner)
+    telemetry.recordSessionEvent({ id: 'p14b-pricing' }, { type: 'assistant/message', data: { turn: 1, step: 2, message: { source: s.executor }, usage: { inputTokens: 10000, outputTokens: 1000 } } }, 'executor', s.executor)
+    const remote = createOrchestratorRemote({ store, telemetry, controller: ctrl, llm: LLM })
+
+    // Unpriced executor -> known floor $0.011, net savings withheld (null), pricedSessionCount 0, 1/2 steps priced
+    const unpriced = (await remote.getState()).impact
+    assert.equal(unpriced.actualUsd, 0.011)
+    assert.equal(unpriced.savedUsd, null)
+    assert.equal(unpriced.savedPct, null)
+    assert.equal(unpriced.pricedSessionCount, 0)
+    assert.equal(unpriced.pricedStepCount, 1)
+    assert.equal(unpriced.totalStepCount, 2)
+    assert.equal(unpriced.hasUnpricedSteps, true)
+    assert.deepEqual(unpriced.unpricedModels, ['local/exec-test'])
+
+    // Explicitly free executor ($0) -> fully priced, valid savings computed
+    store.setPricingOverride('local/exec-test', rates(0))
+    const free = (await remote.getState()).impact
+    assert.equal(free.actualUsd, 0.011)
+    assert.equal(free.savedUsd, 0.011)
+    assert.equal(free.savedPct, 0.5)
+    assert.equal(free.pricedSessionCount, 1)
+    assert.equal(free.pricedStepCount, 2)
+    assert.equal(free.hasUnpricedSteps, false)
+  })
 })

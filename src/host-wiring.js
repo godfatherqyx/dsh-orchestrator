@@ -16,11 +16,21 @@ import { aggregateSessionTelemetry } from './telemetry.js'
 export function createSessionUsdReader({ telemetry, store, canAccessSession = () => true }) {
   const readExact = (sessionId) => {
     try {
-      const agg = aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession })
-      if (!agg || !Array.isArray(agg.steps) || agg.steps.length === 0) {
+      let entries = null
+      if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
+        const cum = telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession })
+        if (cum?.incomplete) {
+          return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: 'cumulative_history_incomplete' }
+        }
+        entries = Array.isArray(cum?.entries) ? cum.entries : []
+      } else {
+        const agg = aggregateSessionTelemetry(telemetry, sessionId, { canAccessSession })
+        entries = Array.isArray(agg?.steps) ? agg.steps : []
+      }
+      if (entries.length === 0) {
         return { ok: true, usdPico: 0n, usd: 0, usdDecimal: '0' }
       }
-      const exactCost = calculateStepsCostExact(agg.steps, store.getPricingOverrides())
+      const exactCost = calculateStepsCostExact(entries, store.getPricingOverrides())
       if (!exactCost.exact || typeof exactCost.totalUsdPico !== 'bigint' || (Array.isArray(exactCost.dto.unpricedModels) && exactCost.dto.unpricedModels.length > 0)) {
         return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: exactCost.exactErrors?.[0] || 'unpriced_or_inexact' }
       }

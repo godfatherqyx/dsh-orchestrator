@@ -222,6 +222,8 @@ export function createOrchestratorRemote({
     let totalSwitchTaxUsd = 0
     let totalOrchestrationTaxUsd = 0
     let totalReworkUsd = 0
+    let totalPricedSteps = 0
+    let totalOrchStepsForPricing = 0
     let pricedSessionCount = 0
     let aggOverallBilled = 0
     let aggOverallRead = 0
@@ -296,9 +298,11 @@ export function createOrchestratorRemote({
           totalReworkUsd += savings.orchestrationTaxBreakdown?.reworkUsd || 0
           for (const key of savings.unpricedModels || []) unpricedModelSet.add(key)
           for (const key of savings.approximateModels || []) approximateModelSet.add(key)
-          if (typeof savings.plannerOnlyUsd === 'number') {
+          totalPricedSteps += savings.pricedStepCount || 0
+          totalOrchStepsForPricing += savings.totalStepCount || 0
+          if (savings.fullyPriced !== false && typeof savings.plannerOnlyUsd === 'number' && typeof savings.savedUsd === 'number') {
             totalPlannerOnlyUsd += savings.plannerOnlyUsd
-            totalSavedUsd += savings.savedUsd || 0
+            totalSavedUsd += savings.savedUsd
             pricedSessionCount += 1
           }
         }
@@ -321,9 +325,16 @@ export function createOrchestratorRemote({
       // turns on the legacy path (including fallback when `contractMode: "on"` does not activate) follow legacy finalized non-`self` counting without guaranteeing an external acceptance pass.
       // USD spend still accumulates when `completedTurns === 0`, while per-turn cost is `null`. Per-session RPC exposes `costPerPassedTurn`; `impact` exposes both `costPerCompletedTurn` and legacy alias `costPerPassedTurn`.
       const completedTurns = s.completedTurns || 0
-      const costPerPassedTurn = (completedTurns > 0 && savings) ? (savings.actualUsd / completedTurns) : null
+      const costPerPassedTurn = (completedTurns > 0 && savings && savings.fullyPriced !== false) ? (savings.actualUsd / completedTurns) : null
+      let cumulativeSpendUsd = (savings?.actualUsd || 0) + (singleSteps.length > 0 ? calculateStepsCost(singleSteps, overrides, runtimeCosts).totalUsd : 0)
+      if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
+        const cum = telemetry.getCumulativeUsageEntries(s.sessionId, { canAccessSession: sessionAllowed })
+        if (!cum?.incomplete && Array.isArray(cum?.entries) && cum.entries.length > 0) {
+          cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
+        }
+      }
       const budgetStatus = evaluateSessionBudget({
-        actualUsd: savings?.actualUsd || 0,
+        actualUsd: cumulativeSpendUsd,
         plannerSteps: sessionPlannerSteps,
         budgetUsd: effForSession?.sessionBudgetUsd || 0,
         budgetPlannerSteps: effForSession?.sessionBudgetPlannerSteps || 0,
@@ -405,8 +416,11 @@ export function createOrchestratorRemote({
       actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd, reviewer: totalActualReviewerUsd },
       actualByRoleModel: impactCost.byRoleModel,
       plannerOnlyUsd: pricedSessionCount > 0 ? totalPlannerOnlyUsd : null,
-      savedUsd: pricedSessionCount > 0 ? totalSavedUsd : null,
-      savedPct: totalPlannerOnlyUsd > 0 ? totalSavedUsd / totalPlannerOnlyUsd : null,
+      savedUsd: (pricedSessionCount > 0 && unpricedModelSet.size === 0) ? totalSavedUsd : null,
+      savedPct: (pricedSessionCount > 0 && unpricedModelSet.size === 0 && totalPlannerOnlyUsd > 0) ? totalSavedUsd / totalPlannerOnlyUsd : null,
+      pricedStepCount: totalPricedSteps,
+      totalStepCount: totalOrchStepsForPricing,
+      hasUnpricedSteps: unpricedModelSet.size > 0,
       unpricedModels: [...unpricedModelSet].sort(),
       approximateModels: [...approximateModelSet].sort(),
       pairTrackRecords,
@@ -471,8 +485,15 @@ export function createOrchestratorRemote({
         ? calculateOrchestratorSavings(agg.sessionStepGroups.map((g) => g.filter((st) => st?.role !== 'single')).filter((g) => g.length > 0), snap.effective.planner, overrides, runtimeCosts)
         : null
       if (snap.session) {
+        let cumulativeSpendUsd = (sessSavings?.actualUsd || 0)
+        if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
+          const cum = telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession: sessionAllowed })
+          if (!cum?.incomplete && Array.isArray(cum?.entries) && cum.entries.length > 0) {
+            cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
+          }
+        }
         snap.session.budgetStatus = evaluateSessionBudget({
-          actualUsd: sessSavings?.actualUsd || 0,
+          actualUsd: cumulativeSpendUsd,
           plannerSteps: agg.summary?.byRole?.planner?.stepCount || 0,
           budgetUsd: snap.effective?.sessionBudgetUsd || 0,
           budgetPlannerSteps: snap.effective?.sessionBudgetPlannerSteps || 0,
