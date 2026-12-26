@@ -22,20 +22,35 @@ function sanitizeEvents(events) {
     })
 }
 
+/**
+ * Sanitize the trailing 20-entry admission tail window (`host-quota.json.admissions`).
+ * This is a bounded tail window for inspection, NOT a full persistent billing ledger.
+ * `admissionId` is always freshly generated per admission; `callerRequestId` is an
+ * optional, repeatable correlation ID supplied by the caller.
+ */
 function sanitizeAdmissions(admissions) {
   if (!Array.isArray(admissions)) return []
   return admissions
     .filter((a) => a && typeof a === 'object'
-      && typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128
+      && ((typeof a.admissionId === 'string' && a.admissionId.trim() && a.admissionId.trim().length <= 128)
+        || (typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128))
       && Number.isSafeInteger(a.used) && a.used >= 0
       && Number.isSafeInteger(a.blocked) && a.blocked >= 0)
     .slice(-20)
-    .map((a) => ({
-      requestId: a.requestId.trim(),
-      used: a.used,
-      ...(Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? { remaining: a.remaining } : {}),
-      blocked: a.blocked,
-    }))
+    .map((a) => {
+      const aid = typeof a.admissionId === 'string' && a.admissionId.trim() ? a.admissionId.trim() : null
+      const cid = typeof a.callerRequestId === 'string' && a.callerRequestId.trim() && a.callerRequestId.trim().length <= 128
+        ? a.callerRequestId.trim()
+        : null
+      const legacyRid = !aid && typeof a.requestId === 'string' && a.requestId.trim() ? a.requestId.trim() : null
+      return {
+        ...(aid ? { admissionId: aid } : { requestId: legacyRid }),
+        ...(cid ? { callerRequestId: cid } : {}),
+        used: a.used,
+        ...(Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? { remaining: a.remaining } : {}),
+        blocked: a.blocked,
+      }
+    })
 }
 
 /**

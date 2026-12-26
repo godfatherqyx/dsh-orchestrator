@@ -515,7 +515,7 @@ test('Beta: reasoningEffort and providerBillingId drift trigger event_conflict; 
   assert.equal(cmp.reason, 'tie')
 })
 
-test('Beta: host admission layer assigns 64-hex requestId, reuses caller-supplied ID, and persists across restart', async () => {
+test('Beta: host admission layer mints unique 64-hex admissionId, keeps repeatable callerRequestId, and bounds tail window to 20', async () => {
   const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-adm-rid-'))
   const qs1 = new HostQuotaStore({ storageDir })
   const loaded1 = await qs1.load()
@@ -536,22 +536,91 @@ test('Beta: host admission layer assigns 64-hex requestId, reuses caller-supplie
       onUpdate: (state) => qs1.saveSync(state),
     },
     defineTool: (x) => x,
-    maxHostModelAttempts: 5,
+    maxHostModelAttempts: 30,
   })
-  assert.equal(admitFn({}, () => 'ok'), 'ok')
   const preset = 'c'.repeat(64)
+  assert.equal(admitFn({}, () => 'ok'), 'ok')
+  // Repeated caller requestId still mints two distinct admissionIds
   assert.equal(admitFn({ requestId: preset }, () => 'ok'), 'ok')
-  const evs = h1.readHostLlmStreamEvents()
-  const adms = h1.readHostAdmissions()
-  assert.equal(evs.length, 2)
-  assert.equal('requestId' in evs[0], false)
-  assert.equal(adms.length, 2)
-  assert.match(adms[0].requestId, /^[0-9a-f]{64}$/)
-  assert.equal(adms[1].requestId, preset)
+  assert.equal(admitFn({ requestId: preset }, () => 'ok'), 'ok')
+  const firstThree = h1.readHostAdmissions()
+  assert.equal(firstThree.length, 3)
+  assert.equal(h1.readHostLlmStreamEvents().length, 3)
+  assert.equal('requestId' in h1.readHostLlmStreamEvents()[0], false)
+  assert.match(firstThree[0].admissionId, /^[0-9a-f]{64}$/)
+  assert.equal('callerRequestId' in firstThree[0], false)
+  assert.notEqual(firstThree[1].admissionId, firstThree[2].admissionId)
+  assert.equal(firstThree[1].callerRequestId, preset)
+  assert.equal(firstThree[2].callerRequestId, preset)
+
+  // Push total admissions to 22 -> tail window keeps entries 3..22 (length 20)
+  for (let i = 4; i <= 22; i += 1) {
+    assert.equal(admitFn({ requestId: `r-${i}` }, () => 'ok'), 'ok')
+  }
+  const tail = h1.readHostAdmissions()
+  assert.equal(tail.length, 20)
+  assert.equal(tail[0].used, 3)
+  assert.equal(tail[19].used, 22)
 
   const qs2 = new HostQuotaStore({ storageDir })
   const loaded2 = await qs2.load()
-  assert.equal(loaded2.admissions.length, 2)
-  assert.equal(loaded2.admissions[0].requestId, adms[0].requestId)
-  assert.equal(loaded2.admissions[1].requestId, preset)
+  assert.equal(loaded2.admissions.length, 20)
+  assert.equal(loaded2.admissions[0].admissionId, tail[0].admissionId)
+  assert.equal(loaded2.admissions[19].admissionId, tail[19].admissionId)
+  assert.equal(loaded2.admissions[19].callerRequestId, 'r-22')
+})
+
+test('Beta: effective step session scopes local seq and cohort rejects cross-task global eventId reuse', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  // 1. Two steps with different step.sessionId, same seq=7, no outer run.sessionId, no eventId => 2 steps, 0 conflicts
+  const seqScoped = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [
+        { ...mkEntry({ seq: 7, uncachedInput: 100 }), sessionId: 'sess-1' },
+        { ...mkEntry({ seq: 7, uncachedInput: 200 }), sessionId: 'sess-2' },
+      ],
+    }],
+  })
+  assert.equal(seqScoped.eventConflictCount, 0)
+  assert.equal(seqScoped.totalStepCount, 2)
+  assert.equal(Math.round(seqScoped.totalSpendUsd * 1e6), 300)
+
+  // 2. Same explicit global eventId reused across two tasks in the SAME cohort => event_conflict even with identical payload
+  const sharedAcrossTasks = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t1', 't2'],
+    pricingOverrides: price,
+    runs: [
+      { taskId: 't1', sessionId: 's1', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'global-dup', uncachedInput: 100 })] },
+      { taskId: 't2', sessionId: 's2', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'global-dup', uncachedInput: 100 })] },
+    ],
+  })
+  const cleanCohort = evaluateTaskCohort({
+    strategy: 'C',
+    preassignedTasks: ['t1', 't2'],
+    pricingOverrides: price,
+    runs: [
+      { taskId: 't1', sessionId: 's1', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'global-dup', uncachedInput: 100 })] },
+      { taskId: 't2', sessionId: 's2', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'global-other', uncachedInput: 100 })] },
+    ],
+  })
+  assert.equal(sharedAcrossTasks.eventConflictCount, 1)
+  assert.equal(cleanCohort.eventConflictCount, 0)
+  const cmp = compareStrategyCohorts([sharedAcrossTasks, cleanCohort])
+  assert.equal(cmp.winner, null)
+  assert.equal(cmp.reason, 'event_conflict')
+
+  // 3. Same synthetic eventId in two DIFFERENT strategy cohorts compares cleanly (tie)
+  const otherStrategy = { ...cleanCohort, strategy: 'B' }
+  const cmpClean = compareStrategyCohorts([otherStrategy, cleanCohort])
+  assert.equal(cmpClean.winner, null)
+  assert.equal(cmpClean.reason, 'tie')
 })

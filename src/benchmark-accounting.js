@@ -8,9 +8,15 @@
 
 import { calculateStepsCost } from './pricing.js'
 
-function stepDedupKey(sessionId, step, idx) {
+function extractExplicitGlobalEventId(step) {
   if (typeof step?.eventId === 'string' && step.eventId.trim()) return step.eventId.trim()
-  if (step?.id) return String(step.id)
+  if (step?.id != null && String(step.id).trim()) return String(step.id).trim()
+  return null
+}
+
+function stepDedupKey(sessionId, step, idx) {
+  const globalId = extractExplicitGlobalEventId(step)
+  if (globalId !== null) return `gid:${globalId}`
   if (typeof step?.seq === 'number' && Number.isSafeInteger(step.seq) && step.seq >= 0) {
     return `${sessionId}|seq:${step.seq}`
   }
@@ -137,6 +143,9 @@ export function evaluateTaskCohort({
   let totalWaitMs = 0
   const unpricedModels = new Set()
   const eventConflicts = []
+  // Cohort-wide registry strictly for explicit global event IDs (never local seq/fallback keys).
+  // Reusing an explicit global ID across distinct tasks in the same strategy cohort is always a conflict.
+  const cohortGlobalSeen = new Map()
 
   for (const taskId of taskIds) {
     const rawTaskRuns = runsByTask.get(taskId)
@@ -203,19 +212,32 @@ export function evaluateTaskCohort({
     for (const group of stepGroups) {
       for (let i = 0; i < group.steps.length; i += 1) {
         const st = group.steps[i]
-        const dk = stepDedupKey(group.sid, st, i)
+        const effectiveSid = st?.sessionId != null && String(st.sessionId).trim()
+          ? String(st.sessionId).trim()
+          : group.sid
+        const globalId = extractExplicitGlobalEventId(st)
+        const dk = stepDedupKey(effectiveSid, st, i)
         const hasSidMismatch = group.explicitSid && st?.sessionId != null && String(st.sessionId) !== String(group.sid)
         const hasParentMismatch = group.explicitParent && st?.parentSessionId !== undefined && (st.parentSessionId ?? null) !== (group.parentSessionId ?? null)
         if (hasSidMismatch || hasParentMismatch) {
           eventConflictCount += 1
-          eventConflicts.push(dk)
+          eventConflicts.push(globalId || dk)
           continue
         }
         const sig = stepContentSignature(st, group)
+        if (globalId !== null) {
+          const priorTask = cohortGlobalSeen.get(globalId)
+          if (priorTask !== undefined && priorTask !== taskId) {
+            eventConflictCount += 1
+            eventConflicts.push(globalId)
+            continue
+          }
+          if (priorTask === undefined) cohortGlobalSeen.set(globalId, taskId)
+        }
         if (seenById.has(dk)) {
           if (seenById.get(dk) !== sig) {
             eventConflictCount += 1
-            eventConflicts.push(dk)
+            eventConflicts.push(globalId || dk)
           }
           continue
         }
