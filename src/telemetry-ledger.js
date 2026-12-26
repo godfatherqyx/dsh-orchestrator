@@ -38,6 +38,7 @@ export function stepPayloadSignature(entry) {
     entry.role === 'planner' || entry.role === 'executor' || entry.role === 'reviewer' ? entry.role : 'single',
     String(entry.provider || ''),
     String(entry.model || ''),
+    String(entry.reasoningEffort || '').trim(),
     ledgerNum(entry.turn) || 1,
     ledgerNum(entry.step) || 1,
     Boolean(entry.isAttempt),
@@ -50,6 +51,8 @@ export function stepPayloadSignature(entry) {
     typeof entry.requestId === 'string' && entry.requestId.trim() ? entry.requestId.trim() : null,
     typeof entry.retryOfRequestId === 'string' && entry.retryOfRequestId.trim() ? entry.retryOfRequestId.trim() : null,
     typeof entry.attemptIndex === 'number' && Number.isSafeInteger(entry.attemptIndex) && entry.attemptIndex > 0 ? entry.attemptIndex : null,
+    typeof entry.providerRequestId === 'string' && entry.providerRequestId.trim() ? entry.providerRequestId.trim() : null,
+    typeof entry.providerBillingId === 'string' && entry.providerBillingId.trim() ? entry.providerBillingId.trim() : null,
   ])
 }
 

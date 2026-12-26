@@ -34,6 +34,7 @@ function stepContentSignature(step, fallbackOwner = null) {
     Boolean(step?.isAttempt),
     step?.provider ?? '',
     step?.model ?? '',
+    String(step?.reasoningEffort ?? '').trim(),
     Number(step?.uncachedInput ?? 0),
     Number(step?.cacheRead ?? 0),
     Number(step?.cacheWrite ?? 0),
@@ -43,6 +44,8 @@ function stepContentSignature(step, fallbackOwner = null) {
     step?.requestId ?? null,
     step?.retryOfRequestId ?? null,
     step?.attemptIndex ?? null,
+    step?.providerRequestId ?? null,
+    step?.providerBillingId ?? null,
   ])
 }
 
@@ -172,13 +175,26 @@ export function evaluateTaskCohort({
     const uniqueSteps = []
     const stepGroups = []
     for (const r of sortedRuns) {
-      const rootSid = r.sessionId || `${taskId}:a${r.attempt || 0}`
-      if (Array.isArray(r.steps)) stepGroups.push({ sid: rootSid, parentSessionId: null, steps: r.steps })
+      const hasExplicitRootSid = typeof r.sessionId === 'string' && Boolean(r.sessionId.trim())
+      const rootSid = hasExplicitRootSid ? r.sessionId : `${taskId}:a${r.attempt || 0}`
+      if (Array.isArray(r.steps)) {
+        stepGroups.push({
+          sid: rootSid,
+          explicitSid: hasExplicitRootSid,
+          parentSessionId: null,
+          explicitParent: hasExplicitRootSid,
+          steps: r.steps,
+        })
+      }
       for (const child of Array.isArray(r.childSessions) ? r.childSessions : []) {
         if (Array.isArray(child?.steps)) {
+          const hasExplicitChildSid = typeof child.sessionId === 'string' && Boolean(child.sessionId.trim())
+          const hasExplicitChildParent = child.parentSessionId !== undefined
           stepGroups.push({
-            sid: child.sessionId || `${taskId}:child`,
-            parentSessionId: child.parentSessionId ?? rootSid,
+            sid: hasExplicitChildSid ? child.sessionId : `${taskId}:child`,
+            explicitSid: hasExplicitChildSid,
+            parentSessionId: hasExplicitChildParent ? child.parentSessionId : rootSid,
+            explicitParent: hasExplicitChildParent || hasExplicitRootSid,
             steps: child.steps,
           })
         }
@@ -188,8 +204,8 @@ export function evaluateTaskCohort({
       for (let i = 0; i < group.steps.length; i += 1) {
         const st = group.steps[i]
         const dk = stepDedupKey(group.sid, st, i)
-        const hasSidMismatch = st?.sessionId != null && String(st.sessionId) !== String(group.sid)
-        const hasParentMismatch = st?.parentSessionId !== undefined && (st.parentSessionId ?? null) !== (group.parentSessionId ?? null)
+        const hasSidMismatch = group.explicitSid && st?.sessionId != null && String(st.sessionId) !== String(group.sid)
+        const hasParentMismatch = group.explicitParent && st?.parentSessionId !== undefined && (st.parentSessionId ?? null) !== (group.parentSessionId ?? null)
         if (hasSidMismatch || hasParentMismatch) {
           eventConflictCount += 1
           eventConflicts.push(dk)

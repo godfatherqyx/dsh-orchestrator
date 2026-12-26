@@ -416,3 +416,99 @@ test('benchmark accounting rejects contradictory inner vs outer parent/child own
     assert.equal(cmp.reason, 'event_conflict')
   }
 })
+
+test('Beta: undeclared run.sessionId does not conflict with step.sessionId, while WAL archived conflict avoids empty active session', async () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  const c = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [{ ...mkEntry({ eventId: 'only-step-sid', uncachedInput: 100 }), sessionId: 'root' }],
+    }],
+  })
+  assert.equal(c.eventConflictCount, 0)
+  assert.equal(c.totalStepCount, 1)
+  assert.equal(Math.round(c.totalSpendUsd * 1e6), 100)
+
+  const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-wal-arch-'))
+  const db = new TelemetryStore({ storageDir, maxStepsPerSession: 1, maxSessions: 1, maxArchivedLedgers: 4 })
+  await db.load()
+  const mkEv = (eventId, inputTokens) => ({
+    type: 'assistant/attempt',
+    eventId,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { source: { provider: 'fixture', model: 'low' } },
+      stream: [{ type: 'usage', usage: { inputTokens, outputTokens: 0 } }],
+    },
+  })
+  db.recordSessionEvent({ id: 'root' }, mkEv('e-a', 100), 'executor')
+  db.recordSessionEvent({ id: 'root' }, mkEv('e-b', 200), 'executor')
+  db.recordSessionEvent({ id: 'other' }, mkEv('e-c', 7), 'executor')
+  await db.flush()
+  await writeFile(
+    join(storageDir, 'telemetry.json.wal.jsonl'),
+    `${JSON.stringify({ sid: 'root', entry: mkEntry({ eventId: 'e-a', uncachedInput: 101 }) })}\n`,
+    'utf8',
+  )
+  const reopened = new TelemetryStore({ storageDir, maxStepsPerSession: 1, maxSessions: 1, maxArchivedLedgers: 4 })
+  await reopened.load()
+  assert.equal(Object.hasOwn(reopened.data.sessions, 'root'), false)
+  assert.equal(reopened.data.archivedLedgers.root.cumulativeIncomplete, true)
+  const cold = reopened.getCumulativeUsageEntries('root')
+  assert.equal(cold.incomplete, true)
+  assert.equal(cold.entries.reduce((n, e) => n + e.uncachedInput, 0), 300)
+})
+
+test('Beta: reasoningEffort and providerBillingId drift trigger event_conflict; dual-track host vs in-stream retry both total 61', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  const make = (steps) => evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      sessionId: 'root',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps,
+    }],
+  })
+  const effortConflict = make([
+    { ...mkEntry({ eventId: 'same-e', uncachedInput: 100 }), reasoningEffort: 'low' },
+    { ...mkEntry({ eventId: 'same-e', uncachedInput: 100 }), reasoningEffort: 'high' },
+  ])
+  assert.equal(effortConflict.eventConflictCount, 1)
+
+  const billingConflict = make([
+    { ...mkEntry({ eventId: 'same-b', uncachedInput: 100 }), providerBillingId: 'bill-1' },
+    { ...mkEntry({ eventId: 'same-b', uncachedInput: 100 }), providerBillingId: 'bill-2' },
+  ])
+  assert.equal(billingConflict.eventConflictCount, 1)
+
+  // First dual-track vector: same step failed 30 + succeeded 31
+  const hostRetry = make([
+    mkEntry({ eventId: 'h-fail', uncachedInput: 30, isAttempt: true, requestId: 'req-1', attemptIndex: 1 }),
+    { ...mkEntry({ eventId: 'h-ok', uncachedInput: 31, isAttempt: false, requestId: 'req-2', attemptIndex: 1 }), retryOfRequestId: 'req-1' },
+  ])
+  const streamRetry = make([
+    mkEntry({ eventId: 's-fail', uncachedInput: 30, isAttempt: true, requestId: 'req-s', attemptIndex: 1 }),
+    mkEntry({ eventId: 's-ok', uncachedInput: 31, isAttempt: false, requestId: 'req-s', attemptIndex: 2 }),
+  ])
+  assert.equal(hostRetry.eventConflictCount, 0)
+  assert.equal(streamRetry.eventConflictCount, 0)
+  assert.equal(Math.round(hostRetry.totalSpendUsd * 1e6), 61)
+  assert.equal(Math.round(streamRetry.totalSpendUsd * 1e6), 61)
+  const cmp = compareStrategyCohorts([hostRetry, { ...streamRetry, strategy: 'C' }])
+  assert.equal(cmp.winner, null)
+  assert.equal(cmp.reason, 'tie')
+})

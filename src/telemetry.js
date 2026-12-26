@@ -741,13 +741,14 @@ export class TelemetryStore {
       if (existingKeys.has(key)) {
         if (existingSigs.has(key) && existingSigs.get(key) !== sig) {
           this.walConflicts.push({ sid, key })
-          if (!Object.hasOwn(this.data.sessions, sid)) {
-            this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
-          } else {
-            this.data.sessions[sid].cumulativeIncomplete = true
-          }
-          if (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid)) {
+          const hasArch = Boolean(this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid))
+          if (hasArch) {
             this.data.archivedLedgers[sid].cumulativeIncomplete = true
+          }
+          if (Object.hasOwn(this.data.sessions, sid)) {
+            this.data.sessions[sid].cumulativeIncomplete = true
+          } else if (!hasArch) {
+            this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
           }
           this._summaryCache.delete(sid)
           this.logger?.warn?.(`[dsh-orchestrator] Telemetry WAL event conflict detected for ${sid}; marking session incomplete.`)
