@@ -225,6 +225,8 @@ export function createOrchestratorRemote({
     let totalPricedSteps = 0
     let totalOrchStepsForPricing = 0
     let pricedSessionCount = 0
+    let pricedActualUsd = 0
+    let pricedCompletedTurns = 0
     let aggOverallBilled = 0
     let aggOverallRead = 0
     let aggSameModelBilled = 0
@@ -249,21 +251,36 @@ export function createOrchestratorRemote({
         overrides,
         runtimeCostsByKey: runtimeCosts,
       })
-      const steps = agg.steps
-      const tel = steps.length > 0 ? agg.summary : null
+      const cum = typeof telemetry?.getCumulativeUsageEntries === 'function'
+        ? telemetry.getCumulativeUsageEntries(s.sessionId, { canAccessSession: sessionAllowed })
+        : null
+      const cumIncomplete = Boolean(cum?.incomplete)
+      const hasCumEntries = Boolean(cum && Array.isArray(cum.entries) && cum.entries.length > 0)
+      const useCumulative = Boolean(cum && (cum.prunedStepCount > 0 || (hasCumEntries && cum.entries.length > agg.steps.length)))
+      const steps = useCumulative ? cum.entries : agg.steps
+      const tel = steps.length > 0
+        ? (useCumulative ? summarizeSteps(steps) : agg.summary)
+        : null
       const orchSteps = steps.filter((st) => st?.role !== 'single')
       const singleSteps = steps.filter((st) => st?.role === 'single')
       const isOrchestrated = Boolean(s.enabled || s.totalHandoffs > 0 || orchSteps.length > 0)
-      const orchGroups = agg.sessionStepGroups
-        .map((g) => g.filter((st) => st?.role !== 'single'))
-        .filter((g) => g.length > 0)
-      const savings = orchSteps.length > 0 && s.planner
+      const orchGroups = useCumulative
+        ? (orchSteps.length > 0 ? [orchSteps] : [])
+        : agg.sessionStepGroups
+            .map((g) => g.filter((st) => st?.role !== 'single'))
+            .filter((g) => g.length > 0)
+      const rawSavings = orchSteps.length > 0 && s.planner
         ? calculateOrchestratorSavings(orchGroups, s.planner, overrides, runtimeCosts)
         : null
+      // When steps were pruned into buckets, sequence-dependent counterfactual savings are withheld
+      // if unpriced models exist OR exact turn/cache sequence is no longer available.
+      const savings = rawSavings && useCumulative && (cum.prunedStepCount > 0 || cumIncomplete)
+        ? { ...rawSavings, savedUsd: null, savedPct: null, hasPrunedHistory: true }
+        : rawSavings
       const cacheMetrics = agg.cacheMetrics
 
       if (singleSteps.length > 0) {
-        totalSingleSteps += singleSteps.filter((st) => !st?.isAttempt).length
+        totalSingleSteps += singleSteps.reduce((acc, st) => acc + (st?.isAttempt ? 0 : (st?.isBucket ? (st.stepCount || 0) : 1)), 0)
         totalSingleUsd += calculateStepsCost(singleSteps, overrides, runtimeCosts).totalUsd
       }
 
@@ -300,6 +317,10 @@ export function createOrchestratorRemote({
           for (const key of savings.approximateModels || []) approximateModelSet.add(key)
           totalPricedSteps += savings.pricedStepCount || 0
           totalOrchStepsForPricing += savings.totalStepCount || 0
+          if (savings.fullyPriced !== false && !cumIncomplete) {
+            pricedActualUsd += savings.actualUsd || 0
+            pricedCompletedTurns += s.completedTurns || 0
+          }
           if (savings.fullyPriced !== false && typeof savings.plannerOnlyUsd === 'number' && typeof savings.savedUsd === 'number') {
             totalPlannerOnlyUsd += savings.plannerOnlyUsd
             totalSavedUsd += savings.savedUsd
@@ -327,17 +348,15 @@ export function createOrchestratorRemote({
       const completedTurns = s.completedTurns || 0
       const costPerPassedTurn = (completedTurns > 0 && savings && savings.fullyPriced !== false) ? (savings.actualUsd / completedTurns) : null
       let cumulativeSpendUsd = (savings?.actualUsd || 0) + (singleSteps.length > 0 ? calculateStepsCost(singleSteps, overrides, runtimeCosts).totalUsd : 0)
-      if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
-        const cum = telemetry.getCumulativeUsageEntries(s.sessionId, { canAccessSession: sessionAllowed })
-        if (!cum?.incomplete && Array.isArray(cum?.entries) && cum.entries.length > 0) {
-          cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
-        }
+      if (cum && !cumIncomplete && Array.isArray(cum.entries) && cum.entries.length > 0) {
+        cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
       }
       const budgetStatus = evaluateSessionBudget({
         actualUsd: cumulativeSpendUsd,
         plannerSteps: sessionPlannerSteps,
         budgetUsd: effForSession?.sessionBudgetUsd || 0,
         budgetPlannerSteps: effForSession?.sessionBudgetPlannerSteps || 0,
+        incomplete: cumIncomplete,
       })
 
       return {
@@ -369,14 +388,18 @@ export function createOrchestratorRemote({
     const pairTrackRecords = computePairTrackRecords(sessions)
     const globalCfg = store.getGlobal()
     const globalBillingMode = detectBillingMode(globalCfg?.planner?.provider, globalCfg?.planner?.model, null, globalCfg?.billingMode || 'auto')
-    const costPerPassedTurn = (totalCompletedTurns > 0 && pricedSessionCount > 0) ? (totalActualUsd / totalCompletedTurns) : null
+    const costPerPassedTurn = pricedCompletedTurns > 0 ? (pricedActualUsd / pricedCompletedTurns) : null
     const quotaSavedSteps = impactSummary.byRole?.executor?.stepCount || 0
-    const avgContextTokens = orchestratedSteps.length > 0
-      ? Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.billedInput || 0), 0) / orchestratedSteps.length)
-      : 100000
-    const avgOutputTokens = orchestratedSteps.length > 0
-      ? Math.max(100, Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.output || 0), 0) / orchestratedSteps.length))
-      : 600
+    const avgContextTokens = orchStepCount > 0
+      ? Math.round((impactSummary.billedInput || 0) / orchStepCount)
+      : (orchestratedSteps.length > 0
+          ? Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.billedInput || 0), 0) / orchestratedSteps.length)
+          : 100000)
+    const avgOutputTokens = orchStepCount > 0
+      ? Math.max(100, Math.round((impactSummary.output || 0) / orchStepCount))
+      : (orchestratedSteps.length > 0
+          ? Math.max(100, Math.round(orchestratedSteps.reduce((acc, st) => acc + (st.output || 0), 0) / orchestratedSteps.length))
+          : 600)
     const impact = {
       sessionCount: orchestratedCount,
       pricedSessionCount,
@@ -486,17 +509,23 @@ export function createOrchestratorRemote({
         : null
       if (snap.session) {
         let cumulativeSpendUsd = (sessSavings?.actualUsd || 0)
-        if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
-          const cum = telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession: sessionAllowed })
-          if (!cum?.incomplete && Array.isArray(cum?.entries) && cum.entries.length > 0) {
-            cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
+        const cum = typeof telemetry?.getCumulativeUsageEntries === 'function'
+          ? telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession: sessionAllowed })
+          : null
+        const cumIncomplete = Boolean(cum?.incomplete)
+        let plannerStepsForBudget = agg.summary?.byRole?.planner?.stepCount || 0
+        if (cum && !cumIncomplete && Array.isArray(cum.entries) && cum.entries.length > 0) {
+          cumulativeSpendUsd = calculateStepsCost(cum.entries, overrides, runtimeCosts).totalUsd
+          if (cum.prunedStepCount > 0) {
+            plannerStepsForBudget = summarizeSteps(cum.entries).byRole?.planner?.stepCount || plannerStepsForBudget
           }
         }
         snap.session.budgetStatus = evaluateSessionBudget({
           actualUsd: cumulativeSpendUsd,
-          plannerSteps: agg.summary?.byRole?.planner?.stepCount || 0,
+          plannerSteps: plannerStepsForBudget,
           budgetUsd: snap.effective?.sessionBudgetUsd || 0,
           budgetPlannerSteps: snap.effective?.sessionBudgetPlannerSteps || 0,
+          incomplete: cumIncomplete,
         })
       }
       if (snap.session?.contextHealth && snap.effective?.planner) {

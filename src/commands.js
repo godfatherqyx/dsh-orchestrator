@@ -1,7 +1,7 @@
 import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
 import { exportTelemetryReport } from './export.js'
 import { calculateStepsCost, extractRuntimeCostsByKey } from './pricing.js'
-import { aggregateSessionTelemetry } from './telemetry.js'
+import { aggregateSessionTelemetry, summarizeSteps } from './telemetry.js'
 
 /** Tokenize command arguments supporting single/double quoted strings. */
 function splitArgs(raw) {
@@ -107,6 +107,7 @@ function renderStatus(controller, snap, progress, ownerHostQuota = null) {
   if (s?.suggestedVerifyCommand?.command) lines.push(`- Suggested verify: \`${s.suggestedVerifyCommand.command}\` (${s.suggestedVerifyCommand.source})`)
   if (workers.length > 0) lines.push(`- Workers: ${runningWorkers} running / ${workers.length} total`)
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
+  else if (s?.lastInterruptedPlanSummary) lines.push(`- Last interrupted plan: ${s.lastInterruptedPlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
   if (eff.enabled && (!eff.planner || !eff.executor)) {
     lines.push('Warning: Configure both Planner and Executor routes to activate orchestration (e.g. /orchestrator pair openai/gpt-5 deepseek/deepseek-chat).')
@@ -186,11 +187,18 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
     }
   }
   if (Array.isArray(cost.unpricedModels) && cost.unpricedModels.length > 0) {
-    const pricedSteps = sessionTel.steps.filter((st) => {
+    let pricedSteps = 0
+    let totalSteps = 0
+    for (const st of sessionTel.steps) {
+      const cnt = st?.isBucket ? Math.max(1, Math.trunc(Number(st.attemptCount || st.stepCount) || 1)) : 1
+      totalSteps += cnt
       const mKey = st?.provider && st?.model ? `${st.provider}/${st.model}` : (st?.model || st?.provider || 'unknown')
-      return !cost.unpricedModels.includes(mKey)
-    }).length
-    lines.push(`\nKnown spend >= $${cost.totalUsd.toFixed(4)} (${pricedSteps}/${sessionTel.steps.length} steps priced; net savings unavailable). Unpriced models: ${cost.unpricedModels.join(', ')}`)
+      if (!cost.unpricedModels.includes(mKey)) pricedSteps += cnt
+    }
+    lines.push(`\nKnown spend >= $${cost.totalUsd.toFixed(4)} (${pricedSteps}/${totalSteps} steps priced; net savings unavailable). Unpriced models: ${cost.unpricedModels.join(', ')}`)
+  }
+  if (sessionTel.incomplete) {
+    lines.push('\nWarning: cumulative usage history is incomplete (legacy truncated ledger or evicted archive).')
   }
   return lines.join('\n')
 }
@@ -449,7 +457,19 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       overrides,
       runtimeCostsByKey: rtCosts || {},
     })
-    return { kind: 'success', text: renderUsage(agg, overrides, rtCosts || {}) }
+    const cum = typeof telemetry.getCumulativeUsageEntries === 'function'
+      ? telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession })
+      : null
+    const useCum = Boolean(cum && (cum.prunedStepCount > 0 || (Array.isArray(cum.entries) && cum.entries.length > agg.steps.length)))
+    const usageModel = useCum
+      ? {
+          ...agg,
+          steps: cum.entries,
+          summary: summarizeSteps(cum.entries),
+          incomplete: Boolean(cum.incomplete),
+        }
+      : { ...agg, incomplete: Boolean(cum?.incomplete) }
+    return { kind: 'success', text: renderUsage(usageModel, overrides, rtCosts || {}) }
   }
 
   if (sub === 'planner' || sub === 'executor' || sub === 'reviewer' || sub === 'fallback' || sub === 'fallback-executor' || (sub === 'set' && ['planner', 'executor', 'reviewer', 'fallback', 'fallback-executor'].includes(tokens[1]))) {

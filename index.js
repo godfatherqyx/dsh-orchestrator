@@ -85,7 +85,25 @@ export default class OrchestratorService extends Service {
     super(ctx, 'orchestrator')
     this.config = config
     this.store = new OrchestratorStore({ storageDir: config.storageDir, logger: ctx.logger })
-    this.telemetry = new TelemetryStore({ storageDir: config.storageDir, logger: ctx.logger })
+    this._cachedRuntimeCosts = {}
+    this.telemetry = new TelemetryStore({
+      storageDir: config.storageDir,
+      logger: ctx.logger,
+      getTierThresholds: () => {
+        const thresholds = []
+        const collect = (entry) => {
+          if (!Array.isArray(entry?.tiers)) return
+          for (const t of entry.tiers) {
+            if (typeof t?.inputTokensAbove === 'number' && Number.isFinite(t.inputTokensAbove)) {
+              thresholds.push(t.inputTokensAbove)
+            }
+          }
+        }
+        for (const v of Object.values(this.store.getPricingOverrides() || {})) collect(v)
+        for (const v of Object.values(this._cachedRuntimeCosts || {})) collect(v)
+        return thresholds
+      },
+    })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.quotaStore = config.persistHostQuota ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger }) : null
@@ -102,6 +120,7 @@ export default class OrchestratorService extends Service {
       getSessionUsd: createSessionUsdReader({
         telemetry: this.telemetry,
         store: this.store,
+        getRuntimeCosts: () => this._cachedRuntimeCosts,
         canAccessSession: this._localSessionAccess,
       }),
       logger: ctx.logger,

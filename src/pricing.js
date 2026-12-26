@@ -620,7 +620,22 @@ export function calculateStepCostPico(step, pricing) {
     return { ok: false, error: 'invalid_billed_input' }
   }
 
-  const tierRes = activeRateForStepExact(pricing, billedInput)
+  // Fail closed if a retroactively introduced tier threshold falls strictly inside a bucket's token range.
+  if (step.isBucket && Array.isArray(pricing.tiers) && pricing.tiers.length > 0
+      && typeof step.minBilledInput === 'number' && typeof step.maxBilledInput === 'number') {
+    for (const tier of pricing.tiers) {
+      const th = parseSafeTokenCountBigInt(tier?.inputTokensAbove)
+      if (th === null) return { ok: false, error: 'invalid_tier_threshold' }
+      if (BigInt(Math.trunc(step.minBilledInput)) <= th && BigInt(Math.trunc(step.maxBilledInput)) > th) {
+        return { ok: false, error: 'retroactive_tier_straddle' }
+      }
+    }
+  }
+
+  const tierBilledInput = (step.isBucket && typeof step.maxBilledInput === 'number' && Number.isSafeInteger(Math.trunc(step.maxBilledInput)))
+    ? BigInt(Math.trunc(step.maxBilledInput))
+    : billedInput
+  const tierRes = activeRateForStepExact(pricing, tierBilledInput)
   if (!tierRes.ok) return { ok: false, error: tierRes.error }
   const rate = tierRes.rate
 
@@ -646,9 +661,10 @@ export function calculateStepCost(step, pricing) {
   const cacheRead = numOr(step.cacheRead, 0)
   const cacheWrite = numOr(step.cacheWrite, 0)
   const billedInput = numOr(step.billedInput, uncachedInput + cacheRead + cacheWrite)
+  const tierBilledInput = (step.isBucket && typeof step.maxBilledInput === 'number') ? step.maxBilledInput : billedInput
   const output = numOr(step.output, 0)
 
-  const rate = activeRateForStep(pricing, billedInput)
+  const rate = activeRateForStep(pricing, tierBilledInput)
   const inputCost = uncachedInput * numOr(rate.input, 0)
   const cacheWriteCost = cacheWrite * (rate.cacheWrite !== undefined ? numOr(rate.cacheWrite, 0) : numOr(rate.input, 0))
   const cacheReadCost = cacheRead * numOr(rate.cacheRead, 0)
@@ -719,8 +735,9 @@ export function calculateStepsCostExact(steps, overrides = {}, runtimeCostsByKey
       }
       byModelPico[key] = 0n
     }
+    const entryCount = s?.isBucket ? Math.max(1, Math.trunc(Number(s.attemptCount || s.stepCount) || 1)) : 1
     byModel[key].usd += usd
-    byModel[key].stepCount += 1
+    byModel[key].stepCount += entryCount
     if (exactStep.ok) byModelPico[key] += exactStep.pico
 
     if (!byRoleModel[role][key]) {
@@ -735,7 +752,7 @@ export function calculateStepsCostExact(steps, overrides = {}, runtimeCostsByKey
       byRoleModelPico[role][key] = 0n
     }
     byRoleModel[role][key].usd += usd
-    byRoleModel[role][key].stepCount += 1
+    byRoleModel[role][key].stepCount += entryCount
     if (exactStep.ok) byRoleModelPico[role][key] += exactStep.pico
   }
 
@@ -890,14 +907,16 @@ export function calculateOrchestratorSavings(stepsOrGroups, plannerRoute, overri
   const orchActual = calculateStepsCost(orchSteps, overrides, runtimeCostsByKey)
   const singleUsd = actual.byRole?.single || 0
   let pricedStepCount = 0
+  let totalStepCount = 0
   for (const s of orchSteps) {
+    const entryCount = s?.isBucket ? Math.max(1, Math.trunc(Number(s.attemptCount || s.stepCount) || 1)) : 1
+    totalStepCount += entryCount
     const sp = String(s?.provider || '').trim()
     const sm = String(s?.model || '').trim()
     const sk = sp && sm ? `${sp}/${sm}` : (sm || sp || '')
     const pr = resolveModelPricing(sp, sm, overrides, sk ? (runtimeCostsByKey[sk] || null) : null)
-    if (pr && pr.matched) pricedStepCount += 1
+    if (pr && pr.matched) pricedStepCount += entryCount
   }
-  const totalStepCount = orchSteps.length
   const hasUnpricedUsage = Array.isArray(orchActual.unpricedModels) && orchActual.unpricedModels.length > 0
 
   const pProv = String(plannerRoute?.provider || '').trim()

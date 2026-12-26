@@ -387,6 +387,7 @@ export function evaluateSessionBudget({
   plannerSteps = 0,
   budgetUsd = 0,
   budgetPlannerSteps = 0,
+  incomplete = false,
 } = {}) {
   const capUsd = Number(budgetUsd) > 0 ? Number(budgetUsd) : 0
   const capSteps = Number(budgetPlannerSteps) > 0 ? Math.trunc(Number(budgetPlannerSteps)) : 0
@@ -400,6 +401,15 @@ export function evaluateSessionBudget({
   const reasons = []
   let warning = false
   let exceeded = false
+  if (incomplete) {
+    if (capUsd > 0) {
+      exceeded = true
+      reasons.push('cumulative_history_incomplete')
+    } else {
+      warning = true
+      reasons.push('cumulative_history_incomplete')
+    }
+  }
   if (usdPct !== null) {
     if (usdPct >= 1) {
       exceeded = true
@@ -429,6 +439,7 @@ export function evaluateSessionBudget({
     stepsPct,
     warning,
     exceeded,
+    ...(incomplete ? { incomplete: true } : {}),
     reason: reasons.join('; '),
   }
 }

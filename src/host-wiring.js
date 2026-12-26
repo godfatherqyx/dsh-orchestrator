@@ -13,12 +13,12 @@ import { createStrictSurface } from './strict-surface.js'
 import { bindStrictTurn } from './strict-turn.js'
 import { aggregateSessionTelemetry } from './telemetry.js'
 
-export function createSessionUsdReader({ telemetry, store, canAccessSession = () => true }) {
+export function createSessionUsdReader({ telemetry, store, getRuntimeCosts = null, canAccessSession = () => true }) {
   const readExact = (sessionId) => {
     try {
       let entries = null
       if (typeof telemetry?.getCumulativeUsageEntries === 'function') {
-        const cum = telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession })
+        const cum = telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession, enforceFullTree: true })
         if (cum?.incomplete) {
           return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: 'cumulative_history_incomplete' }
         }
@@ -30,7 +30,8 @@ export function createSessionUsdReader({ telemetry, store, canAccessSession = ()
       if (entries.length === 0) {
         return { ok: true, usdPico: 0n, usd: 0, usdDecimal: '0' }
       }
-      const exactCost = calculateStepsCostExact(entries, store.getPricingOverrides())
+      const runtimeCosts = typeof getRuntimeCosts === 'function' ? (getRuntimeCosts() || {}) : {}
+      const exactCost = calculateStepsCostExact(entries, store.getPricingOverrides(), runtimeCosts)
       if (!exactCost.exact || typeof exactCost.totalUsdPico !== 'bigint' || (Array.isArray(exactCost.dto.unpricedModels) && exactCost.dto.unpricedModels.length > 0)) {
         return { ok: false, usdPico: null, usd: null, usdDecimal: null, error: exactCost.exactErrors?.[0] || 'unpriced_or_inexact' }
       }
