@@ -173,10 +173,14 @@ async function main() {
       data: { turn: 1, step: 1, message: { source: { provider: 'workbuddy', model: 'hy4flash-free' } }, usage: { inputTokens: 1000, cacheReadTokens: 9000, outputTokens: 200 } },
     }, 'executor', { provider: 'workbuddy', model: 'hy4flash-free' }, { parentSessionId: 'parent-smoke', workerKind: 'isolated_worker' })
 
-    // 3. Stop worker via RPC
+    // 3. Stop worker via RPC (acknowledgement leaves worker stopRequested until terminal event)
     const stopRes = await remote.stopWorker('parent-smoke', 'worker-smoke-1')
     assert.equal(stopRes.ok, true)
+    assert.equal(stopRes.stopRequested, true)
     assert.deepEqual(stopped, ['worker-smoke-1'])
+    assert.equal(controller.workers.getWorker('worker-smoke-1').status, 'stopRequested')
+    controller.onSubagentEnd({ childId: 'worker-smoke-1', stopReason: 'aborted' })
+    assert.equal(controller.workers.getWorker('worker-smoke-1').status, 'stopped')
 
     // 4. Resume worker via sendMessage, then settle with stopReason: 'error'
     const rRes = await controller.executeHandoff({
@@ -188,8 +192,11 @@ async function main() {
     assert.equal(rRes.resumed, true)
     assert.equal(sent.length, 1)
 
+    // Late wave-1 receipt must not settle resumed wave-2 worker
     resolveWorker?.({ stopReason: 'error' })
     await new Promise((r) => setTimeout(r, 10))
+    assert.equal(controller.getSnapshot('parent-smoke').session.workers.find((w) => w.workerId === 'worker-smoke-1').status, 'running')
+    controller.onSubagentEnd({ childId: 'worker-smoke-1', stopReason: 'error' })
     const wView = controller.getSnapshot('parent-smoke').session.workers.find((w) => w.workerId === 'worker-smoke-1')
     assert.equal(wView.status, 'failed')
 

@@ -65,10 +65,19 @@ import {
   computeOutOfBoundsFiles,
   extractModifiedFilePaths,
   IsolatedWorkerRegistry,
+  isWorkerActiveStatus,
   mapStopReasonToWorkerStatus,
   normalizeFilePath,
   parseShellFailureFromToolResult,
 } from './workers.js'
+import {
+  requestStopAllWorkers,
+  requestStopWorker,
+  settleWorkerWave,
+} from './worker-lifecycle.js'
+import {
+  finishOrdinaryTurn,
+} from './session-transitions.js'
 import { isValidSessionId } from './storage.js'
 import { progressIdentity, readTaskProgress, rememberColdGuardStop, trackDelivery } from './task-progress.js'
 
@@ -269,24 +278,13 @@ export class OrchestratorController {
   }
 
   async stopAllWorkers(sessionId) {
-    if (!sessionId) return
-    const list = this.workers.listForParent(sessionId).filter((w) => w.status === 'running')
-    if (list.length === 0) return
-    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
-    for (const w of list) {
-      if (subagents) {
-        try {
-          if (typeof subagents.interruptByUser === 'function') {
-            await subagents.interruptByUser(w.workerId)
-          } else if (typeof subagents.interrupt === 'function') {
-            await subagents.interrupt(w.workerId, { kind: 'user' })
-          }
-        } catch (err) {
-          this.logger?.warn?.('[dsh-orchestrator] Failed to interrupt worker %s: %s', w.workerId, err instanceof Error ? err.message : String(err))
-        }
-      }
-      this.workers.markSettled(w.workerId, { status: 'stopped', stopReason: 'aborted' })
-    }
+    return requestStopAllWorkers({
+      sessionId,
+      workers: this.workers,
+      getSubagents: this.getSubagents,
+      logger: this.logger,
+      syncPersistedWorkers: (sid) => this._syncPersistedWorkers(sid),
+    })
   }
 
   clearRuntime(sessionId) {
@@ -294,7 +292,9 @@ export class OrchestratorController {
     const agent = this._agents.get(sessionId)
     if (agent) this._disposeToolRestriction(agent)
     this.runtime.delete(sessionId)
-    this.workers.clearParent(sessionId)
+    if (this.workers.countRunning(sessionId) === 0) {
+      this.workers.clearParent(sessionId)
+    }
   }
 
   _deliveries = new WeakMap()
@@ -521,104 +521,20 @@ export class OrchestratorController {
     }
   }
 
-  _settleWorker(sessionId, workerId, { stopReason = null, error = null } = {}) {
-    const mapped = mapStopReasonToWorkerStatus(stopReason, error)
-    const settled = this.workers.markSettled(workerId, {
-      status: mapped.status,
-      error,
+  _settleWorker(sessionId, workerId, { stopReason = null, error = null, expectedInstanceGen = null, expectedWave = null, expectedRunId = null } = {}) {
+    return settleWorkerWave({
+      sessionId,
+      workerId,
       stopReason,
+      error,
+      expectedInstanceGen,
+      expectedWave,
+      expectedRunId,
+      workers: this.workers,
+      store: this.store,
+      runtimeFor: (sid) => this._runtimeFor(sid),
+      syncPersistedWorkers: (sid) => this._syncPersistedWorkers(sid),
     })
-    if (!settled) return null
-    const effective = this.store.getEffective(sessionId)
-    const rt = this._runtimeFor(sessionId)
-    rt.planningStepsInPhase = 0
-    rt.planNudgesSentInPhase = 0
-    rt.pendingPlanningNudge = null
-    if (mapped.status === 'failed' || mapped.status === 'stopped') {
-      if ((settled.parentTurnSeq || 0) === (rt.userTurnSeq || 0)) {
-        rt.isolatedWorkerHadFailureInTurn = true
-      }
-    }
-    const isLateTurnSettlement = Number.isSafeInteger(settled.parentTurnSeq)
-      && settled.parentTurnSeq !== (rt.userTurnSeq || 0)
-    if (isLateTurnSettlement) {
-      if (!Array.isArray(rt.lateSettledWorkers)) rt.lateSettledWorkers = []
-      const key = `${workerId}:${settled.wave || 1}`
-      if (!rt.lateSettledWorkers.some((e) => `${e.workerId}:${e.wave || 1}` === key)) {
-        rt.lateSettledWorkers.push({
-          workerId,
-          wave: settled.wave || 1,
-          summary: settled.summary,
-          status: mapped.status,
-          verifyStatus: settled.waveVerifyStatus || settled.verifyStatus,
-          error: settled.lastError || null,
-          parentTurnSeq: settled.parentTurnSeq,
-          taskId: settled.taskId || null,
-          modifiedFiles: [...(settled.waveModifiedFiles || settled.turnModifiedFiles || settled.modifiedFiles)],
-          endedAt: settled.endedAt,
-        })
-      }
-    } else {
-      const settledTurnFiles = settled.waveModifiedFiles || settled.turnModifiedFiles || settled.modifiedFiles
-      for (const fp of settledTurnFiles) {
-        rt.isolatedWorkerModifiedFiles.add(fp)
-      }
-      rt.isolatedWorkerShellWrites = (rt.isolatedWorkerShellWrites || 0) + (settled.waveShellWriteCalls || 0)
-      const wStatus = settled.waveVerifyStatus || settled.verifyStatus
-      if (wStatus === 'failed') {
-        rt.isolatedWorkerVerifyFailed = true
-      } else if (wStatus === 'criteria-only') {
-        rt.isolatedWorkerCriteriaOnly = true
-      } else if (settled.verifyNotStarted || (settled.verifyCommand && (wStatus === 'not-observed' || wStatus === 'unknown' || wStatus === 'observed-pending' || wStatus === 'stale'))) {
-        rt.isolatedWorkerVerifyMissed = true
-      }
-      const wEff = evaluateExecutionEfficiency({
-        steps: settled.steps,
-        toolCalls: settled.toolCalls,
-        fileEditCounts: settled.fileEditCounts,
-        toolErrors: settled.toolErrors,
-        hardCapped: settled.hardCapped,
-      })
-      if (wEff.thrashing) rt.isolatedWorkerHadThrashing = true
-      if (settled.hardCapped) rt.isolatedWorkerHardCapped = true
-      if (settled.toolErrors > 0) {
-        rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
-      }
-    }
-    this._syncPersistedWorkers(sessionId)
-    const execLabel = settled.executor || formatRoute(effective.executor)
-    const planLabel = formatRoute(effective.planner)
-    if (mapped.historyType === 'isolated_complete') {
-      const fileLabel = settled.modifiedFiles.size === 0 && (settled.shellWriteCalls || 0) > 0
-        ? 'shell-scripted edits'
-        : `${settled.modifiedFiles.size} files`
-      this.store.pushHistory(sessionId, {
-        type: 'isolated_complete',
-        fromModel: execLabel,
-        toModel: planLabel,
-        summary: `Worker finished (${settled.steps} steps, ${fileLabel}): ${settled.summary}`,
-      })
-    } else if (mapped.historyType === 'isolated_stopped') {
-      this.store.pushHistory(sessionId, {
-        type: 'isolated_stopped',
-        fromModel: execLabel,
-        toModel: planLabel,
-        summary: `Stopped Worker ${workerId.slice(0, 12)}: ${settled.summary}`,
-      })
-    } else {
-      const reasonStr = error
-        ? String(error).slice(0, 180)
-        : (stopReason ? `stopReason: ${stopReason}` : 'Worker failed')
-      this.store.pushHistory(sessionId, {
-        type: 'isolated_failed',
-        fromModel: execLabel,
-        toModel: planLabel,
-        summary: `Worker failed: ${settled.summary}`,
-        reason: reasonStr,
-      })
-    }
-    this.store.scheduleSave()
-    return settled
   }
 
   onSubagentEnd(info) {
@@ -628,7 +544,8 @@ export class OrchestratorController {
     if (!parentId) return
     const stopReason = info?.stopReason ?? info?.reason ?? info?.outcome ?? null
     const error = info?.error ? String(info.error) : null
-    this._settleWorker(parentId, childId, { stopReason, error })
+    const expectedRunId = typeof info?.runId === 'string' && info.runId ? info.runId : null
+    this._settleWorker(parentId, childId, { stopReason, error, expectedRunId })
   }
 
   /**
@@ -2207,69 +2124,22 @@ export class OrchestratorController {
     recordTurnOutcome(state, rt, this.store)
   }
 
-  _finalizeTurn(state, rt, delivery = null) {
-    this._deliveries.delete(rt)
-    this._recordTurnOutcome(state, rt)
-    rt.activeReviewKind = null
-    rt.reviewRoundsInTurn = 0
-    rt.hadHandbackInTurn = false
-    rt.toolErrorsInTurn = 0
-    rt.consecutiveToolErrors = 0
-    rt.hadAutoFailoverInTurn = false
-    rt.hadReviewReworkInTurn = false
-    rt.compactedBeforeReturn = false
-    rt.compactedBeforeFinalReview = false
-    rt.executorStepsInTurn = 0
-    rt.executorWriteCallsInTurn = 0
-    rt.executorToolCallsInTurn = 0
-    rt.executorFileEditCounts.clear()
-    rt.inlineThrashNudgeSent = false
-    rt.scheduledReviewKind = null
-    rt.scheduledReviewEfficiency = null
-    rt.plannerSelfExecuting = false
-    rt.plannerSelfSteps = 0
-    rt.plannerSelfModifiedFiles.clear()
-    rt.plannerSelfScopeWarned = false
-    this._plannerSelfEpoch.set(rt, Symbol())
-    if (state?.sessionId) this.syncSessionPhaseTools(state.sessionId)
-    rt.executedSelfInTurn = false
-    rt.hadContractInTurn = false
-    rt.hadContractLocalFixInTurn = false
-    rt.contractOutcomeInTurn = null
-    rt.handoffReviewHint = 'auto'
-    rt.usedFallbackInTurn = false
-    rt.activeExecutorRoute = null
-    rt.awaitingExecutorResume = false
-    rt.targetFiles = []
-    rt.modifiedFiles.clear()
-    rt.verifyPendingCalls.clear()
-    rt.toolOutcomes.clear()
-    rt.isolatedWorkersDispatchedInTurn = 0
-    rt.isolatedWorkerHadFailureInTurn = false
-    rt.isolatedWorkerReviewRequired = false
-    rt.isolatedWorkerModifiedFiles.clear()
-    rt.isolatedWorkerTargetFiles = []
-    rt.isolatedWorkerVerifyFailed = false
-    rt.isolatedWorkerVerifyMissed = false
-    rt.isolatedWorkerCriteriaOnly = false
-    rt.isolatedWorkerHadThrashing = false
-    rt.isolatedWorkerHardCapped = false
-    rt.isolatedWorkerShellWrites = 0
-    rt.isolatedBatchReviewed = false
-    rt.isolatedWorkerBatchIds?.clear()
-    rt.lastUnverifiedWorkerDetails = []
-    rt.contract = null
-    rt.checkDispatch = null
-    rt.contractTracker = null
-    rt.contractLastVerifiedDigests = null
-    rt.contractPendingActionId = null
-    rt.contractPendingAction = null
-    rt.contractWriteLocked = false
-    rt.contractEscalation = null
-    rt.contractAwaitingReview = false
-    rt.contractCheckCallMap?.clear()
-    rt.contractCallOwners?.clear()
-    if (delivery) this._deliveries.set(rt, delivery)
+  _finalizeTurn(state, rt, delivery = null, { sessionId = null, agent = null, nextPhase = null, resetExecutorSteps = false, selectPlanner = null, scheduleSave = false } = {}) {
+    return finishOrdinaryTurn({
+      sessionId: sessionId || state?.sessionId || agent?.id || null,
+      agent,
+      state,
+      rt,
+      store: this.store,
+      plannerSelfEpochMap: this._plannerSelfEpoch,
+      deliveriesMap: this._deliveries,
+      delivery,
+      nextPhase,
+      resetExecutorSteps,
+      selectPlanner,
+      syncTools: (sid, a) => this.syncSessionPhaseTools(sid, a),
+      scheduleSave,
+    })
   }
 
   /**
@@ -2315,12 +2185,13 @@ export class OrchestratorController {
         selRes = this._trySelectModel(agent, targetRoute)
       }
       if (!selRes.ok) {
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this.syncSessionPhaseTools(sessionId, agent)
-        this.store.scheduleSave()
+        this._finalizeTurn(state, rt, null, {
+          sessionId,
+          agent,
+          nextPhase: 'planning',
+          resetExecutorSteps: true,
+          scheduleSave: true,
+        })
         return false
       }
       state.phase = dedicated ? 'reviewing' : 'planning'
@@ -2423,12 +2294,13 @@ export class OrchestratorController {
 
     // Dedicated Reviewer finished reviewing without calling handoff -> settle turn once & return cleanly to Planning.
     if (state.phase === 'reviewing') {
-      this._finalizeTurn(state, rt)
-      state.phase = 'planning'
-      state.updatedAt = Date.now()
-      this._trySelectModel(agent, effective.planner)
-      this.syncSessionPhaseTools(sessionId, agent)
-      this.store.scheduleSave()
+      this._finalizeTurn(state, rt, null, {
+        sessionId,
+        agent,
+        nextPhase: 'planning',
+        selectPlanner: () => this._trySelectModel(agent, effective.planner),
+        scheduleSave: true,
+      })
       return
     }
 
@@ -2443,8 +2315,7 @@ export class OrchestratorController {
         if (shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
           enterFinalReview(false)
         } else {
-          this._finalizeTurn(state, rt)
-          this.store.scheduleSave()
+          this._finalizeTurn(state, rt, null, { sessionId, agent, scheduleSave: true })
         }
       } else if (rt.isolatedWorkersDispatchedInTurn > 0) {
         if (this.workers.countRunningForTurn(sessionId, rt.userTurnSeq, rt.isolatedWorkerBatchIds) > 0) {
@@ -2454,11 +2325,10 @@ export class OrchestratorController {
           rt.isolatedBatchReviewed = true
           enterFinalReview(false)
         } else {
-          this._finalizeTurn(state, rt)
-          this.store.scheduleSave()
+          this._finalizeTurn(state, rt, null, { sessionId, agent, scheduleSave: true })
         }
       } else {
-        this._finalizeTurn(state, rt)
+        this._finalizeTurn(state, rt, null, { sessionId, agent })
         const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
         const canHostCompact = Boolean(compaction && typeof compaction.compactNow === 'function')
         if (canHostCompact && (effective.compactBeforePlannerTokens || 0) > 0 && !rt.compactedForCliffInTurn) {
@@ -2519,11 +2389,13 @@ export class OrchestratorController {
         expectedPhase: willReview ? state.phase : 'planning',
       }
       if (!willReview) {
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this.store.scheduleSave()
+        this._finalizeTurn(state, rt, null, {
+          sessionId,
+          agent,
+          nextPhase: 'planning',
+          resetExecutorSteps: true,
+          scheduleSave: true,
+        })
       }
       // Keep agent.model on cheap Executor until idle compaction finishes in onAgentStatus('idle').
       return
@@ -2545,12 +2417,14 @@ export class OrchestratorController {
       return
     }
 
-    this._finalizeTurn(state, rt)
-    state.executorStepsSinceReview = 0
-    state.phase = 'planning'
-    state.updatedAt = Date.now()
-    this._trySelectModel(agent, effective.planner)
-    this.store.scheduleSave()
+    this._finalizeTurn(state, rt, null, {
+      sessionId,
+      agent,
+      nextPhase: 'planning',
+      resetExecutorSteps: true,
+      selectPlanner: () => this._trySelectModel(agent, effective.planner),
+      scheduleSave: true,
+    })
   }
 
   /**
@@ -3311,12 +3185,14 @@ export class OrchestratorController {
             }
           }
           const maxWorkers = effective.maxParallelWorkers || 3
-          if (existing.status === 'running') {
+          if (isWorkerActiveStatus(existing.status)) {
             return {
               handedOff: false,
               executor: formatRoute(effective.executor),
               summary,
-              error: `Isolated Worker "${resumeWorkerId}" is already running.`,
+              error: existing.status === 'running'
+                ? `Isolated Worker "${resumeWorkerId}" is already running.`
+                : `Isolated Worker "${resumeWorkerId}" is not settled yet (status: ${existing.status}). Wait for terminal confirmation before resuming.`,
             }
           }
           if (this.maxWorkerResumes > 0 && (existing.reworkCount || 0) >= this.maxWorkerResumes) {
@@ -3480,6 +3356,26 @@ export class OrchestratorController {
           }
         }
 
+        const spawnOriginTurn = rt.userTurnSeq || 0
+        const spawnOriginTaskId = rt.contract?.taskId || null
+        const spawnHandoffs = state.handoffsInTurn
+        const spawnTotal = state.totalHandoffs
+        const spawnDispatched = rt.isolatedWorkersDispatchedInTurn
+        const spawnSelfActive = rt.plannerSelfExecuting
+        const spawnSelfEpoch = this._plannerSelfEpoch.get(rt)
+        const spawnStillOwned = () =>
+          this.store.getSession(sessionId) === state
+          && this.runtime.get(sessionId) === rt
+          && rt.userTurnSeq === spawnOriginTurn
+          && state.phase === sourcePhase
+          && state.handoffsInTurn === spawnHandoffs
+          && state.totalHandoffs === spawnTotal
+          && rt.isolatedWorkersDispatchedInTurn === spawnDispatched
+          && rt.plannerSelfExecuting === spawnSelfActive
+          && this._plannerSelfEpoch.get(rt) === spawnSelfEpoch
+          && !rt.guardStop
+          && !this._inactiveAgent(agent)
+
         let receipt
         try {
           receipt = await subagents.startActivation({
@@ -3511,13 +3407,9 @@ export class OrchestratorController {
           }
         }
 
-        if (rt.guardStop || this._inactiveAgent(agent)) {
-          Promise.resolve(receipt?.result).catch(() => {})
-          return { handedOff: false, error: 'Worker activation preempted. Reconcile before proceeding.' }
-        }
         const workerId = receipt?.childId || receipt?.name || `worker-${Date.now()}`
         const workerName = receipt?.name || workerId
-        this.workers.register(sessionId, {
+        const registered = this.workers.register(sessionId, {
           workerId,
           name: workerName,
           summary,
@@ -3526,18 +3418,42 @@ export class OrchestratorController {
           targetFiles: normFiles,
           verifyCommand: normVerify,
           verifyCriteria,
-          parentTurnSeq: rt.userTurnSeq || 0,
-          taskId: rt.contract?.taskId || null,
+          parentTurnSeq: spawnOriginTurn,
+          taskId: spawnOriginTaskId,
+          runId: typeof receipt?.runId === 'string' && receipt.runId ? receipt.runId : null,
         })
         this._syncPersistedWorkers(sessionId)
         if (receipt?.result && typeof receipt.result.then === 'function') {
+          const boundInstanceGen = registered?.instanceGen ?? null
+          const boundWave = registered?.wave ?? 1
           Promise.resolve(receipt.result).then((res) => {
             const stopReason = res?.stopReason ?? 'completed'
-            this._settleWorker(sessionId, workerId, { stopReason })
+            this._settleWorker(sessionId, workerId, {
+              stopReason,
+              expectedInstanceGen: boundInstanceGen,
+              expectedWave: boundWave,
+            })
           }).catch((err) => {
             const errMsg = err instanceof Error ? err.message : String(err)
-            this._settleWorker(sessionId, workerId, { stopReason: 'error', error: errMsg })
+            this._settleWorker(sessionId, workerId, {
+              stopReason: 'error',
+              error: errMsg,
+              expectedInstanceGen: boundInstanceGen,
+              expectedWave: boundWave,
+            })
           })
+        }
+
+        if (!spawnStillOwned()) {
+          return {
+            handedOff: false,
+            superseded: true,
+            workerId,
+            workerName,
+            executor: formatRoute(effective.executor),
+            summary,
+            error: 'Worker activation superseded by a newer turn; child is tracked under the original turn for conflict protection.',
+          }
         }
 
         // Parent stays in `planning` with zero model switches and zero switch tax!
@@ -3849,36 +3765,16 @@ export class OrchestratorController {
     return { ok: true, ...this.getSnapshot(sessionId) }
   }
 
-  /** Interrupt a running Isolated Worker in this session. */
+  /** Request interruption for a running Isolated Worker in this session (terminal state arrives via end/result). */
   async stopWorker(sessionId, workerId) {
-    if (!sessionId || !workerId) return { ok: false, error: 'sessionId and workerId are required.' }
-    const w = this.workers.getWorker(workerId)
-    if (!w || this.workers.getParentSessionId(workerId) !== sessionId) {
-      return { ok: false, error: `Worker "${workerId}" not found for this session.` }
-    }
-    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
-    if (w.status === 'running') {
-      const canInterrupt = Boolean(
-        subagents && (typeof subagents.interruptByUser === 'function' || typeof subagents.interrupt === 'function'),
-      )
-      if (!canInterrupt) {
-        return { ok: false, error: 'Host does not expose a worker interrupt method.' }
-      }
-      try {
-        let intRes
-        if (typeof subagents.interruptByUser === 'function') {
-          intRes = await subagents.interruptByUser(workerId)
-        } else {
-          intRes = await subagents.interrupt(workerId, { kind: 'user' })
-        }
-        if (intRes && typeof intRes === 'object' && intRes.accepted === false) {
-          return { ok: false, error: intRes.reason || 'Host rejected worker interrupt.' }
-        }
-      } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) }
-      }
-    }
-    this._settleWorker(sessionId, workerId, { stopReason: 'aborted' })
-    return { ok: true, ...this.getSnapshot(sessionId) }
+    const res = await requestStopWorker({
+      sessionId,
+      workerId,
+      workers: this.workers,
+      getSubagents: this.getSubagents,
+      syncPersistedWorkers: (sid) => this._syncPersistedWorkers(sid),
+    })
+    if (!res.ok) return res
+    return { ok: true, stopRequested: res.stopRequested, ...this.getSnapshot(sessionId) }
   }
 }

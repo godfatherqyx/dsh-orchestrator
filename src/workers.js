@@ -9,6 +9,11 @@ import { detectMutatingShellCommand, extractShellCommand, MUTATING_TOOLS, SHELL_
 
 const MAX_FINISHED_WORKERS = 20
 
+/** Worker statuses that still own their target files and count as active. */
+export function isWorkerActiveStatus(status) {
+  return status === 'running' || status === 'stopRequested' || status === 'unconfirmed'
+}
+
 /** Normalize a workspace/file path using POSIX normalization (collapsing `..` segments cleanly). */
 export function normalizeFilePath(p, workspaceRoot = '') {
   if (typeof p !== 'string') return ''
@@ -81,7 +86,7 @@ export function computeOutOfBoundsFiles(modifiedFiles, targetFiles, workspaceRoo
  * between a new isolated request and currently running workers.
  */
 export function findOverlappingTargets(requestedFiles, runningWorkers, workspaceRoot = '') {
-  const active = (Array.isArray(runningWorkers) ? runningWorkers : []).filter((w) => w && w.status === 'running')
+  const active = (Array.isArray(runningWorkers) ? runningWorkers : []).filter((w) => w && isWorkerActiveStatus(w.status))
   if (active.length === 0) return []
 
   const normReq = (Array.isArray(requestedFiles) ? requestedFiles : [])
@@ -213,6 +218,7 @@ export class IsolatedWorkerRegistry {
   constructor() {
     this.byParent = new Map()
     this.childToParent = new Map()
+    this._nextInstanceGen = 0
   }
 
   getParentSessionId(childId) {
@@ -272,6 +278,9 @@ export class IsolatedWorkerRegistry {
       parentTurnSeq: Number.isSafeInteger(record.parentTurnSeq) ? record.parentTurnSeq : 0,
       taskId: typeof record.taskId === 'string' && record.taskId ? record.taskId : null,
       wave: 1,
+      instanceGen: ++this._nextInstanceGen,
+      stopRequestedAt: null,
+      boundRunId: typeof record.runId === 'string' && record.runId ? record.runId : null,
       verifyCommand: verifyState.verifyCommand,
       verifyCriteria: verifyState.verifyCriteria,
       requiredSubcommands: verifyState.requiredSubcommands,
@@ -294,7 +303,7 @@ export class IsolatedWorkerRegistry {
   _pruneParent(parentSessionId) {
     const map = this.byParent.get(parentSessionId)
     if (!map) return
-    const finished = [...map.values()].filter((w) => w.status !== 'running')
+    const finished = [...map.values()].filter((w) => !isWorkerActiveStatus(w.status))
     if (finished.length <= MAX_FINISHED_WORKERS) return
     finished.sort((a, b) => (a.endedAt || a.startedAt) - (b.endedAt || b.startedAt))
     const drop = finished.length - MAX_FINISHED_WORKERS
@@ -313,6 +322,8 @@ export class IsolatedWorkerRegistry {
     w.status = 'running'
     w.settled = false
     w.endedAt = null
+    w.stopRequestedAt = null
+    w.boundRunId = typeof patch.runId === 'string' && patch.runId ? patch.runId : null
     w.reworkCount += 1
     w.lastError = null
     w.stopReason = null
@@ -480,13 +491,36 @@ export class IsolatedWorkerRegistry {
     return w
   }
 
-  /** Idempotent terminal settlement: returns the worker on the first settlement, or `null` if already settled. */
-  markSettled(workerId, { status = 'completed', error = null, stopReason = null } = {}) {
+  /**
+   * Mark an active worker as having received an interrupt acknowledgement.
+   * Does NOT settle the worker or release its target files until terminal confirmation arrives.
+   */
+  markStopRequested(workerId) {
+    const w = this.getWorker(workerId)
+    if (!w || w.settled || w.status !== 'running') return null
+    w.status = 'stopRequested'
+    w.stopRequestedAt = Date.now()
+    return w
+  }
+
+  /** Idempotent terminal settlement: returns the worker on the first valid settlement, or `null` if stale/already settled. */
+  markSettled(workerId, {
+    status = 'completed',
+    error = null,
+    stopReason = null,
+    expectedInstanceGen = null,
+    expectedWave = null,
+    expectedRunId = null,
+  } = {}) {
     const w = this.getWorker(workerId)
     if (!w || w.settled) return null
+    if (expectedInstanceGen != null && w.instanceGen !== expectedInstanceGen) return null
+    if (expectedWave != null && (w.wave || 1) !== expectedWave) return null
+    if (expectedRunId != null && w.boundRunId != null && w.boundRunId !== expectedRunId) return null
     w.settled = true
     w.status = status
     w.endedAt = Date.now()
+    w.stopRequestedAt = null
     if (stopReason) w.stopReason = String(stopReason)
     if (error) w.lastError = String(error).slice(0, 220)
     return w
@@ -497,7 +531,7 @@ export class IsolatedWorkerRegistry {
     if (!map) return 0
     let count = 0
     for (const w of map.values()) {
-      if (w.status === 'running') count += 1
+      if (isWorkerActiveStatus(w.status)) count += 1
     }
     return count
   }
@@ -507,7 +541,7 @@ export class IsolatedWorkerRegistry {
     if (!map) return 0
     let count = 0
     for (const w of map.values()) {
-      if (w.status !== 'running') continue
+      if (!isWorkerActiveStatus(w.status)) continue
       if (batchIds && batchIds.size > 0) {
         if (batchIds.has(w.workerId)) count += 1
       } else if ((w.parentTurnSeq || 0) === (turnSeq || 0)) {
@@ -557,6 +591,8 @@ export class IsolatedWorkerRegistry {
           verifyStatus: w.verifyStatus,
           waveVerifyStatus: w.waveVerifyStatus || w.verifyStatus,
           wave: w.wave || 1,
+          instanceGen: w.instanceGen,
+          stopRequestedAt: w.stopRequestedAt || null,
           parentTurnSeq: w.parentTurnSeq || 0,
           taskId: w.taskId || null,
           waveModifiedFiles: [...(w.waveModifiedFiles || w.turnModifiedFiles)],
@@ -595,7 +631,7 @@ export class IsolatedWorkerRegistry {
     if (!map) return []
     const out = []
     for (const w of map.values()) {
-      if (w.status !== 'running') continue
+      if (!isWorkerActiveStatus(w.status)) continue
       out.push({
         workerId: w.workerId,
         name: w.name,

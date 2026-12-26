@@ -633,10 +633,14 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     assert.deepEqual(w1View.modifiedFiles, ['src/other.js'])
     assert.deepEqual(w1View.outOfBoundsFiles, ['src/other.js'])
 
-    // 5. stopWorker & resumeWorkerId (settle w-1 before resuming it)
+    // 5. stopWorker requests interruption; worker stays stopRequested until terminal confirmation arrives
     const stopRes = await remote.stopWorker('p1', 'w-2')
     assert.equal(stopRes.ok, true)
+    assert.equal(stopRes.stopRequested, true)
     assert.deepEqual(interrupted, ['w-2'])
+    assert.equal(controller.workers.getWorker('w-2').status, 'stopRequested')
+    controller.onSubagentEnd({ childId: 'w-2', stopReason: 'aborted' })
+    assert.equal(controller.workers.getWorker('w-2').status, 'stopped')
     controller.onSubagentEnd({ childId: 'w-1', stopReason: 'completed' })
 
     const res = await controller.executeHandoff({
@@ -657,10 +661,14 @@ test('v0.5.0: Isolated Workers (spawn, parallel cap, file-overlap guard, resume,
     const pTel = await remote.getTelemetry('p1')
     assert.equal(pTel.session.childSessions.length, 1)
 
-    // 7. Inline out-of-bounds edit triggers smart final review (after workers settle)
+    // 7. Inline out-of-bounds edit triggers smart final review (after wave-2 worker settles)
+    // Wave-1 receipt resolvers must not settle resumed wave-2 w-1.
     resolvers.forEach((r) => r())
     await Promise.resolve()
     await Promise.resolve()
+    assert.equal(controller.workers.getWorker('w-1').status, 'running')
+    controller.onSubagentEnd({ childId: 'w-1', stopReason: 'completed' })
+    assert.equal(controller.workers.getWorker('w-1').status, 'completed')
     await controller.executeHandoff({
       summary: 'Small inline fix',
       plan: '- Edit a.js',
