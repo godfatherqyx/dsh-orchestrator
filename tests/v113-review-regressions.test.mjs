@@ -708,3 +708,72 @@ test('P1-4b: unpriced steps withhold net savings (savedUsd/savedPct = null) and 
     assert.equal(free.hasUnpricedSteps, false)
   })
 })
+
+// ---------------------------------------------------------------------------
+// Wave 4 (P1-6): Worker batch attribution & late settlement isolation
+// ---------------------------------------------------------------------------
+
+test('P1-6: single verified worker skips unnecessary smart review; history never masks unverified worker; late settlement stays isolated', async () => {
+  await withFixture('p16-workers', async ({ cwd, store, ctrl, agent, user }) => {
+    store.updateGlobal({ contractMode: 'off', executionMode: 'isolated', finalReview: 'smart' })
+    const makeSubagents = (nextIdRef, resolvers) => ({
+      getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
+      startActivation: async () => {
+        const id = nextIdRef.current
+        return { childId: id, name: id, result: new Promise((res) => { resolvers[id] = res }) }
+      },
+      sendMessage: async () => ({ messageId: 'm1' }),
+      interruptByUser: async () => ({ accepted: true }),
+    })
+    const nextId = { current: 'w-pass-1' }
+    const resolvers = {}
+    ctrl.getSubagents = () => makeSubagents(nextId, resolvers)
+
+    // Turn 1: single worker with in-bounds edit + trusted verify passed -> NO isolated_unverified_edits
+    user('task 1', 1)
+    const h1 = await ctrl.executeHandoff({
+      mode: 'isolated', summary: 'edit a.js', plan: 'edit a.js', targetFiles: ['a.js'], verifyCommand: 'node --test a.test.cjs',
+    }, { agent, callId: 'hw1', signal: new AbortController().signal })
+    assert.equal(h1.handedOff, true)
+    const child1 = { id: 'w-pass-1', header: { parentSession: 'p16-workers', origin: 'subagent' } }
+    ctrl.onChildSessionEvent(child1, { type: 'tool/call', data: { callId: 'e1', name: 'edit', arguments: JSON.stringify({ file_path: join(cwd, 'a.js') }) } }, 'p16-workers')
+    ctrl.onChildSessionEvent(child1, { type: 'tool/call', data: { callId: 'b1', name: 'bash', arguments: JSON.stringify({ command: 'node --test a.test.cjs' }) } }, 'p16-workers')
+    ctrl.onToolPostExecute({ agent: { id: 'w-pass-1' }, callId: 'b1' }, { output: { exitCode: 0, stdout: '# pass 1\n# fail 0\n' }, isError: false })
+    ctrl.onChildSessionEvent(child1, { type: 'tool/result', data: { callId: 'b1', isError: false } }, 'p16-workers')
+    resolvers['w-pass-1']({ stopReason: 'completed' })
+    await new Promise((r) => setImmediate(r))
+    const ev1 = ctrl._evaluateSmartFinalReview(store.getEffective('p16-workers'), store.getSession('p16-workers'), ctrl.runtime.get('p16-workers'), 'p16-workers')
+    assert.equal(ev1.shouldReview, false, `verified single worker must not trigger smart review, got ${JSON.stringify(ev1)}`)
+
+    // Turn 2: earlier passed worker MUST NOT mask new unverified worker in current batch
+    user('task 2', 2)
+    nextId.current = 'w-unv-2'
+    const h2 = await ctrl.executeHandoff({
+      mode: 'isolated', summary: 'edit b.js', plan: 'edit b.js', targetFiles: ['b.js'], verifyCommand: 'node --test b.test.cjs',
+    }, { agent, callId: 'hw2', signal: new AbortController().signal })
+    assert.equal(h2.handedOff, true)
+    const child2 = { id: 'w-unv-2', header: { parentSession: 'p16-workers', origin: 'subagent' } }
+    ctrl.onChildSessionEvent(child2, { type: 'tool/call', data: { callId: 'e2', name: 'edit', arguments: JSON.stringify({ file_path: join(cwd, 'b.js') }) } }, 'p16-workers')
+    resolvers['w-unv-2']({ stopReason: 'completed' })
+    await new Promise((r) => setImmediate(r))
+    const ev2 = ctrl._evaluateSmartFinalReview(store.getEffective('p16-workers'), store.getSession('p16-workers'), ctrl.runtime.get('p16-workers'), 'p16-workers')
+    assert.equal(ev2.shouldReview, true)
+    assert.ok(ev2.reasons.includes('isolated_unverified_edits'))
+    assert.equal(ctrl.runtime.get('p16-workers').lastUnverifiedWorkerDetails[0].workerId, 'w-unv-2')
+
+    // Turn 3: late worker settling after new user message claimed (F-11) stays in lateSettledWorkers and does not corrupt new turn
+    user('task 3', 3)
+    nextId.current = 'w-late-3'
+    await ctrl.executeHandoff({
+      mode: 'isolated', summary: 'edit c.js', plan: 'edit c.js', targetFiles: ['c.js'], verifyCommand: 'node --test c.test.cjs',
+    }, { agent, callId: 'hw3', signal: new AbortController().signal })
+    user('new unrelated question', 4)
+    resolvers['w-late-3']({ stopReason: 'error' })
+    await new Promise((r) => setImmediate(r))
+    const rt4 = ctrl.runtime.get('p16-workers')
+    assert.equal(rt4.isolatedWorkerHadFailureInTurn, false, 'late worker from turn 3 must not taint turn 4')
+    assert.equal(rt4.lateSettledWorkers.length, 1)
+    assert.equal(rt4.lateSettledWorkers[0].workerId, 'w-late-3')
+    assert.equal(ctrl.getSnapshot('p16-workers').session.lateSettledWorkers.length, 1)
+  })
+})

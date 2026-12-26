@@ -254,6 +254,7 @@ export class IsolatedWorkerRegistry {
       targetFiles,
       modifiedFiles: new Set(),
       turnModifiedFiles: new Set(),
+      waveModifiedFiles: new Set(),
       fileEditCounts: new Map(),
       shellWriteCalls: 0,
       waveShellWriteCalls: 0,
@@ -261,12 +262,16 @@ export class IsolatedWorkerRegistry {
       hardCapped: false,
       hardCapReason: null,
       toolOutcomes: new Map(),
+      parentTurnSeq: Number.isSafeInteger(record.parentTurnSeq) ? record.parentTurnSeq : 0,
+      taskId: typeof record.taskId === 'string' && record.taskId ? record.taskId : null,
+      wave: 1,
       verifyCommand: verifyCmd,
       verifyCriteria,
       requiredSubcommands: verifyCmd ? extractVerifySubcommands(verifyCmd) : [],
       matchedSubcommands: [],
       verifyPendingCalls: new Map(),
       verifyStatus: verifyCmd ? 'not-observed' : (verifyCriteria ? 'criteria-only' : 'not-requested'),
+      waveVerifyStatus: verifyCmd ? 'not-observed' : (verifyCriteria ? 'criteria-only' : 'not-requested'),
       verifyNotStarted: false,
       lastError: null,
       stopReason: null,
@@ -302,11 +307,15 @@ export class IsolatedWorkerRegistry {
     w.reworkCount += 1
     w.lastError = null
     w.stopReason = null
+    w.wave = (w.wave || 1) + 1
+    if (Number.isSafeInteger(patch.parentTurnSeq)) w.parentTurnSeq = patch.parentTurnSeq
+    if (patch.taskId !== undefined) w.taskId = typeof patch.taskId === 'string' && patch.taskId ? patch.taskId : null
     w.waveSteps = 0
     w.waveToolCalls = 0
     w.waveToolErrors = 0
     w.waveShellWriteCalls = 0
     w.turnModifiedFiles.clear()
+    w.waveModifiedFiles.clear()
     w.fileEditCounts.clear()
     w.pacingNudgesSent = 0
     w.hardCapped = false
@@ -332,9 +341,12 @@ export class IsolatedWorkerRegistry {
     }
     if (w.verifyCommand) {
       w.verifyStatus = 'not-observed'
+      w.waveVerifyStatus = 'not-observed'
       w.verifyNotStarted = false
       w.matchedSubcommands = []
       w.verifyPendingCalls.clear()
+    } else {
+      w.waveVerifyStatus = w.verifyCriteria ? 'criteria-only' : 'not-requested'
     }
     return w
   }
@@ -363,16 +375,20 @@ export class IsolatedWorkerRegistry {
       const name = String(event.data?.name || '')
       const rawArgs = event.data?.arguments ?? event.data?.args
       const callId = event.data?.callId ?? event.data?.toolCallId
+      let mutatedInCall = false
       for (const fp of extractModifiedFilePaths(name, rawArgs)) {
         const norm = normalizeFilePath(fp, w.workspaceRoot)
         if (!norm) continue
+        mutatedInCall = true
         w.modifiedFiles.add(norm)
         w.turnModifiedFiles.add(norm)
+        w.waveModifiedFiles.add(norm)
         w.fileEditCounts.set(norm, (w.fileEditCounts.get(norm) || 0) + 1)
       }
       if (SHELL_TOOLS.has(name)) {
         const cmd = trimShellSpaces(extractShellCommand(rawArgs))
         if (cmd && detectMutatingShellCommand(cmd, { shell: name }).mutating) {
+          mutatedInCall = true
           w.shellWriteCalls = (w.shellWriteCalls || 0) + 1
           w.waveShellWriteCalls = (w.waveShellWriteCalls || 0) + 1
         }
@@ -382,9 +398,16 @@ export class IsolatedWorkerRegistry {
             w.verifyPendingCalls.set(callId, { subs: vm.matchedSubs, pipedDisplay: vm.pipedDisplay })
             if (w.verifyStatus !== 'unconfirmed' && w.verifyStatus !== 'passed') {
               w.verifyStatus = 'observed-pending'
+              w.waveVerifyStatus = 'observed-pending'
             }
           }
         }
+      }
+      if (mutatedInCall && w.verifyCommand && (w.verifyStatus === 'passed' || w.verifyStatus === 'observed-pending')) {
+        w.verifyStatus = 'stale'
+        w.waveVerifyStatus = 'stale'
+        w.matchedSubcommands = []
+        w.verifyPendingCalls.clear()
       }
       return w
     }
@@ -438,6 +461,7 @@ export class IsolatedWorkerRegistry {
             }
           }
         }
+        w.waveVerifyStatus = w.verifyStatus
       }
       return w
     }
@@ -504,6 +528,11 @@ export class IsolatedWorkerRegistry {
           hardCapReason: w.hardCapReason || null,
           verifyCommand: w.verifyCommand,
           verifyStatus: w.verifyStatus,
+          waveVerifyStatus: w.waveVerifyStatus || w.verifyStatus,
+          wave: w.wave || 1,
+          parentTurnSeq: w.parentTurnSeq || 0,
+          taskId: w.taskId || null,
+          waveModifiedFiles: [...(w.waveModifiedFiles || w.turnModifiedFiles)],
           lastError: w.lastError,
         }
       })

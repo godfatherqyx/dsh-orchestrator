@@ -283,6 +283,9 @@ export class OrchestratorController {
         isolatedWorkerHardCapped: false,
         isolatedWorkerShellWrites: 0,
         isolatedBatchReviewed: false,
+        isolatedWorkerBatchIds: new Set(),
+        lateSettledWorkers: [],
+        lastUnverifiedWorkerDetails: [],
         verifyNotStartedInTurn: false,
         configGen: 0,
         // Conservative verification evidence: never inferred from model prose.
@@ -394,6 +397,8 @@ export class OrchestratorController {
     rt.isolatedWorkerHardCapped = false
     rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
+    rt.isolatedWorkerBatchIds?.clear()
+    rt.lastUnverifiedWorkerDetails = []
     rt.verifyNotStartedInTurn = false
     rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
     rt.readFilesInTurn?.clear()
@@ -760,31 +765,55 @@ export class OrchestratorController {
     rt.planNudgesSentInPhase = 0
     rt.pendingPlanningNudge = null
     if (mapped.status === 'failed' || mapped.status === 'stopped') {
-      rt.isolatedWorkerHadFailureInTurn = true
+      if ((settled.parentTurnSeq || 0) === (rt.userTurnSeq || 0)) {
+        rt.isolatedWorkerHadFailureInTurn = true
+      }
     }
-    const settledTurnFiles = settled.turnModifiedFiles || settled.modifiedFiles
-    for (const fp of settledTurnFiles) {
-      rt.isolatedWorkerModifiedFiles.add(fp)
-    }
-    rt.isolatedWorkerShellWrites = (rt.isolatedWorkerShellWrites || 0) + (settled.waveShellWriteCalls || 0)
-    if (settled.verifyStatus === 'failed') {
-      rt.isolatedWorkerVerifyFailed = true
-    } else if (settled.verifyStatus === 'criteria-only') {
-      rt.isolatedWorkerCriteriaOnly = true
-    } else if (settled.verifyNotStarted || (settled.verifyCommand && (settled.verifyStatus === 'not-observed' || settled.verifyStatus === 'unknown' || settled.verifyStatus === 'observed-pending'))) {
-      rt.isolatedWorkerVerifyMissed = true
-    }
-    const wEff = evaluateExecutionEfficiency({
-      steps: settled.steps,
-      toolCalls: settled.toolCalls,
-      fileEditCounts: settled.fileEditCounts,
-      toolErrors: settled.toolErrors,
-      hardCapped: settled.hardCapped,
-    })
-    if (wEff.thrashing) rt.isolatedWorkerHadThrashing = true
-    if (settled.hardCapped) rt.isolatedWorkerHardCapped = true
-    if (settled.toolErrors > 0) {
-      rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
+    const isLateTurnSettlement = Number.isSafeInteger(settled.parentTurnSeq)
+      && settled.parentTurnSeq !== (rt.userTurnSeq || 0)
+    if (isLateTurnSettlement) {
+      if (!Array.isArray(rt.lateSettledWorkers)) rt.lateSettledWorkers = []
+      const key = `${workerId}:${settled.wave || 1}`
+      if (!rt.lateSettledWorkers.some((e) => `${e.workerId}:${e.wave || 1}` === key)) {
+        rt.lateSettledWorkers.push({
+          workerId,
+          wave: settled.wave || 1,
+          summary: settled.summary,
+          status: mapped.status,
+          verifyStatus: settled.waveVerifyStatus || settled.verifyStatus,
+          error: settled.lastError || null,
+          parentTurnSeq: settled.parentTurnSeq,
+          taskId: settled.taskId || null,
+          modifiedFiles: [...(settled.waveModifiedFiles || settled.turnModifiedFiles || settled.modifiedFiles)],
+          endedAt: settled.endedAt,
+        })
+      }
+    } else {
+      const settledTurnFiles = settled.waveModifiedFiles || settled.turnModifiedFiles || settled.modifiedFiles
+      for (const fp of settledTurnFiles) {
+        rt.isolatedWorkerModifiedFiles.add(fp)
+      }
+      rt.isolatedWorkerShellWrites = (rt.isolatedWorkerShellWrites || 0) + (settled.waveShellWriteCalls || 0)
+      const wStatus = settled.waveVerifyStatus || settled.verifyStatus
+      if (wStatus === 'failed') {
+        rt.isolatedWorkerVerifyFailed = true
+      } else if (wStatus === 'criteria-only') {
+        rt.isolatedWorkerCriteriaOnly = true
+      } else if (settled.verifyNotStarted || (settled.verifyCommand && (wStatus === 'not-observed' || wStatus === 'unknown' || wStatus === 'observed-pending' || wStatus === 'stale'))) {
+        rt.isolatedWorkerVerifyMissed = true
+      }
+      const wEff = evaluateExecutionEfficiency({
+        steps: settled.steps,
+        toolCalls: settled.toolCalls,
+        fileEditCounts: settled.fileEditCounts,
+        toolErrors: settled.toolErrors,
+        hardCapped: settled.hardCapped,
+      })
+      if (wEff.thrashing) rt.isolatedWorkerHadThrashing = true
+      if (settled.hardCapped) rt.isolatedWorkerHardCapped = true
+      if (settled.toolErrors > 0) {
+        rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
+      }
     }
     this._syncPersistedWorkers(sessionId)
     const execLabel = settled.executor || formatRoute(effective.executor)
@@ -1067,6 +1096,7 @@ export class OrchestratorController {
             lastBilledInput: billedInput,
             contextHealth,
             workers: this.workers.listForParent(sessionId),
+            lateSettledWorkers: Array.isArray(rt?.lateSettledWorkers) ? rt.lateSettledWorkers.slice() : [],
           }
         : null,
     }
@@ -2388,7 +2418,7 @@ export class OrchestratorController {
     this.store.scheduleSave()
   }
 
-  _evaluateSmartFinalReview(effective, state, rt) {
+  _evaluateSmartFinalReview(effective, state, rt, sessionId = null) {
     const mode = effective?.finalReview
     if (mode === 'off' || mode === false) return { shouldReview: false, reasons: ['final_review_off'] }
     if (mode === 'always' || mode === true) return { shouldReview: true, reasons: ['final_review_always'] }
@@ -2414,14 +2444,30 @@ export class OrchestratorController {
         fileEditCounts: rt.executorFileEditCounts,
         toolErrors: rt.toolErrorsInTurn,
       })
-      const sessionWorkers = (rt.isolatedWorkersDispatchedInTurn || 0) > 0
-        ? this.workers.listForParent(state.sessionId)
+      const sid = sessionId || state?.sessionId || ''
+      const allWorkers = ((rt.isolatedWorkersDispatchedInTurn || 0) > 0 && sid)
+        ? this.workers.listForParent(sid)
         : []
+      const batchIds = rt.isolatedWorkerBatchIds
+      const sessionWorkers = (batchIds && batchIds.size > 0)
+        ? allWorkers.filter((w) => batchIds.has(w.workerId))
+        : allWorkers.filter((w) => (w.parentTurnSeq || 0) === (rt.userTurnSeq || 0))
+      const unverifiedBatchWorkers = sessionWorkers.filter((w) => {
+        const wModCount = (w.waveModifiedFiles?.length || 0) + (w.waveShellWriteCalls || 0)
+        return wModCount > 0 && (w.waveVerifyStatus || w.verifyStatus) !== 'passed'
+      })
       const isolatedUnverifiedEdits = Boolean(
         rt.isolatedWorkersDispatchedInTurn > 0
-        && rt.isolatedWorkerModifiedFiles.size > 0
-        && !sessionWorkers.some((w) => w.verifyStatus === 'passed'),
+        && unverifiedBatchWorkers.length > 0,
       )
+      rt.lastUnverifiedWorkerDetails = isolatedUnverifiedEdits
+        ? unverifiedBatchWorkers.map((w) => ({
+            workerId: w.workerId,
+            summary: w.summary,
+            verifyStatus: w.waveVerifyStatus || w.verifyStatus,
+            targetFiles: w.targetFiles,
+          }))
+        : []
       if (rt.hadHandbackInTurn) reasons.push('had_handback')
       if (rt.toolErrorsInTurn > 0) reasons.push('tool_errors')
       if (rt.isolatedWorkerHadFailureInTurn) reasons.push('isolated_worker_failure')
@@ -2455,8 +2501,8 @@ export class OrchestratorController {
     return { shouldReview: false, reasons: ['final_review_unknown'] }
   }
 
-  _shouldRunFinalReview(effective, state, rt) {
-    return this._evaluateSmartFinalReview(effective, state, rt).shouldReview
+  _shouldRunFinalReview(effective, state, rt, sessionId = null) {
+    return this._evaluateSmartFinalReview(effective, state, rt, sessionId).shouldReview
   }
 
   _recordTurnOutcome(state, rt) {
@@ -2545,6 +2591,8 @@ export class OrchestratorController {
     rt.isolatedWorkerHardCapped = false
     rt.isolatedWorkerShellWrites = 0
     rt.isolatedBatchReviewed = false
+    rt.isolatedWorkerBatchIds?.clear()
+    rt.lastUnverifiedWorkerDetails = []
     rt.contract = null
     rt.checkDispatch = null
     rt.contractTracker = null
@@ -2588,7 +2636,7 @@ export class OrchestratorController {
     if (reviewerRoute && !useDedicatedReviewer) {
       this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer unavailable (%s), falling back to Planner', reviewerAvail.error || 'unknown')
     }
-    const reviewEval = this._evaluateSmartFinalReview(effective, state, rt)
+    const reviewEval = this._evaluateSmartFinalReview(effective, state, rt, sessionId)
     const shouldReview = reviewEval.shouldReview
 
     const enterFinalReview = (wasCompacted) => {
@@ -3665,6 +3713,8 @@ export class OrchestratorController {
             registrationAttempted = true
             const resumed = this.workers.markResumed(resumeWorkerId, {
               summary,
+              parentTurnSeq: rt.userTurnSeq || 0,
+              taskId: rt.contract?.taskId || null,
               ...(rt.workspaceRoot ? { workspaceRoot: rt.workspaceRoot } : {}),
               ...(normFiles.length > 0 ? { targetFiles: normFiles } : {}),
               ...(normVerify ? { verifyCommand: normVerify } : {}),
@@ -3695,6 +3745,7 @@ export class OrchestratorController {
             rt.turnOutcomeRecorded = false
             rt.isolatedWorkersDispatchedInTurn += 1
             rt.isolatedBatchReviewed = false
+            rt.isolatedWorkerBatchIds?.add(resumeWorkerId)
             if (normReview === 'required') rt.isolatedWorkerReviewRequired = true
             if (targets) rt.isolatedWorkerTargetFiles = targets
           } catch {
@@ -3796,6 +3847,8 @@ export class OrchestratorController {
           targetFiles: normFiles,
           verifyCommand: normVerify,
           verifyCriteria,
+          parentTurnSeq: rt.userTurnSeq || 0,
+          taskId: rt.contract?.taskId || null,
         })
         this._syncPersistedWorkers(sessionId)
         if (receipt?.result && typeof receipt.result.then === 'function') {
@@ -3828,6 +3881,7 @@ export class OrchestratorController {
         rt.turnOutcomeRecorded = false
         rt.isolatedWorkersDispatchedInTurn += 1
         rt.isolatedBatchReviewed = false
+        rt.isolatedWorkerBatchIds?.add(workerId)
         if (normReview === 'required') rt.isolatedWorkerReviewRequired = true
         if (normFiles.length > 0) {
           rt.isolatedWorkerTargetFiles = [...new Set([...(rt.isolatedWorkerTargetFiles || []), ...normFiles])]
