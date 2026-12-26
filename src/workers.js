@@ -1,5 +1,11 @@
 import { posix } from 'node:path'
-import { detectMutatingShellCommand, extractShellCommand, extractVerifySubcommands, matchVerifyCommand, MUTATING_TOOLS, SHELL_TOOLS, trimShellSpaces } from './protocol.js'
+import {
+  createVerifyState,
+  invalidateVerifyOnWrite,
+  matchVerifyCallWithCwd,
+  resolveVerifyPendingResult,
+} from './verify-tracker.js'
+import { detectMutatingShellCommand, extractShellCommand, MUTATING_TOOLS, SHELL_TOOLS, trimShellSpaces } from './protocol.js'
 
 const MAX_FINISHED_WORKERS = 20
 
@@ -234,6 +240,7 @@ export class IsolatedWorkerRegistry {
     const targetFiles = Array.isArray(record.targetFiles) ? record.targetFiles.map((f) => normalizeFilePath(f, workspaceRoot)).filter(Boolean) : []
     const verifyCmd = typeof record.verifyCommand === 'string' ? trimShellSpaces(record.verifyCommand) : ''
     const verifyCriteria = typeof record.verifyCriteria === 'string' ? record.verifyCriteria.trim() : ''
+    const verifyState = createVerifyState(verifyCmd, verifyCriteria)
     const entry = {
       workerId: record.workerId,
       name: record.name || record.workerId,
@@ -265,13 +272,15 @@ export class IsolatedWorkerRegistry {
       parentTurnSeq: Number.isSafeInteger(record.parentTurnSeq) ? record.parentTurnSeq : 0,
       taskId: typeof record.taskId === 'string' && record.taskId ? record.taskId : null,
       wave: 1,
-      verifyCommand: verifyCmd,
-      verifyCriteria,
-      requiredSubcommands: verifyCmd ? extractVerifySubcommands(verifyCmd) : [],
-      matchedSubcommands: [],
+      verifyCommand: verifyState.verifyCommand,
+      verifyCriteria: verifyState.verifyCriteria,
+      requiredSubcommands: verifyState.requiredSubcommands,
+      requiredSpecs: verifyState.requiredSpecs,
+      matchedSubcommands: verifyState.matchedSubcommands,
+      verifyWorkRev: verifyState.workRev,
       verifyPendingCalls: new Map(),
-      verifyStatus: verifyCmd ? 'not-observed' : (verifyCriteria ? 'criteria-only' : 'not-requested'),
-      waveVerifyStatus: verifyCmd ? 'not-observed' : (verifyCriteria ? 'criteria-only' : 'not-requested'),
+      verifyStatus: verifyState.status,
+      waveVerifyStatus: verifyState.status,
       verifyNotStarted: false,
       lastError: null,
       stopReason: null,
@@ -330,9 +339,11 @@ export class IsolatedWorkerRegistry {
     if (typeof patch.verifyCommand === 'string') {
       const nextVerify = trimShellSpaces(patch.verifyCommand)
       if (nextVerify) {
-        w.verifyCommand = nextVerify
+        const vs = createVerifyState(nextVerify, '')
+        w.verifyCommand = vs.verifyCommand
         w.verifyCriteria = ''
-        w.requiredSubcommands = extractVerifySubcommands(nextVerify)
+        w.requiredSubcommands = vs.requiredSubcommands
+        w.requiredSpecs = vs.requiredSpecs
       }
     }
     if (typeof patch.verifyCriteria === 'string' && patch.verifyCriteria.trim()) {
@@ -344,6 +355,7 @@ export class IsolatedWorkerRegistry {
       w.waveVerifyStatus = 'not-observed'
       w.verifyNotStarted = false
       w.matchedSubcommands = []
+      w.verifyWorkRev = 0
       w.verifyPendingCalls.clear()
     } else {
       w.waveVerifyStatus = w.verifyCriteria ? 'criteria-only' : 'not-requested'
@@ -392,10 +404,23 @@ export class IsolatedWorkerRegistry {
           w.shellWriteCalls = (w.shellWriteCalls || 0) + 1
           w.waveShellWriteCalls = (w.waveShellWriteCalls || 0) + 1
         }
-        if (callId && w.verifyCommand && cmd) {
-          const vm = matchVerifyCommand(cmd, w.verifyCommand, w.requiredSubcommands)
+        if (callId && w.verifyCommand && cmd && !mutatedInCall) {
+          const vm = matchVerifyCallWithCwd({
+            executedCmd: cmd,
+            rawArgs,
+            verifyCommand: w.verifyCommand,
+            requiredSubcommands: w.requiredSubcommands,
+            requiredSpecs: w.requiredSpecs,
+            workspaceRoot: w.workspaceRoot,
+          })
           if (vm.matched) {
-            w.verifyPendingCalls.set(callId, { subs: vm.matchedSubs, pipedDisplay: vm.pipedDisplay })
+            w.verifyPendingCalls.set(callId, {
+              subs: vm.matchedSubs,
+              pipedDisplay: vm.pipedDisplay,
+              startedAtRev: w.verifyWorkRev || 0,
+              expectedCallDir: vm.expectedCallDir,
+              explicitCallWorkdir: vm.explicitCallWorkdir,
+            })
             if (w.verifyStatus !== 'unconfirmed' && w.verifyStatus !== 'passed') {
               w.verifyStatus = 'observed-pending'
               w.waveVerifyStatus = 'observed-pending'
@@ -403,11 +428,18 @@ export class IsolatedWorkerRegistry {
           }
         }
       }
-      if (mutatedInCall && w.verifyCommand && (w.verifyStatus === 'passed' || w.verifyStatus === 'observed-pending')) {
-        w.verifyStatus = 'stale'
-        w.waveVerifyStatus = 'stale'
-        w.matchedSubcommands = []
-        w.verifyPendingCalls.clear()
+      if (mutatedInCall) {
+        const vs = {
+          verifyCommand: w.verifyCommand,
+          matchedSubcommands: w.matchedSubcommands,
+          workRev: w.verifyWorkRev || 0,
+          status: w.verifyStatus,
+        }
+        invalidateVerifyOnWrite(vs, w.verifyPendingCalls)
+        w.verifyWorkRev = vs.workRev
+        w.matchedSubcommands = vs.matchedSubcommands
+        w.verifyStatus = vs.status
+        w.waveVerifyStatus = vs.status
       }
       return w
     }
@@ -425,42 +457,22 @@ export class IsolatedWorkerRegistry {
       }
       if (callId && w.verifyPendingCalls.has(callId)) {
         const pending = w.verifyPendingCalls.get(callId)
-        const subs = Array.isArray(pending) ? pending : (pending?.subs || [])
-        const pipedDisplay = Boolean(!Array.isArray(pending) && pending?.pipedDisplay)
         w.verifyPendingCalls.delete(callId)
-        if (notStarted) {
-          w.verifyNotStarted = true
-          if (w.verifyPendingCalls.size === 0 && w.matchedSubcommands.length === 0) {
-            w.verifyStatus = 'not-observed'
-          }
-        } else if (outcomeUnknown) {
-          if (w.requiredSubcommands.length > 1) {
-            const revoked = new Set(subs)
-            w.matchedSubcommands = w.matchedSubcommands.filter((s) => !revoked.has(s))
-          }
-          w.verifyStatus = 'unconfirmed'
-        } else if (isErr) {
-          w.verifyStatus = 'failed'
-          const failedSet = new Set(subs)
-          w.matchedSubcommands = w.matchedSubcommands.filter((s) => !failedSet.has(s))
-        } else {
-          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null && !structured.emptyTestSuite && !structured.allTestsSkipped && !structured.truncated
-          if (!cleanExitZero) {
-            const unconfirmedSet = new Set(subs)
-            w.matchedSubcommands = w.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
-            w.verifyStatus = 'unconfirmed'
-          } else {
-            for (const s of subs) {
-              if (!w.matchedSubcommands.includes(s)) w.matchedSubcommands.push(s)
-            }
-            const allCovered = w.requiredSubcommands.length === 0 || w.requiredSubcommands.every((r) => w.matchedSubcommands.includes(r))
-            if (allCovered) {
-              w.verifyStatus = 'passed'
-            } else if (w.verifyPendingCalls.size === 0) {
-              w.verifyStatus = 'not-observed'
-            }
-          }
-        }
+        const resolved = resolveVerifyPendingResult({
+          pending,
+          currentWorkRev: w.verifyWorkRev || 0,
+          notStarted,
+          outcomeUnknown,
+          isErr,
+          structured,
+          workspaceRoot: w.workspaceRoot,
+          matchedSubcommands: w.matchedSubcommands,
+          requiredSubcommands: w.requiredSubcommands,
+          pendingCountAfterDelete: w.verifyPendingCalls.size,
+        })
+        if (resolved.notStarted) w.verifyNotStarted = true
+        w.matchedSubcommands = resolved.matchedSubcommands
+        if (resolved.status) w.verifyStatus = resolved.status
         w.waveVerifyStatus = w.verifyStatus
       }
       return w
@@ -486,6 +498,21 @@ export class IsolatedWorkerRegistry {
     let count = 0
     for (const w of map.values()) {
       if (w.status === 'running') count += 1
+    }
+    return count
+  }
+
+  countRunningForTurn(parentSessionId, turnSeq, batchIds = null) {
+    const map = this.byParent.get(parentSessionId)
+    if (!map) return 0
+    let count = 0
+    for (const w of map.values()) {
+      if (w.status !== 'running') continue
+      if (batchIds && batchIds.size > 0) {
+        if (batchIds.has(w.workerId)) count += 1
+      } else if ((w.parentTurnSeq || 0) === (turnSeq || 0)) {
+        count += 1
+      }
     }
     return count
   }

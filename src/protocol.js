@@ -306,21 +306,69 @@ function normalizeVerifySegmentWords(segment) {
   return words.filter((w) => !isUnquotedFdRedirectToken(w))
 }
 
+/**
+ * Split a command on top-level `&&` into directory-aware subcommand specs,
+ * tracking simple `cd <dir>` segments relative to `.`.
+ * Marks `ambiguousDir: true` if a `cd` target uses shell expansion or `cd -`.
+ */
+export function extractVerifySubcommandSpecs(command) {
+  if (typeof command !== 'string' || !trimShellSpaces(command)) return []
+  const seen = new Set()
+  const out = []
+  let currentRelDir = '.'
+  let ambiguousDir = false
+  for (const p of splitTopLevelAnd(command)) {
+    const words = normalizeVerifySegmentWords(p)
+    if (!words) return []
+    if (words.length === 0) continue
+    if (words[0] === 'cd') {
+      if (words.length !== 2) {
+        ambiguousDir = true
+        continue
+      }
+      const rawDir = String(words[1] || '').trim()
+      if (!rawDir || rawDir === '-' || /[`$~]/.test(rawDir) || rawDir.includes('\n') || rawDir.includes('\r')) {
+        ambiguousDir = true
+        continue
+      }
+      if (rawDir.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(rawDir)) {
+        currentRelDir = rawDir.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+      } else {
+        const parts = (currentRelDir === '.' ? [] : currentRelDir.split('/').filter(Boolean))
+        for (const seg of rawDir.replace(/\\/g, '/').split('/')) {
+          if (!seg || seg === '.') continue
+          if (seg === '..') {
+            if (parts.length > 0 && parts[parts.length - 1] !== '..') parts.pop()
+            else parts.push('..')
+          } else {
+            parts.push(seg)
+          }
+        }
+        currentRelDir = parts.length > 0 ? parts.join('/') : '.'
+      }
+      continue
+    }
+    if (isBenignEchoSegmentWords(words)) continue
+    const norm = words.join(' ')
+    const relDir = ambiguousDir ? null : currentRelDir
+    const key = `${relDir ?? '?'}::${norm}`
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push({ sub: norm, relDir, ambiguousDir })
+    }
+  }
+  return out
+}
+
 /** Split a command on top-level `&&` into normalized subcommands (dropping `cd` and benign `echo` markers). */
 export function extractVerifySubcommands(command) {
   if (typeof command !== 'string' || !trimShellSpaces(command)) return []
   const seen = new Set()
   const out = []
-  for (const p of splitTopLevelAnd(command)) {
-    const words = normalizeVerifySegmentWords(p)
-    if (!words) return []
-    if (words.length === 0) continue
-    if (words[0] === 'cd') continue
-    if (isBenignEchoSegmentWords(words)) continue
-    const norm = words.join(' ')
-    if (!seen.has(norm)) {
-      seen.add(norm)
-      out.push(norm)
+  for (const spec of extractVerifySubcommandSpecs(command)) {
+    if (!seen.has(spec.sub)) {
+      seen.add(spec.sub)
+      out.push(spec.sub)
     }
   }
   return out
@@ -1667,11 +1715,21 @@ export function buildReviewNotice(kind, info = {}) {
   const safePlanSummary = info.planSummary ? sanitizeUntrustedSnippet(info.planSummary, 220) : ''
   const safeDetail = info.detail ? sanitizeUntrustedSnippet(info.detail, 400) : ''
   const verification = info.verification
-  const verificationLine = verification && verification.command
-    ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
-    : (verification && verification.status === 'criteria-only'
-      ? '\nVerify command evidence: criteria-only (no executable shell command ran; independently verify acceptance criteria on actual artifacts).'
-      : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : ''))
+  const workerVerifications = Array.isArray(info.workerVerifications) ? info.workerVerifications : []
+  const workerVerifyLine = workerVerifications.length > 0 && !(verification && verification.command)
+    ? `\nWorker verification results: ${workerVerifications.map((w) => {
+        const label = w.name || String(w.workerId || '').slice(0, 12) || 'worker'
+        const status = w.verifyStatus || 'not-requested'
+        const cmdPart = w.verifyCommand ? ` (${sanitizeUntrustedSnippet(w.verifyCommand, 120)})` : ''
+        return `${label}: ${status}${cmdPart}`
+      }).join('; ')}.`
+    : ''
+  const verificationLine = workerVerifyLine
+    || (verification && verification.command
+      ? `\nVerify command evidence: ${verification.status}. Treat only an explicit trusted pass result as success; absence of an error is not proof of success.`
+      : (verification && verification.status === 'criteria-only'
+        ? '\nVerify command evidence: criteria-only (no executable shell command ran; independently verify acceptance criteria on actual artifacts).'
+        : (verification && verification.status === 'not-requested' ? '\nVerify command evidence: not requested.' : '')))
   const eff = info.efficiency
   const auditLine = eff && eff.steps > 0
     ? `\nExecution audit: ${eff.steps} step(s), ${eff.avgToolsPerStep} tools/step${eff.hottestFile && eff.hottestFile.edits >= 5 ? `, hottest file ${eff.hottestFile.path} (${eff.hottestFile.edits}× edits)` : ''}${eff.thrashing ? ` — THRASHING WARNING: ${eff.signals.join('; ')}` : ''}.`
@@ -1773,6 +1831,20 @@ export function buildReviewNotice(kind, info = {}) {
     }
     const snapText = snapLines.length > 0 ? `\n${snapLines.join('\n')}` : ''
     text = `[orchestrator: phase -> planning] [plan review] New user input arrived during Execution. Re-evaluate and either answer directly or ${dispatchHint} with a concise updated plan.${snapText}`
+  } else if (kind === 'error_task_switch') {
+    summary = 'Previous task paused after upstream error; new user request'
+    const snap = info.interruptSnapshot && typeof info.interruptSnapshot === 'object' ? info.interruptSnapshot : null
+    const snapLines = []
+    if (snap?.contract) {
+      snapLines.push(`Paused contract: taskId=${snap.contract.taskId} contractRev=${snap.contract.contractRev} workRev=${snap.contract.workRev} owner=${snap.contract.owner}`)
+    }
+    if (Array.isArray(snap?.modifiedFiles) && snap.modifiedFiles.length > 0) {
+      snapLines.push(`Previous modified files (${snap.modifiedFiles.length}): ${snap.modifiedFiles.slice(0, 12).join(', ')}`)
+    }
+    if (snap?.pendingActionId) snapLines.push(`Previous pending action: ${snap.pendingActionId}`)
+    if (snap?.newUserInput) snapLines.push(`New user request: <<<${sanitizeUntrustedSnippet(snap.newUserInput, 220)}>>>`)
+    const snapText = snapLines.length > 0 ? `\n${snapLines.join('\n')}` : ''
+    text = `[orchestrator: phase -> planning] [plan review] [orchestrator: previous task paused after upstream error — new user request] The previous task was paused after an upstream model error without replaying any writes. Do NOT inherit or settle the previous task's plan/evidence. Handle the new user request cleanly (answer directly or ${dispatchHint} with a fresh plan).${snapText}`
   } else {
     summary = 'Returned to Planner for review'
     text = `[orchestrator: phase -> planning] [plan review] Control returned to Planner (${safeDetail || 'manual handback'}). Review progress and decide the next step.`

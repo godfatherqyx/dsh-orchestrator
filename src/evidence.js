@@ -42,19 +42,31 @@ function canonicalizePath(p, base = '') {
  */
 export function analyzeTestRunnerOutput(rawText) {
   const text = String(rawText || '')
-  if (!text) return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null }
+  if (!text) return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null, totalTodo: null }
   let sawSummary = false
   let sawEmptyMarker = false
+  let totalTests = null
   let totalPassed = 0
   let totalSkipped = 0
+  let totalTodo = 0
+  let totalFailed = 0
 
-  // Node.js test runner summary (`# tests N` / `# pass N` / `# skipped N`, or spec reporter `ℹ pass N` / `ℹ skipped N`)
+  // Node.js test runner summary (`# tests N` / `# pass N` / `# skipped N` / `# todo N`, or spec reporter `ℹ ...`)
+  const nodeTestsMatches = [...text.matchAll(/^[#ℹ]\s+tests\s+(\d+)\s*$/gm)]
   const nodePassMatches = [...text.matchAll(/^[#ℹ]\s+pass\s+(\d+)\s*$/gm)]
   const nodeSkipMatches = [...text.matchAll(/^[#ℹ]\s+skipped\s+(\d+)\s*$/gm)]
-  if (nodePassMatches.length > 0 || nodeSkipMatches.length > 0) {
+  const nodeTodoMatches = [...text.matchAll(/^[#ℹ]\s+todo\s+(\d+)\s*$/gm)]
+  const nodeFailMatches = [...text.matchAll(/^[#ℹ]\s+fail\s+(\d+)\s*$/gm)]
+  if (nodeTestsMatches.length > 0 || nodePassMatches.length > 0 || nodeSkipMatches.length > 0 || nodeTodoMatches.length > 0) {
     sawSummary = true
+    if (nodeTestsMatches.length > 0) {
+      totalTests = nodeTestsMatches.reduce((sum, m) => sum + Number(m[1]), 0)
+    }
     for (const m of nodePassMatches) totalPassed += Number(m[1])
     for (const m of nodeSkipMatches) totalSkipped += Number(m[1])
+    for (const m of nodeTodoMatches) totalTodo += Number(m[1])
+    for (const m of nodeFailMatches) totalFailed += Number(m[1])
+    if (totalTests === 0) sawEmptyMarker = true
   }
 
   // Cargo test runner (aggregate ALL `test result:` blocks so empty doc-tests do not negate passing unit tests)
@@ -63,22 +75,27 @@ export function analyzeTestRunnerOutput(rawText) {
     sawSummary = true
     for (const m of cargoMatches) {
       totalPassed += Number(m[1])
+      totalFailed += Number(m[2])
       totalSkipped += Number(m[3])
     }
-    if (totalPassed === 0 && totalSkipped === 0) sawEmptyMarker = true
+    if (totalPassed === 0 && totalSkipped === 0 && totalFailed === 0) sawEmptyMarker = true
   }
 
-  // Jest summary (`Tests: [X skipped,] [Y passed,] Z total`)
+  // Jest summary (`Tests: [X skipped,] [Y todo,] [Z passed,] N total`)
   const jestMatches = [...text.matchAll(/^\s*Tests:\s*(.+)$/gm)]
   for (const m of jestMatches) {
     const line = m[1]
     sawSummary = true
     const p = /(\d+)\s+passed\b/i.exec(line)
     const sk = /(\d+)\s+skipped\b/i.exec(line)
+    const td = /(\d+)\s+todo\b/i.exec(line)
+    const fl = /(\d+)\s+failed\b/i.exec(line)
     const tot = /(\d+)\s+total\b/i.exec(line)
     if (p) totalPassed += Number(p[1])
     if (sk) totalSkipped += Number(sk[1])
-    if (!p && !sk && tot && Number(tot[1]) === 0) sawEmptyMarker = true
+    if (td) totalTodo += Number(td[1])
+    if (fl) totalFailed += Number(fl[1])
+    if (!p && !sk && !td && !fl && tot && Number(tot[1]) === 0) sawEmptyMarker = true
   }
 
   // Mocha summary (`N passing` / `M pending`)
@@ -116,18 +133,25 @@ export function analyzeTestRunnerOutput(rawText) {
   }
 
   if (sawSummary) {
-    if (totalPassed === 0 && totalSkipped > 0) {
-      return { emptyTestSuite: false, allTestsSkipped: true, totalPassed, totalSkipped }
+    if (totalPassed === 0 && totalFailed === 0 && (totalSkipped > 0 || totalTodo > 0)) {
+      return {
+        emptyTestSuite: false,
+        allTestsSkipped: true,
+        allTestsTodo: totalSkipped === 0 && totalTodo > 0,
+        totalPassed,
+        totalSkipped,
+        totalTodo,
+      }
     }
-    if (totalPassed === 0 && totalSkipped === 0 && sawEmptyMarker) {
-      return { emptyTestSuite: true, allTestsSkipped: false, totalPassed, totalSkipped }
+    if (totalPassed === 0 && totalFailed === 0 && totalSkipped === 0 && totalTodo === 0 && (sawEmptyMarker || totalTests === 0)) {
+      return { emptyTestSuite: true, allTestsSkipped: false, totalPassed: 0, totalSkipped: 0, totalTodo: 0 }
     }
-    return { emptyTestSuite: false, allTestsSkipped: false, totalPassed, totalSkipped }
+    return { emptyTestSuite: false, allTestsSkipped: false, totalPassed, totalSkipped, totalTodo }
   }
   if (sawEmptyMarker) {
-    return { emptyTestSuite: true, allTestsSkipped: false, totalPassed: 0, totalSkipped: 0 }
+    return { emptyTestSuite: true, allTestsSkipped: false, totalPassed: 0, totalSkipped: 0, totalTodo: 0 }
   }
-  return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null }
+  return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null, totalTodo: null }
 }
 
 /**
@@ -136,17 +160,39 @@ export function analyzeTestRunnerOutput(rawText) {
  */
 export function buildEvidenceScopeNote(contract, tracker) {
   if (!contract || !tracker) return ''
-  const totalItems = tracker.items?.size || (Array.isArray(contract.items) ? contract.items.length : 0)
+  const contractItems = Array.isArray(contract.items) ? contract.items : []
+  const totalItems = tracker.items?.size || contractItems.length
   if (totalItems === 0) return ''
   const checks = [...(tracker.checks?.values?.() || [])]
+  const totalChecks = checks.length
   const passedChecks = checks.filter((c) => c.status === EVIDENCE_STATUS.PASSED)
+  const passedCount = passedChecks.length
   const reg = tracker.regression || null
-  const itemPart = totalItems === 1
-    ? `1 declared item`
-    : `${totalItems} declared items`
-  const checkPart = passedChecks.length === 1
-    ? `${itemPart} share 1 passed check`
-    : `${itemPart} across ${passedChecks.length}/${checks.length} passed check(s)`
+  const itemPart = totalItems === 1 ? '1 declared item' : `${totalItems} declared items`
+
+  // Detect true sharing from actual item->check references, never from passedCount === 1 alone.
+  const referencedCheckIds = new Set()
+  let allShareSinglePassedCheck = false
+  if (totalItems > 1 && totalChecks === 1 && passedCount === 1) {
+    const onlyId = passedChecks[0]?.id
+    allShareSinglePassedCheck = contractItems.length === 0 || contractItems.every((it) => {
+      const refs = Array.isArray(it?.checks) ? it.checks : []
+      return refs.length === 1 && refs[0] === onlyId
+    })
+  }
+  for (const it of contractItems) {
+    for (const cid of (Array.isArray(it?.checks) ? it.checks : [])) referencedCheckIds.add(cid)
+  }
+
+  let checkPart
+  if (totalItems === 1 && totalChecks === 1 && passedCount === 1) {
+    checkPart = '1 declared item verified by 1 passed check'
+  } else if (allShareSinglePassedCheck) {
+    checkPart = `${itemPart} share 1 passed check`
+  } else {
+    const missing = Math.max(0, totalChecks - passedCount)
+    checkPart = `${itemPart} across ${totalChecks} check(s) (${passedCount} passed${missing > 0 ? `, ${missing} pending/missing` : ''})`
+  }
   const regPart = !reg
     ? 'no repo-wide regression configured'
     : (reg.status === EVIDENCE_STATUS.PASSED ? 'repo-wide regression passed' : `repo-wide regression ${reg.status || 'missing'}`)
@@ -284,7 +330,11 @@ export function assessCheckOutputHealth(result) {
   const outStdout = typeof out.stdout === 'string' ? out.stdout : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
   const outStderr = typeof out.stderr === 'string' ? out.stderr : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
   const text = `${outStdout}\n${outStderr}\n${String(result?.stdout || result?.message?.content?.[0]?.text || '')}`
-  const runnerStats = analyzeTestRunnerOutput(text)
+  // Prefer precomputed full-output runnerStats from onToolPostExecute so log preview
+  // clipping (2,048 chars) never hides later multi-suite summaries (e.g. Cargo).
+  const runnerStats = (out.runnerStats && typeof out.runnerStats === 'object')
+    ? out.runnerStats
+    : analyzeTestRunnerOutput(text)
   if (runnerStats.emptyTestSuite) {
     return { trusted: false, envBlocked: false, execCategory: 'empty_test_suite', exitCode: null, reason: 'empty_test_suite' }
   }

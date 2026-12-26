@@ -4,7 +4,23 @@ import { dirname, join, resolve } from 'node:path'
 import { ArtifactIsolationManager, detectRequestedArtifacts } from './artifact-isolation.js'
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { CONTRACT_TOOL } from './contract.js'
-import { ContractRuntime, createContractRuntimeFields, resetContractRuntimeFields } from './contract-runtime.js'
+import { ContractRuntime } from './contract-runtime.js'
+import {
+  createSessionRuntime,
+  resetPhaseRuntimeFields,
+  stopOrdinaryTurnOnGuardViolation,
+  syncOrdinaryPhaseTools,
+} from './phase-runtime.js'
+import {
+  evaluateSmartFinalReview,
+  recordTurnOutcome,
+} from './smart-review.js'
+import {
+  createVerifyState,
+  invalidateVerifyOnWrite,
+  matchVerifyCallWithCwd,
+  resolveVerifyPendingResult,
+} from './verify-tracker.js'
 import { analyzeTestRunnerOutput, buildEvidenceScopeNote, EVIDENCE_STATUS } from './evidence.js'
 import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
@@ -212,98 +228,7 @@ export class OrchestratorController {
   _runtimeFor(sessionId) {
     let rt = this.runtime.get(sessionId)
     if (!rt) {
-      rt = {
-        pendingReview: null,
-        activeReviewKind: null,
-        scheduledReviewAfterStep: null,
-        currentTurn: 0,
-        turnGuardStop: null,
-        turnDispatchAbort: new AbortController(),
-        planningStepsInPhase: 0,
-        planNudgesSentInPhase: 0,
-        pendingPlanningNudge: null,
-        askQuestionCallId: null,
-        compressCallId: null,
-        pendingPhaseAnchor: false,
-        executorStepsInTurn: 0,
-        executorWriteCallsInTurn: 0,
-        executorToolCallsInTurn: 0,
-        executorFileEditCounts: new Map(),
-        inlineThrashNudgeSent: false,
-        scheduledReviewKind: null,
-        scheduledReviewEfficiency: null,
-        plannerSelfExecuting: false,
-        plannerSelfSteps: 0,
-        plannerSelfModifiedFiles: new Set(),
-        plannerSelfScopeWarned: false,
-        handoffReviewHint: 'auto',
-        hadHandbackInTurn: false,
-        toolErrorsInTurn: 0,
-        consecutiveToolErrors: 0,
-        lastToolErrorSnippet: '',
-        hadAutoFailoverInTurn: false,
-        hadReviewReworkInTurn: false,
-        hadExecutedInTurn: false,
-        turnOutcomeRecorded: false,
-        executedSelfInTurn: false,
-        hadContractInTurn: false,
-        hadContractLocalFixInTurn: false,
-        contractOutcomeInTurn: null,
-        lastBilledInput: 0,
-        lastPlannerStepTs: 0,
-        lastPlannerRouteKey: '',
-        workspaceRoot: '',
-        compactedBeforeReturn: false,
-        compactedBeforeFinalReview: false,
-        compactedForCliffInTurn: false,
-        pendingIdleCompact: null,
-        compactingNow: false,
-        reviewRoundsInTurn: 0,
-        directStepsInTurn: 0,
-        directToolErrorsInTurn: 0,
-        directCallSignatures: new Map(),
-        directFailedSignatureCounts: new Map(),
-        verifyPendingCalls: new Map(),
-        lastExecutorError: null,
-        usedFallbackInTurn: false,
-        activeExecutorRoute: null,
-        awaitingExecutorResume: false,
-        targetFiles: [],
-        modifiedFiles: new Set(),
-        toolOutcomes: new Map(),
-        isolatedWorkersDispatchedInTurn: 0,
-        isolatedWorkerHadFailureInTurn: false,
-        isolatedWorkerReviewRequired: false,
-        isolatedWorkerModifiedFiles: new Set(),
-        isolatedWorkerTargetFiles: [],
-        isolatedWorkerVerifyFailed: false,
-        isolatedWorkerVerifyMissed: false,
-        isolatedWorkerCriteriaOnly: false,
-        isolatedWorkerHadThrashing: false,
-        isolatedWorkerHardCapped: false,
-        isolatedWorkerShellWrites: 0,
-        isolatedBatchReviewed: false,
-        isolatedWorkerBatchIds: new Set(),
-        lateSettledWorkers: [],
-        lastUnverifiedWorkerDetails: [],
-        verifyNotStartedInTurn: false,
-        configGen: 0,
-        // Conservative verification evidence: never inferred from model prose.
-        verifyEvidence: { status: 'not-requested', command: null, callId: null, detail: null },
-        readFilesInTurn: new Set(),
-        partialReadFilesInTurn: new Set(),
-        pendingReadsInTurn: new Map(),
-        inspectedDirsInTurn: new Set(),
-        lastOwnerDecision: null,
-        lastUserText: '',
-        // Session-local, survives phase resets. Only a new user task or a
-        // durably confirmed replacement plan can end a planning refusal.
-        checkPlanGate: null,
-        ...createContractRuntimeFields(),
-        // Monotonic per-session user-turn counter. An approval obtained before a
-        // new user turn must not be applied afterwards.
-        userTurnSeq: 0,
-      }
+      rt = createSessionRuntime()
       this.runtime.set(sessionId, rt)
     }
     return rt
@@ -340,74 +265,7 @@ export class OrchestratorController {
   }
 
   _resetPhaseRuntime(rt) {
-    this._deliveries.delete(rt)
-    rt.pendingReview = null
-    rt.activeReviewKind = null
-    rt.scheduledReviewAfterStep = null
-    rt.planningStepsInPhase = 0
-    rt.planNudgesSentInPhase = 0
-    rt.pendingPlanningNudge = null
-    rt.askQuestionCallId = null
-    rt.compressCallId = null
-    rt.pendingPhaseAnchor = false
-    rt.executorStepsInTurn = 0
-    rt.executorWriteCallsInTurn = 0
-    rt.executorToolCallsInTurn = 0
-    rt.executorFileEditCounts.clear()
-    rt.inlineThrashNudgeSent = false
-    rt.scheduledReviewKind = null
-    rt.scheduledReviewEfficiency = null
-    rt.plannerSelfExecuting = false
-    rt.plannerSelfSteps = 0
-    rt.plannerSelfModifiedFiles.clear()
-    rt.plannerSelfScopeWarned = false
-    this._plannerSelfEpoch.set(rt, Symbol())
-    rt.handoffReviewHint = 'auto'
-    rt.hadHandbackInTurn = false
-    rt.toolErrorsInTurn = 0
-    rt.hadAutoFailoverInTurn = false
-    rt.hadReviewReworkInTurn = false
-    rt.hadExecutedInTurn = false
-    rt.turnOutcomeRecorded = false
-    rt.executedSelfInTurn = false
-    rt.hadContractInTurn = false
-    rt.hadContractLocalFixInTurn = false
-    rt.contractOutcomeInTurn = null
-    rt.compactedBeforeReturn = false
-    rt.compactedBeforeFinalReview = false
-    rt.pendingIdleCompact = null
-    rt.reviewRoundsInTurn = 0
-    rt.lastExecutorError = null
-    rt.usedFallbackInTurn = false
-    rt.activeExecutorRoute = null
-    rt.awaitingExecutorResume = false
-    rt.targetFiles = []
-    rt.modifiedFiles.clear()
-    rt.verifyPendingCalls.clear()
-    rt.toolOutcomes.clear()
-    rt.isolatedWorkersDispatchedInTurn = 0
-    rt.isolatedWorkerHadFailureInTurn = false
-    rt.isolatedWorkerReviewRequired = false
-    rt.isolatedWorkerModifiedFiles.clear()
-    rt.isolatedWorkerTargetFiles = []
-    rt.isolatedWorkerVerifyFailed = false
-    rt.isolatedWorkerVerifyMissed = false
-    rt.isolatedWorkerCriteriaOnly = false
-    rt.isolatedWorkerHadThrashing = false
-    rt.isolatedWorkerHardCapped = false
-    rt.isolatedWorkerShellWrites = 0
-    rt.isolatedBatchReviewed = false
-    rt.isolatedWorkerBatchIds?.clear()
-    rt.lastUnverifiedWorkerDetails = []
-    rt.verifyNotStartedInTurn = false
-    rt.verifyEvidence = { status: 'not-requested', command: null, callId: null, detail: null }
-    rt.readFilesInTurn?.clear()
-    rt.partialReadFilesInTurn?.clear()
-    rt.pendingReadsInTurn?.clear()
-    rt.inspectedDirsInTurn?.clear()
-    rt.lastOwnerDecision = null
-    resetContractRuntimeFields(rt)
-    this._resetDirectRuntime(rt)
+    resetPhaseRuntimeFields(rt, this._plannerSelfEpoch, this._deliveries, (r) => this._resetDirectRuntime(r))
   }
 
   async stopAllWorkers(sessionId) {
@@ -504,102 +362,12 @@ export class OrchestratorController {
     }
   }
 
-  triggerOrdinaryTurnGuardStop(agent, { toolName = '', reason = '' } = {}) {
-    if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return
-    const sessionId = agent.id
-    const rt = this._runtimeFor(sessionId)
-    if (rt.turnGuardStop) return
-    const safeTool = String(toolName || '').trim()
-    const safeReason = String(reason || 'ORCHESTRATOR_GUARD_VIOLATION').slice(0, 200)
-    rt.turnGuardStop = {
-      turn: rt.currentTurn || 0,
-      userTurnSeq: rt.userTurnSeq || 0,
-      toolName: safeTool,
-      reason: safeReason,
-      ts: Date.now(),
-    }
-    try { rt.turnDispatchAbort?.abort('ORCHESTRATOR_GUARD_VIOLATION') } catch { /* ignore */ }
-    if (rt.contract) {
-      rt.contractWriteLocked = true
-      rt.contractCancelled = true
-      try {
-        Promise.resolve(this.contractRuntime.stopForGuard?.(sessionId, rt, {
-          turn: rt.turnGuardStop.turn,
-          step: null,
-          id: progressIdentity(sessionId, rt.contract),
-          userTurnSeq: rt.userTurnSeq,
-        })).catch(() => {})
-      } catch { /* ignore */ }
-    }
-    const state = this.store.ensureSession(sessionId)
-    if (state.phase === 'executing' || state.phase === 'reviewing') {
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
-    }
-    rt.plannerSelfExecuting = false
-    state.updatedAt = Date.now()
-    this.store.pushHistory(sessionId, {
-      type: 'guard_violation',
-      summary: `Turn stopped after blocked tool "${safeTool || 'unknown'}"`,
-      reason: safeReason,
-    })
-    this.store.scheduleSave()
-    this.syncPhaseToolVisibility(agent)
-    this.syncAgentModelForPhase(agent)
-    try {
-      Promise.resolve(agent.cancel?.({ kind: 'hook', reason: 'ORCHESTRATOR_GUARD_VIOLATION' })).catch(() => {})
-    } catch { /* keep turn locked */ }
+  triggerOrdinaryTurnGuardStop(agent, info = {}) {
+    stopOrdinaryTurnOnGuardViolation(this, agent, info, this.#strictAgents)
   }
 
   syncPhaseToolVisibility(agent) {
-    if (!agent?.id || this.#strictAgents.has(agent) || this.isSubagentSession(agent)) return
-    const sessionId = agent.id
-    const effective = this.store.getEffective(sessionId)
-    const state = this.store.getSession(sessionId)
-    const rt = this.runtime.get(sessionId)
-    const phase = state?.phase || 'planning'
-    const shouldFilter = this.isReady(effective)
-      && Boolean(effective.hideDisallowedToolsInPlan)
-      && Boolean(effective.enforceReadOnlyInPlan)
-      && ((phase === 'planning' && (!rt?.plannerSelfExecuting || Boolean(effective.blockShellInPlan))) || phase === 'reviewing')
-    if (!shouldFilter) {
-      this._disposeToolRestriction(agent)
-      return
-    }
-    if (typeof agent?.ctx?.tools?.restrict !== 'function') {
-      this._disposeToolRestriction(agent)
-      return
-    }
-    const candidates = new Set([
-      ...MUTATING_TOOLS,
-      ...REVIEW_BLOCKED_TOOLS,
-      ...SHELL_TOOLS,
-      'cua_run_code',
-      HANDBACK_TOOL,
-    ])
-    try {
-      const rootTools = typeof this._getRootTools === 'function' ? this._getRootTools() : null
-      const defs = typeof rootTools?.getAll === 'function' ? rootTools.getAll() : []
-      if (Array.isArray(defs)) {
-        for (const def of defs) {
-          if (def?.name && typeof def.name === 'string') candidates.add(def.name)
-        }
-      }
-    } catch { /* ignore */ }
-    const deny = [...candidates]
-      .filter((name) => name !== 'run_code' && isToolHiddenInReadOnlyPhase(name, phase, effective, { plannerSelfExecuting: Boolean(rt?.plannerSelfExecuting) }))
-      .sort()
-    const key = deny.join(',')
-    const existing = this.#toolRestrictions.get(agent)
-    if (existing?.key === key) return
-    this._disposeToolRestriction(agent)
-    if (deny.length === 0) return
-    try {
-      const dispose = agent.ctx.tools.restrict({ deny })
-      if (typeof dispose === 'function') {
-        this.#toolRestrictions.set(agent, { dispose, key })
-      }
-    } catch { /* host may reject unknown tool names in deny list */ }
+    syncOrdinaryPhaseTools(this, agent, this.#toolRestrictions, this.#strictAgents)
   }
 
   bindStrictAgent(agent) {
@@ -705,8 +473,10 @@ export class OrchestratorController {
     if (this.workerMaxSteps > 0 && waveSteps >= this.workerMaxSteps && !w.hardCapped) {
       w.hardCapped = true
       w.hardCapReason = `Exceeded hard step ceiling (${waveSteps}/${this.workerMaxSteps} steps${w.reworkCount > 0 ? `, total ${w.steps}` : ''})`
-      rt.isolatedWorkerHardCapped = true
-      rt.isolatedWorkerHadThrashing = true
+      if ((w.parentTurnSeq || 0) === (rt.userTurnSeq || 0)) {
+        rt.isolatedWorkerHardCapped = true
+        rt.isolatedWorkerHadThrashing = true
+      }
       this.store.pushHistory(pid, {
         type: 'worker_hard_cap',
         fromModel: w.executor || formatRoute(effective.executor),
@@ -1533,11 +1303,15 @@ export class OrchestratorController {
     if (wasExecuting || wasReviewing || wasSelfExecuting) {
       const reviewKind = wasAwaitingExecutorResume ? 'error_task_switch' : 'user_interrupt'
       rt.pendingReview = { kind: reviewKind, interruptSnapshot }
+      if (wasAwaitingExecutorResume && state.activePlanSummary) {
+        state.lastInterruptedPlanSummary = state.activePlanSummary
+        state.activePlanSummary = null
+      }
       this.store.pushHistory(sessionId, {
         type: reviewKind,
         fromModel: formatRoute(wasReviewing ? (effective.reviewer || effective.planner) : (wasSelfExecuting ? effective.planner : prevExecutorRoute)),
         toModel: formatRoute(effective.planner),
-        summary: state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : (wasAwaitingExecutorResume ? 'New task after upstream executor error' : 'User interrupted execution')),
+        summary: state.lastInterruptedPlanSummary || state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : (wasAwaitingExecutorResume ? 'New task after upstream executor error' : 'User interrupted execution')),
       })
     }
 
@@ -1893,6 +1667,7 @@ export class OrchestratorController {
       execCategory,
       emptyTestSuite,
       allTestsSkipped,
+      runnerStats,
       outputDigest,
       stdout: stdoutText.slice(0, 2048),
       stderr: stderrText.slice(0, 1024),
@@ -2013,21 +1788,42 @@ export class OrchestratorController {
             rt.executorFileEditCounts.set(norm, (rt.executorFileEditCounts.get(norm) || 0) + 1)
           }
         }
-        if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
+        const mutatedInCall = MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)
+        if (mutatedInCall) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
-          if (rt.verifyEvidence?.command && (rt.verifyEvidence.status === 'passed' || rt.verifyEvidence.status === 'observed-pending')) {
-            rt.verifyEvidence.status = 'stale'
-            rt.verifyEvidence.matchedSubcommands = []
-            rt.verifyEvidence.callId = null
-            rt.verifyPendingCalls.clear()
+          const vs = {
+            verifyCommand: rt.verifyEvidence?.command || '',
+            matchedSubcommands: rt.verifyEvidence?.matchedSubcommands || [],
+            workRev: rt.verifyWorkRev || 0,
+            status: rt.verifyEvidence?.status || 'not-requested',
+          }
+          invalidateVerifyOnWrite(vs, rt.verifyPendingCalls)
+          rt.verifyWorkRev = vs.workRev
+          if (rt.verifyEvidence?.command) {
+            rt.verifyEvidence.matchedSubcommands = vs.matchedSubcommands
+            rt.verifyEvidence.status = vs.status
+            if (vs.status === 'stale') rt.verifyEvidence.callId = null
           }
         }
         this._trackContractToolCall(sessionId, rt, callId, name, rawArgs)
-        if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
+        if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command && !mutatedInCall) {
           const reqSubs = Array.isArray(rt.verifyEvidence.requiredSubcommands) ? rt.verifyEvidence.requiredSubcommands : []
-          const vm = matchVerifyCommand(cmd, rt.verifyEvidence.command, reqSubs)
+          const vm = matchVerifyCallWithCwd({
+            executedCmd: cmd,
+            rawArgs,
+            verifyCommand: rt.verifyEvidence.command,
+            requiredSubcommands: reqSubs,
+            requiredSpecs: rt.verifyEvidence.requiredSpecs || null,
+            workspaceRoot: rt.workspaceRoot || '',
+          })
           if (vm.matched) {
-            rt.verifyPendingCalls.set(callId, { subs: vm.matchedSubs, pipedDisplay: vm.pipedDisplay })
+            rt.verifyPendingCalls.set(callId, {
+              subs: vm.matchedSubs,
+              pipedDisplay: vm.pipedDisplay,
+              startedAtRev: rt.verifyWorkRev || 0,
+              expectedCallDir: vm.expectedCallDir,
+              explicitCallWorkdir: vm.explicitCallWorkdir,
+            })
             rt.verifyEvidence.callId = callId
             if (rt.verifyEvidence.status !== 'unconfirmed' && rt.verifyEvidence.status !== 'passed') {
               rt.verifyEvidence.status = 'observed-pending'
@@ -2174,56 +1970,29 @@ export class OrchestratorController {
       const ev = rt.verifyEvidence
       if (callId && rt.verifyPendingCalls.has(callId)) {
         const pending = rt.verifyPendingCalls.get(callId)
-        const subs = Array.isArray(pending) ? pending : (pending?.subs || [])
-        const pipedDisplay = Boolean(!Array.isArray(pending) && pending?.pipedDisplay)
         rt.verifyPendingCalls.delete(callId)
-        if (notStarted) {
-          rt.verifyNotStartedInTurn = true
-          if (rt.verifyPendingCalls.size === 0 && (!Array.isArray(ev.matchedSubcommands) || ev.matchedSubcommands.length === 0)) {
-            ev.status = 'not-observed'
-          }
-          ev.callId = null
-        } else if (outcomeUnknown) {
-          if (ev.requiredSubcommands?.length > 1 && Array.isArray(ev.matchedSubcommands)) {
-            const revoked = new Set(subs)
-            ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !revoked.has(s))
-          }
-          ev.status = 'unconfirmed'
-          ev.callId = null
-        } else if (isErr) {
-          ev.status = 'failed'
-          ev.callId = null
-          if (Array.isArray(ev.matchedSubcommands)) {
-            const failedSet = new Set(subs)
-            ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !failedSet.has(s))
-          }
-        } else {
-          if (!Array.isArray(ev.matchedSubcommands)) ev.matchedSubcommands = []
-          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null && !structured.emptyTestSuite && !structured.allTestsSkipped && !structured.truncated
-          if (!cleanExitZero) {
-            const unconfirmedSet = new Set(subs)
-            ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
-            ev.status = 'unconfirmed'
-            ev.callId = null
-          } else {
-            for (const s of subs) {
-              if (!ev.matchedSubcommands.includes(s)) ev.matchedSubcommands.push(s)
-            }
-            const reqSubs = Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : []
-            const allCovered = reqSubs.length === 0 || reqSubs.every((r) => ev.matchedSubcommands.includes(r))
-            if (allCovered) {
-              ev.status = 'passed'
-              ev.callId = null
-              this._recordObservation(sessionId, effective, {
-                kind: 'phase_timing',
-                milestone: 'valid_check_passed',
-                billedInput: rt.lastBilledInput || 0,
-              })
-            } else if (rt.verifyPendingCalls.size === 0) {
-              ev.status = 'not-observed'
-              ev.callId = null
-            }
-          }
+        const resolved = resolveVerifyPendingResult({
+          pending,
+          currentWorkRev: rt.verifyWorkRev || 0,
+          notStarted,
+          outcomeUnknown,
+          isErr,
+          structured,
+          workspaceRoot: rt.workspaceRoot || '',
+          matchedSubcommands: ev.matchedSubcommands,
+          requiredSubcommands: Array.isArray(ev.requiredSubcommands) ? ev.requiredSubcommands : [],
+          pendingCountAfterDelete: rt.verifyPendingCalls.size,
+        })
+        if (resolved.notStarted) rt.verifyNotStartedInTurn = true
+        ev.matchedSubcommands = resolved.matchedSubcommands
+        if (resolved.status) ev.status = resolved.status
+        if (resolved.clearCallId) ev.callId = null
+        if (resolved.passedNow) {
+          this._recordObservation(sessionId, effective, {
+            kind: 'phase_timing',
+            milestone: 'valid_check_passed',
+            billedInput: rt.lastBilledInput || 0,
+          })
         }
       } else if (ev?.callId && callId === ev.callId && ev.status === 'observed-pending') {
         if (notStarted) {
@@ -2419,86 +2188,15 @@ export class OrchestratorController {
   }
 
   _evaluateSmartFinalReview(effective, state, rt, sessionId = null) {
-    const mode = effective?.finalReview
-    if (mode === 'off' || mode === false) return { shouldReview: false, reasons: ['final_review_off'] }
-    if (mode === 'always' || mode === true) return { shouldReview: true, reasons: ['final_review_always'] }
-    if (mode === 'smart') {
-      const reasons = []
-      const verifyMissedOrFailed = Boolean(
-        rt.verifyEvidence?.command
-        && (rt.verifyEvidence.status === 'not-observed'
-          || rt.verifyEvidence.status === 'failed'
-          || rt.verifyEvidence.status === 'stale'
-          || rt.verifyEvidence.status === 'unknown'
-          || rt.verifyEvidence.status === 'observed-pending'),
-      )
-      if (verifyMissedOrFailed) reasons.push(`verify_${rt.verifyEvidence.status || 'missed'}`)
-      const modFiles = [...(rt.modifiedFiles || []), ...(rt.isolatedWorkerModifiedFiles || [])]
-      const targetFiles = rt.targetFiles?.length ? rt.targetFiles : (rt.isolatedWorkerTargetFiles || [])
-      const cov = analyzePlanCoverage(targetFiles, modFiles, rt.workspaceRoot)
-      const oobFiles = this._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
-      const testAudit = detectTouchedTestFiles(modFiles, targetFiles, rt.workspaceRoot)
-      const inlineEff = evaluateExecutionEfficiency({
-        steps: rt.executorStepsInTurn,
-        toolCalls: rt.executorToolCallsInTurn,
-        fileEditCounts: rt.executorFileEditCounts,
-        toolErrors: rt.toolErrorsInTurn,
-      })
-      const sid = sessionId || state?.sessionId || ''
-      const allWorkers = ((rt.isolatedWorkersDispatchedInTurn || 0) > 0 && sid)
-        ? this.workers.listForParent(sid)
-        : []
-      const batchIds = rt.isolatedWorkerBatchIds
-      const sessionWorkers = (batchIds && batchIds.size > 0)
-        ? allWorkers.filter((w) => batchIds.has(w.workerId))
-        : allWorkers.filter((w) => (w.parentTurnSeq || 0) === (rt.userTurnSeq || 0))
-      const unverifiedBatchWorkers = sessionWorkers.filter((w) => {
-        const wModCount = (w.waveModifiedFiles?.length || 0) + (w.waveShellWriteCalls || 0)
-        return wModCount > 0 && (w.waveVerifyStatus || w.verifyStatus) !== 'passed'
-      })
-      const isolatedUnverifiedEdits = Boolean(
-        rt.isolatedWorkersDispatchedInTurn > 0
-        && unverifiedBatchWorkers.length > 0,
-      )
-      rt.lastUnverifiedWorkerDetails = isolatedUnverifiedEdits
-        ? unverifiedBatchWorkers.map((w) => ({
-            workerId: w.workerId,
-            summary: w.summary,
-            verifyStatus: w.waveVerifyStatus || w.verifyStatus,
-            targetFiles: w.targetFiles,
-          }))
-        : []
-      if (rt.hadHandbackInTurn) reasons.push('had_handback')
-      if (rt.toolErrorsInTurn > 0) reasons.push('tool_errors')
-      if (rt.isolatedWorkerHadFailureInTurn) reasons.push('isolated_worker_failure')
-      if (rt.isolatedWorkerVerifyFailed) reasons.push('isolated_verify_failed')
-      if (rt.isolatedWorkerVerifyMissed) reasons.push('isolated_verify_missed')
-      if (rt.isolatedWorkerHadThrashing) reasons.push('isolated_thrashing')
-      if (rt.isolatedWorkerHardCapped) reasons.push('isolated_hard_capped')
-      if (inlineEff.thrashing) reasons.push('inline_thrashing')
-      if (rt.verifyEvidence?.status === 'criteria-only' && modFiles.length > 0) reasons.push('criteria_only_edits')
-      if (rt.isolatedWorkerCriteriaOnly && modFiles.length > 0) reasons.push('isolated_criteria_only_edits')
-      if (isolatedUnverifiedEdits) reasons.push('isolated_unverified_edits')
-      if (cov.missedTargetFiles.length > 0 && modFiles.length > 0) reasons.push('missed_target_files')
-      if (testAudit.undeclaredTestFiles.length > 0) reasons.push('undeclared_test_files')
-      if (state.handoffsInTurn > 1 && (rt.reviewRoundsInTurn || 0) === 0) reasons.push('multi_handoff_no_review')
-      if (oobFiles.length > 0) reasons.push('out_of_bounds_files')
-      if (reasons.length > 0) {
-        if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) reasons.push('review_hint_required')
-        return { shouldReview: true, reasons }
-      }
-      if (rt.handoffReviewHint === 'required' || rt.isolatedWorkerReviewRequired) {
-        return { shouldReview: true, reasons: ['review_hint_required'] }
-      }
-      if (rt.handoffReviewHint === 'skip') {
-        return { shouldReview: false, reasons: ['review_hint_skip'] }
-      }
-      if (!rt.verifyEvidence?.command && (rt.executorWriteCallsInTurn || 0) >= this.smartUnverifiedWriteThreshold) {
-        return { shouldReview: true, reasons: ['unverified_writes_threshold'] }
-      }
-      return { shouldReview: false, reasons: [] }
-    }
-    return { shouldReview: false, reasons: ['final_review_unknown'] }
+    return evaluateSmartFinalReview({
+      effective,
+      state,
+      rt,
+      sessionId,
+      workers: this.workers,
+      filterExistingOutOfBounds: (files, root) => this._filterExistingOutOfBounds(files, root),
+      smartUnverifiedWriteThreshold: this.smartUnverifiedWriteThreshold,
+    })
   }
 
   _shouldRunFinalReview(effective, state, rt, sessionId = null) {
@@ -2506,40 +2204,7 @@ export class OrchestratorController {
   }
 
   _recordTurnOutcome(state, rt) {
-    if (!rt.hadExecutedInTurn || rt.turnOutcomeRecorded) return
-    // Pure zero-handoff self-execution (both legacy and contract) stays out of Executor turn denominators (0, 0, 0).
-    if (rt.executedSelfInTurn && state.handoffsInTurn === 0) {
-      rt.turnOutcomeRecorded = true
-      rt.hadExecutedInTurn = false
-      return
-    }
-    const isContractTurn = Boolean(rt.hadContractInTurn || rt.contract || rt.contractOutcomeInTurn !== null)
-    // Interrupted/paused/partial contracts are NOT completed deliverables and must stay out of completedTurns.
-    if (isContractTurn && rt.contractOutcomeInTurn !== 'verified') {
-      rt.turnOutcomeRecorded = true
-      rt.hadExecutedInTurn = false
-      return
-    }
-    state.completedTurns = (state.completedTurns || 0) + 1
-    const verifyClean = rt.verifyEvidence?.status !== 'failed' && rt.verifyEvidence?.status !== 'stale' && !rt.verifyNotStartedInTurn
-    const contractCleanFirstPass = !isContractTurn || !rt.hadContractLocalFixInTurn
-    const cleanFirstPass = !rt.hadHandbackInTurn
-      && !rt.hadAutoFailoverInTurn
-      && !rt.hadReviewReworkInTurn
-      && !rt.isolatedWorkerHadFailureInTurn
-      && !rt.isolatedWorkerVerifyFailed
-      && !rt.isolatedWorkerVerifyMissed
-      && state.handoffsInTurn === 1
-      && verifyClean
-      && contractCleanFirstPass
-    if (cleanFirstPass) {
-      state.firstPassTurns = (state.firstPassTurns || 0) + 1
-    } else {
-      state.reworkTurns = (state.reworkTurns || 0) + 1
-    }
-    rt.turnOutcomeRecorded = true
-    rt.hadExecutedInTurn = false
-    this.store.scheduleSave()
+    recordTurnOutcome(state, rt, this.store)
   }
 
   _finalizeTurn(state, rt, delivery = null) {
@@ -2705,6 +2370,14 @@ export class OrchestratorController {
       const oobFiles = this._filterExistingOutOfBounds(coverage.outOfBoundsFiles, rt.workspaceRoot)
       const suppressMissed = modFiles.length === 0 && ((rt.isolatedWorkerShellWrites || 0) > 0 || (rt.executorWriteCallsInTurn || 0) > 0)
       const missedFiles = suppressMissed ? [] : coverage.missedTargetFiles
+      let workerVerifications = []
+      if (fromIsolated) {
+        const allW = this.workers.listForParent(sessionId)
+        const batchIds = rt.isolatedWorkerBatchIds
+        workerVerifications = (batchIds && batchIds.size > 0)
+          ? allW.filter((w) => batchIds.has(w.workerId))
+          : allW.filter((w) => (w.parentTurnSeq || 0) === (rt.userTurnSeq || 0))
+      }
       agent.steer(buildReviewNotice('final_review', {
         executor: formatRoute(fromExecRoute),
         reviewer: dedicated ? formatRoute(reviewerRoute) : undefined,
@@ -2714,6 +2387,12 @@ export class OrchestratorController {
         compacted: Boolean(wasCompacted),
         planSummary: state.activePlanSummary,
         verification: rt.verifyEvidence,
+        workerVerifications: workerVerifications.map((w) => ({
+          workerId: w.workerId,
+          name: w.name,
+          verifyCommand: w.verifyCommand,
+          verifyStatus: w.waveVerifyStatus || w.verifyStatus,
+        })),
         modifiedFiles: modFiles,
         outOfBoundsFiles: oobFiles,
         missedTargetFiles: missedFiles,
@@ -2768,7 +2447,7 @@ export class OrchestratorController {
           this.store.scheduleSave()
         }
       } else if (rt.isolatedWorkersDispatchedInTurn > 0) {
-        if (this.workers.countRunning(sessionId) > 0) {
+        if (this.workers.countRunningForTurn(sessionId, rt.userTurnSeq, rt.isolatedWorkerBatchIds) > 0) {
           return
         }
         if (!rt.isolatedBatchReviewed && shouldReview && withinReviewCap && state.handoffsInTurn <= effective.maxHandoffsPerTurn && targetOk) {
@@ -3989,9 +3668,10 @@ export class OrchestratorController {
     rt.plannerSelfScopeWarned = false
     this._plannerSelfEpoch.set(rt, Symbol())
     rt.handoffReviewHint = normReview
-    const reqSubs = normVerify ? extractVerifySubcommands(normVerify) : []
+    const vs = createVerifyState(normVerify, verifyCriteria)
+    rt.verifyWorkRev = 0
     rt.verifyEvidence = normVerify
-      ? { status: 'not-observed', command: normVerify, requiredSubcommands: reqSubs, matchedSubcommands: [], callId: null, detail: null }
+      ? { status: 'not-observed', command: normVerify, requiredSubcommands: vs.requiredSubcommands, requiredSpecs: vs.requiredSpecs, matchedSubcommands: [], callId: null, detail: null }
       : (verifyCriteria
         ? { status: 'criteria-only', command: null, criteria: verifyCriteria, callId: null, detail: null }
         : { status: 'not-requested', command: null, callId: null, detail: null })
@@ -4000,6 +3680,7 @@ export class OrchestratorController {
     state.phase = 'executing'
     state.activePlan = enrichedPlan
     state.activePlanSummary = summary
+    state.lastInterruptedPlanSummary = null
     state.executorStepsSinceReview = 0
     state.handoffsInTurn += 1
     state.totalHandoffs += 1
