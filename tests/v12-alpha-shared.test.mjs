@@ -106,3 +106,54 @@ test('golden B7-extra: retry without initial external failure proof does not cou
     assert.equal(runTrial(input, order).C.rescued, 0)
   }
 })
+
+for (const [field, mutate] of Object.entries({
+  tasksOrder: (g) => { g.tasks = [...g.tasks].reverse() },
+  deadlineS: (g) => { g.deadlineS += 1 },
+  batchCapMicroUsd: (g) => { g.batchCapMicroUsd += 1 },
+  judgeVersion: (g) => { g.judgeVersion = 'j2' },
+  pricingVersion: (g) => { g.pricingVersion = 'p2' },
+})) {
+  test(`X5-derived: reject mismatched ${field}`, () => {
+    const input = structuredClone(cases.find((c) => c.id === 'X5').input)
+    mutate(input.C)
+    for (const order of [['B', 'C'], ['C', 'B']]) {
+      const res = runTrial(input, order)
+      assert.equal(res.descriptiveLeader, null, `${field}: ${JSON.stringify(res)}`)
+      assert.equal(res.reason, 'incomparable')
+    }
+  })
+}
+
+test('unobserved completion claim preserves unknown falsePassOrNull while counting claimObservedCount', () => {
+  const cohort = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    budgetCapUsd: 1,
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      steps: [{
+        id: 'e1',
+        sessionId: 'root',
+        turn: 1,
+        step: 1,
+        provider: 'fixture',
+        model: 'low',
+        uncachedInput: 1000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+      }],
+    }],
+  })
+  assert.equal(cohort.claimObservedCount, 0)
+  assert.equal(cohort.unobservedClaimCount, 1)
+  assert.equal(cohort.falsePassCount, 0)
+  assert.equal(cohort.falsePassOrNull, null)
+  assert.equal(cohort.rows[0].claimObserved, false)
+  assert.equal(cohort.rows[0].internalVerified, null)
+})

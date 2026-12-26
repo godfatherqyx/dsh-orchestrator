@@ -111,6 +111,8 @@ export function evaluateTaskCohort({
   let rescuedCount = 0
   let regressedCount = 0
   let falsePassCount = 0
+  let claimObservedCount = 0
+  let unobservedClaimCount = 0
   let pendingExternalCount = 0
   let blockedUndeliveredCount = 0
   let unstartedCount = 0
@@ -185,6 +187,12 @@ export function evaluateTaskCohort({
     }
 
     const started = sortedRuns.some((r) => r && r.started !== false && r.unstartedReason !== 'budget_exhausted')
+    const claimObserved = started && (finalRun.claimedDone !== null && finalRun.claimedDone !== undefined
+      || finalRun.internalVerified !== null && finalRun.internalVerified !== undefined)
+    if (started) {
+      if (claimObserved) claimObservedCount += 1
+      else unobservedClaimCount += 1
+    }
     const missingUsage = started && uniqueSteps.length === 0
     if (missingUsage) missingUsageCount += 1
 
@@ -226,7 +234,8 @@ export function evaluateTaskCohort({
       outcome,
       delivered: outcome === 'correct_skip_review' || outcome === 'rescued_and_delivered',
       externalAccepted: finalRun.externalAccepted === true,
-      internalVerified: Boolean(finalRun.internalVerified || finalRun.claimedDone),
+      internalVerified: claimObserved ? Boolean(finalRun.internalVerified || finalRun.claimedDone) : null,
+      claimObserved,
       isRegressed,
       isFalsePass,
       knownSpendUsd: cost.totalUsd,
@@ -251,6 +260,9 @@ export function evaluateTaskCohort({
     rescuedCount,
     regressedCount,
     falsePassCount,
+    falsePassOrNull: unobservedClaimCount > 0 ? null : falsePassCount,
+    claimObservedCount,
+    unobservedClaimCount,
     pendingExternalCount,
     blockedUndeliveredCount,
     unstartedCount,
@@ -305,9 +317,9 @@ export function compareStrategyCohorts(cohorts = []) {
   if (list.some((c) => (c.missingRowCount || 0) > 0)) {
     return { winner: null, reason: 'missing_row', ranking: summaryRows(list) }
   }
-  const taskSetKey = (c) => (Array.isArray(c.rows) ? c.rows.map((r) => r.taskId).sort().join('\0') : '')
+  const taskOrderKey = (c) => (Array.isArray(c.rows) ? c.rows.map((r) => r.taskId).join('\0') : '')
   const ref = list[0]
-  const refKey = taskSetKey(ref)
+  const refKey = taskOrderKey(ref)
   const metaMismatch = (c) => (
     (ref.budgetCapUsd != null || c.budgetCapUsd != null) && ref.budgetCapUsd !== c.budgetCapUsd
     || (ref.deadlineS != null || c.deadlineS != null) && ref.deadlineS !== c.deadlineS
@@ -315,7 +327,7 @@ export function compareStrategyCohorts(cohorts = []) {
     || (ref.pricingVersion != null || c.pricingVersion != null) && ref.pricingVersion !== c.pricingVersion
     || (c.extraRowCount || 0) > 0
   )
-  if (list.some((c) => taskSetKey(c) !== refKey || metaMismatch(c))) {
+  if (list.some((c) => taskOrderKey(c) !== refKey || metaMismatch(c))) {
     return { winner: null, reason: 'mismatched_tasks', ranking: summaryRows(list) }
   }
   if (list.some((c) => (c.pendingExternalCount || 0) > 0)) {
