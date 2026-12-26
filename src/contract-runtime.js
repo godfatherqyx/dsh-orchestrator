@@ -2983,7 +2983,8 @@ export class ContractRuntime {
     // selection must leave it available for manual reconciliation.
     const modelControl = coldArchiveLedger && owner !== 'self' ? agent.model : null
     if (owner !== 'self') {
-      const selRes = this.controller._trySelectModel(agent, activeEffective.executor)
+      const selectedRoute = resolveActiveContractRoute(owner, activeEffective, rt)
+      const selRes = this.controller._trySelectModel(agent, selectedRoute)
       if (!selRes.ok) {
         return { ok: false, action: 'submit', error: `Failed to switch model to Executor: ${selRes.error}` }
       }

@@ -45,6 +45,9 @@ export function analyzeTestRunnerOutput(rawText) {
   if (!text) return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null, totalTodo: null }
   let sawSummary = false
   let sawEmptyMarker = false
+  let sawNodeBlockEmptyTodo = false
+  let sawNodeBlockEmptyOnly = false
+  let sawNodeBlockTodoOnly = false
   let totalTests = null
   let totalPassed = 0
   let totalSkipped = 0
@@ -67,6 +70,22 @@ export function analyzeTestRunnerOutput(rawText) {
     for (const m of nodeTodoMatches) totalTodo += Number(m[1])
     for (const m of nodeFailMatches) totalFailed += Number(m[1])
     if (totalTests === 0) sawEmptyMarker = true
+    // Detect any individual Node test runner summary block with 0 passed & >0 todo/skipped (e.g. `cmd1 && cmd2`).
+    const blockCount = Math.min(nodeTestsMatches.length, nodePassMatches.length, nodeFailMatches.length)
+    for (let bi = 0; bi < blockCount; bi += 1) {
+      const bt = Number(nodeTestsMatches[bi][1])
+      const bp = Number(nodePassMatches[bi][1])
+      const bf = Number(nodeFailMatches[bi][1])
+      const bsk = bi < nodeSkipMatches.length ? Number(nodeSkipMatches[bi][1]) : 0
+      const btd = bi < nodeTodoMatches.length ? Number(nodeTodoMatches[bi][1]) : 0
+      if (bt === 0 || (bp === 0 && bf === 0 && (bsk > 0 || btd > 0))) {
+        sawEmptyMarker = true
+        sawNodeBlockEmptyTodo = true
+        if (bt === 0 || (bsk === 0 && btd === 0)) sawNodeBlockEmptyOnly = true
+        else if (bsk === 0 && btd > 0) sawNodeBlockTodoOnly = true
+        break
+      }
+    }
   }
 
   // Cargo test runner (aggregate ALL `test result:` blocks so empty doc-tests do not negate passing unit tests)
@@ -138,6 +157,16 @@ export function analyzeTestRunnerOutput(rawText) {
         emptyTestSuite: false,
         allTestsSkipped: true,
         allTestsTodo: totalSkipped === 0 && totalTodo > 0,
+        totalPassed,
+        totalSkipped,
+        totalTodo,
+      }
+    }
+    if (sawNodeBlockEmptyTodo) {
+      return {
+        emptyTestSuite: sawNodeBlockEmptyOnly,
+        allTestsSkipped: !sawNodeBlockEmptyOnly,
+        allTestsTodo: sawNodeBlockTodoOnly,
         totalPassed,
         totalSkipped,
         totalTodo,

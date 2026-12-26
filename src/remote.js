@@ -36,6 +36,7 @@ export function createOrchestratorRemote({
   canAccessSession = () => true,
   isOwnerCaller = () => false,
   recoverHostQuota = null,
+  onCatalogUpdated = null,
 } = {}, shared = { mutationQueues: new Map() }) {
   const { mutationQueues } = shared
 
@@ -50,6 +51,9 @@ export function createOrchestratorRemote({
     const p = (async () => {
       const raw = await fetchModelCatalog(llm)
       shared.catalogCache = { ts: Date.now(), raw }
+      if (typeof onCatalogUpdated === 'function') {
+        try { onCatalogUpdated(extractRuntimeCostsByKey(raw)) } catch { /* ignore */ }
+      }
       return raw
     })()
     if (!force) shared.catalogInflight = p
@@ -221,6 +225,7 @@ export function createOrchestratorRemote({
     let totalActualReviewerUsd = 0
     let totalPlannerOnlyUsd = 0
     let totalSavedUsd = 0
+    let anyPrunedOrIncomplete = false
     let totalSwitchTaxUsd = 0
     let totalOrchestrationTaxUsd = 0
     let totalReworkUsd = 0
@@ -308,6 +313,9 @@ export function createOrchestratorRemote({
           aggSwitchUncached += cacheMetrics.raw.switchUncachedTokens
         }
         if (savings) {
+          if (savings.hasPrunedHistory || (useCumulative && (cum.prunedStepCount > 0 || cumIncomplete))) {
+            anyPrunedOrIncomplete = true
+          }
           totalActualUsd += savings.actualUsd
           totalActualPlannerUsd += savings.byRole?.planner || 0
           totalActualExecutorUsd += savings.byRole?.executor || 0
@@ -440,9 +448,9 @@ export function createOrchestratorRemote({
       actualUsd: totalActualUsd,
       actualByRole: { planner: totalActualPlannerUsd, executor: totalActualExecutorUsd, reviewer: totalActualReviewerUsd },
       actualByRoleModel: impactCost.byRoleModel,
-      plannerOnlyUsd: pricedSessionCount > 0 ? totalPlannerOnlyUsd : null,
-      savedUsd: (pricedSessionCount > 0 && unpricedModelSet.size === 0) ? totalSavedUsd : null,
-      savedPct: (pricedSessionCount > 0 && unpricedModelSet.size === 0 && totalPlannerOnlyUsd > 0) ? totalSavedUsd / totalPlannerOnlyUsd : null,
+      plannerOnlyUsd: (pricedSessionCount > 0 && !anyPrunedOrIncomplete) ? totalPlannerOnlyUsd : null,
+      savedUsd: (pricedSessionCount > 0 && !anyPrunedOrIncomplete && unpricedModelSet.size === 0) ? totalSavedUsd : null,
+      savedPct: (pricedSessionCount > 0 && !anyPrunedOrIncomplete && unpricedModelSet.size === 0 && totalPlannerOnlyUsd > 0) ? totalSavedUsd / totalPlannerOnlyUsd : null,
       pricedStepCount: totalPricedSteps,
       totalStepCount: totalOrchStepsForPricing,
       hasUnpricedSteps: unpricedModelSet.size > 0,
@@ -902,9 +910,15 @@ export function createOrchestratorRemote({
         const orchGroups = agg.sessionStepGroups
           .map((g) => g.filter((st) => st?.role !== 'single'))
           .filter((g) => g.length > 0)
-        sessionTel.savings = eff?.planner
+        const rawDetailSavings = eff?.planner
           ? calculateOrchestratorSavings(orchGroups, eff.planner, overrides, runtimeCosts)
           : null
+        const cumDetail = typeof telemetry.getCumulativeUsageEntries === 'function'
+          ? telemetry.getCumulativeUsageEntries(sessionId, { canAccessSession: sessionAllowed })
+          : null
+        sessionTel.savings = rawDetailSavings && cumDetail && (cumDetail.prunedStepCount > 0 || cumDetail.incomplete)
+          ? { ...rawDetailSavings, savedUsd: null, savedPct: null, hasPrunedHistory: true }
+          : rawDetailSavings
       }
       if (!sessionAllowed(sessionId)) throw new Error(forbiddenSession().error)
       return { session: sessionTel }

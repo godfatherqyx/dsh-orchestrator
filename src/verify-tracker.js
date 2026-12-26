@@ -63,10 +63,13 @@ export function createVerifyState(verifyCommand = '', verifyCriteria = '') {
   const cmd = typeof verifyCommand === 'string' ? trimShellSpaces(verifyCommand) : ''
   const criteria = typeof verifyCriteria === 'string' ? verifyCriteria.trim() : ''
   const specs = cmd ? extractVerifySubcommandSpecs(cmd) : []
+  const subCounts = new Map()
+  for (const s of specs) subCounts.set(s.sub, (subCounts.get(s.sub) || 0) + 1)
+  const requiredSubcommands = specs.map((s) => (subCounts.get(s.sub) > 1 ? `${s.relDir ?? '?'}::${s.sub}` : s.sub))
   return {
     verifyCommand: cmd,
     verifyCriteria: criteria,
-    requiredSubcommands: specs.map((s) => s.sub),
+    requiredSubcommands,
     requiredSpecs: specs,
     matchedSubcommands: [],
     workRev: 0,
@@ -130,7 +133,10 @@ export function matchVerifyCallWithCwd({
     ? (wsCanonical ? canonicalizeDir(callWorkdir, wsCanonical) : canonicalizeDir(callWorkdir))
     : wsCanonical
 
-  const baseMatch = matchVerifyCommand(cmd, planCmd, requiredSubcommands)
+  const baseMatch = matchVerifyCommand(cmd, planCmd, requiredSubcommands.map((k) => {
+    const idx = k.indexOf('::')
+    return idx >= 0 ? k.slice(idx + 2) : k
+  }))
   if (!baseMatch.matched) {
     return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: false, expectedCallDir }
   }
@@ -172,6 +178,7 @@ export function matchVerifyCallWithCwd({
 
     // For exact match of a multi-segment command with `cd`, check each matched subcommand.
     // Fallback to checking the first exec spec if equivalent flags caused string difference.
+    const matchedDirKeys = []
     for (const matchedSub of baseMatch.matchedSubs) {
       const allowedDirs = planDirBySub.get(matchedSub)
       if (!allowedDirs || allowedDirs.length === 0) continue
@@ -186,6 +193,24 @@ export function matchVerifyCallWithCwd({
       if (!matchedDir) {
         return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: true, expectedCallDir }
       }
+      const dirScopedKey = requiredSubcommands.find((k) => {
+        const idx = k.indexOf('::')
+        if (idx < 0) return false
+        const rel = k.slice(0, idx)
+        const sub = k.slice(idx + 2)
+        if (sub !== matchedSub) return false
+        const abs = rel && rel !== '.' ? (wsCanonical ? canonicalizeDir(rel, wsCanonical) : rel) : (wsCanonical || '.')
+        return abs === actualDir
+      })
+      matchedDirKeys.push(dirScopedKey || matchedSub)
+    }
+    return {
+      matched: true,
+      matchedSubs: matchedDirKeys.length > 0 ? matchedDirKeys : baseMatch.matchedSubs,
+      pipedDisplay: baseMatch.pipedDisplay,
+      cwdMismatch: false,
+      expectedCallDir,
+      explicitCallWorkdir,
     }
   }
 

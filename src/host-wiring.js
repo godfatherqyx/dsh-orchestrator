@@ -503,7 +503,13 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     const code = 'ORCHESTRATOR_REQUEST_LIMIT'
     return Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
   }
+  let recovering = false
   function admit(_options, next) {
+    if (recovering) {
+      blocked++
+      record('LIMIT_REJECTED', 0)
+      throw limitError()
+    }
     if (corruptLocked || readFaultLocked) {
       blocked++
       record('LIMIT_REJECTED', 0)
@@ -589,16 +595,26 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       if (typeof quotaPersistence?.recoverLock !== 'function') {
         return { ok: false, error: 'Persistent quota recovery is not enabled.' }
       }
-      const res = await quotaPersistence.recoverLock({
-        reason,
-        inMemoryUsed: used,
-        inMemoryBlocked: blocked,
-        floorUsed,
-        limit,
-      })
+      recovering = true
+      let res
+      try {
+        res = await quotaPersistence.recoverLock({
+          reason,
+          inMemoryUsed: used,
+          inMemoryBlocked: blocked,
+          floorUsed,
+          limit,
+        })
+      } finally {
+        recovering = false
+      }
       if (!res?.ok) return res
-      used = res.used
-      blocked = res.blocked
+      used = Math.max(used, res.used)
+      blocked = Math.max(blocked, res.blocked)
+      if (Array.isArray(res.events)) {
+        events.length = 0
+        for (const ev of res.events) events.push({ ...ev })
+      }
       corruptLocked = false
       readFaultLocked = false
       writeFault = false
@@ -946,6 +962,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
             telemetry,
             canAccessSession,
             ownerHostQuota,
+            recoverHostQuota: isLiveOwner ? (opts) => hostStreams?.recoverHostQuota?.(opts) : null,
           })
         },
       })

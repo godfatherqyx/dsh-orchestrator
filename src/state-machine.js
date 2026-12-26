@@ -1100,6 +1100,7 @@ export class OrchestratorController {
       if (wasAwaitingExecutorResume && state.activePlanSummary) {
         state.lastInterruptedPlanSummary = state.activePlanSummary
         state.activePlanSummary = null
+        state.activePlan = null
       }
       this.store.pushHistory(sessionId, {
         type: reviewKind,

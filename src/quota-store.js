@@ -543,7 +543,7 @@ export class HostQuotaStore {
       await mkdir(dirname(this.auditFilePath), { recursive: true })
       await appendFile(this.auditFilePath, `${JSON.stringify(auditRecord)}\n`, 'utf8')
     } catch { /* audit best-effort */ }
-    return { ok: true, used: preservedUsed, blocked: preservedBlocked, audit: auditRecord }
+    return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, audit: auditRecord }
   }
 
   async flush() {

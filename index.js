@@ -136,6 +136,7 @@ export default class OrchestratorService extends Service {
       readHostLlmStreamAttempts: () => this.#hostStreams?.readHostLlmStreamAttempts(),
       readHostLlmStreamEvents: () => this.#hostStreams?.readHostLlmStreamEvents(),
       recoverHostQuota: (opts) => this.#hostStreams?.recoverHostQuota(opts),
+      onCatalogUpdated: (costs) => { this._cachedRuntimeCosts = costs },
       getAgents: () => (typeof ctx.agents.list === 'function' ? ctx.agents.list() : []),
       getAgent: (id) => (typeof ctx.agents.get === 'function' ? ctx.agents.get(id) : undefined),
       syncAgentModelForPhase: (agent) => this.controller.syncAgentModelForPhase(agent),

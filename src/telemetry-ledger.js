@@ -36,7 +36,7 @@ export function billedInputBand(billedInput, extraThresholds = []) {
   return Math.max(tierBase, fine)
 }
 
-export function foldStepIntoBuckets(buckets, step, extraThresholds = []) {
+export function foldStepIntoBuckets(buckets, step, extraThresholds = [], explicitBand = null) {
   if (!buckets || !step || typeof step !== 'object') return
   const role = step.role === 'planner' || step.role === 'executor' || step.role === 'reviewer' ? step.role : 'single'
   const provider = String(step.provider || '').trim()
@@ -45,13 +45,18 @@ export function foldStepIntoBuckets(buckets, step, extraThresholds = []) {
   const bi = ledgerNum(step.billedInput ?? (ledgerNum(step.uncachedInput) + ledgerNum(step.cacheRead) + ledgerNum(step.cacheWrite)))
   const minBi = typeof step.minBilledInput === 'number' && Number.isFinite(step.minBilledInput) ? step.minBilledInput : bi
   const maxBi = typeof step.maxBilledInput === 'number' && Number.isFinite(step.maxBilledInput) ? step.maxBilledInput : bi
-  const band = billedInputBand(bi, extraThresholds)
+  const band = typeof explicitBand === 'number' && Number.isFinite(explicitBand)
+    ? explicitBand
+    : (typeof step.band === 'number' && Number.isFinite(step.band)
+      ? step.band
+      : billedInputBand(bi, extraThresholds))
   const key = `${role}|${provider}|${model}|${isAttempt ? 'a' : 's'}|${band}`
   if (!Object.hasOwn(buckets, key)) {
     buckets[key] = {
       role,
       provider,
       model,
+      band,
       ...(isAttempt ? { isAttempt: true } : {}),
       billedInput: band,
       minBilledInput: minBi,
@@ -94,8 +99,17 @@ export function foldStepIntoBuckets(buckets, step, extraThresholds = []) {
 
 export function mergeBucketsInto(target, source, extraThresholds = []) {
   if (!target || !source || typeof source !== 'object') return
-  for (const b of Object.values(source)) {
-    if (b && typeof b === 'object') foldStepIntoBuckets(target, b, extraThresholds)
+  for (const [k, b] of Object.entries(source)) {
+    if (!b || typeof b !== 'object') continue
+    let explicitBand = null
+    if (typeof b.band === 'number' && Number.isFinite(b.band)) {
+      explicitBand = b.band
+    } else {
+      const parts = k.split('|')
+      const last = Number(parts[parts.length - 1])
+      if (Number.isFinite(last)) explicitBand = last
+    }
+    foldStepIntoBuckets(target, b, extraThresholds, explicitBand)
   }
 }
 
@@ -183,19 +197,31 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
     const evicted = data.sessions[k]
     if (evicted) {
       const ledgerBuckets = Object.create(null)
-      if (evicted.prunedBuckets) mergeBucketsInto(ledgerBuckets, evicted.prunedBuckets, extraThresholds)
+      const postLegacyBuckets = Object.create(null)
+      const prevArch = Object.hasOwn(data.archivedLedgers, k) ? data.archivedLedgers[k] : null
+      const parentId = evicted.parentSessionId || prevArch?.parentSessionId || ''
+      const parentFolded = Boolean(
+        parentId
+        && ((data.sessions?.[parentId]?.foldedChildIds || []).includes(k)
+          || (data.archivedLedgers?.[parentId]?.foldedChildIds || []).includes(k)),
+      )
+      if (evicted.prunedBuckets) {
+        mergeBucketsInto(ledgerBuckets, evicted.prunedBuckets, extraThresholds)
+        if (parentFolded) mergeBucketsInto(postLegacyBuckets, evicted.prunedBuckets, extraThresholds)
+      }
       let prunedStepCount = ledgerNum(evicted.prunedStepCount)
       const foldedWalKeys = Array.isArray(evicted.foldedWalKeys) ? evicted.foldedWalKeys.slice() : []
       for (const s of (evicted.steps || [])) {
         foldStepIntoBuckets(ledgerBuckets, s, extraThresholds)
+        if (parentFolded) foldStepIntoBuckets(postLegacyBuckets, s, extraThresholds)
         prunedStepCount += 1
         const dk = stepDedupKey(k, s)
         if (!foldedWalKeys.includes(dk)) foldedWalKeys.push(dk)
       }
       const foldedChildIds = Array.isArray(evicted.foldedChildIds) ? evicted.foldedChildIds.slice() : []
-      const prevArch = Object.hasOwn(data.archivedLedgers, k) ? data.archivedLedgers[k] : null
       if (prevArch) {
         if (prevArch.prunedBuckets) mergeBucketsInto(ledgerBuckets, prevArch.prunedBuckets, extraThresholds)
+        if (prevArch.postLegacyBuckets) mergeBucketsInto(postLegacyBuckets, prevArch.postLegacyBuckets, extraThresholds)
         prunedStepCount += ledgerNum(prevArch.prunedStepCount)
         for (const cid of prevArch.foldedChildIds || []) {
           if (!foldedChildIds.includes(cid)) foldedChildIds.push(cid)
@@ -207,10 +233,10 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       const trimmedWalKeys = foldedWalKeys.length > MAX_FOLDED_WAL_KEYS
         ? foldedWalKeys.slice(-MAX_FOLDED_WAL_KEYS)
         : foldedWalKeys
-      const parentId = evicted.parentSessionId || prevArch?.parentSessionId || ''
       data.archivedLedgers[k] = {
         updatedAt: ledgerNum(evicted.updatedAt) || Date.now(),
         prunedBuckets: ledgerBuckets,
+        ...(Object.keys(postLegacyBuckets).length > 0 ? { postLegacyBuckets } : {}),
         prunedStepCount,
         ...(trimmedWalKeys.length > 0 ? { foldedWalKeys: trimmedWalKeys } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
@@ -228,7 +254,6 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
     for (let i = 0; i < archKeys.length - maxArchivedLedgers; i += 1) {
       const oldKey = archKeys[i]
       const oldEntry = data.archivedLedgers[oldKey]
-      data.archivedEvicted = true
       const pid = oldEntry?.parentSessionId
       if (pid && Object.hasOwn(data.sessions, pid)) {
         data.sessions[pid].cumulativeIncomplete = true
@@ -254,7 +279,7 @@ export function collectCumulativeUsage(data, sessionId, { isValidSessionId, canA
   }
 
   const entries = []
-  let incomplete = Boolean(data?.archivedEvicted)
+  let incomplete = false
   let prunedStepCount = 0
   const legacyFolded = new Set()
   const childIds = new Set()
@@ -288,11 +313,16 @@ export function collectCumulativeUsage(data, sessionId, { isValidSessionId, canA
     if (parentId !== sessionId) continue
     if (!enforceFullTree && (typeof canAccessSession !== 'function' || canAccessSession(cid) !== true)) continue
     childIds.add(cid)
-    // Skip archived buckets ONLY if a legacy v1.1.3 snapshot already folded this child ID into parent.
-    if (carec && !legacyFolded.has(cid)) {
-      if (carec.cumulativeIncomplete) incomplete = true
-      prunedStepCount += ledgerNum(carec.prunedStepCount)
-      if (carec.prunedBuckets) entries.push(...bucketEntriesToSteps(carec.prunedBuckets))
+    // Skip archived legacy buckets ONLY if a v1.1.3 snapshot already folded this child ID into parent,
+    // while still counting post-legacy deltas written after the upgrade.
+    if (carec) {
+      if (!legacyFolded.has(cid)) {
+        if (carec.cumulativeIncomplete) incomplete = true
+        prunedStepCount += ledgerNum(carec.prunedStepCount)
+        if (carec.prunedBuckets) entries.push(...bucketEntriesToSteps(carec.prunedBuckets))
+      } else if (carec.postLegacyBuckets) {
+        entries.push(...bucketEntriesToSteps(carec.postLegacyBuckets))
+      }
     }
     if (crec) {
       if (crec.cumulativeIncomplete) incomplete = true

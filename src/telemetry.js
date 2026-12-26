@@ -540,9 +540,12 @@ export class TelemetryStore {
           if (isValidSessionId(sid) && val && typeof val === 'object') {
             const prunedBuckets = Object.create(null)
             if (val.prunedBuckets && typeof val.prunedBuckets === 'object') mergeBucketsInto(prunedBuckets, val.prunedBuckets)
+            const postLegacyBuckets = Object.create(null)
+            if (val.postLegacyBuckets && typeof val.postLegacyBuckets === 'object') mergeBucketsInto(postLegacyBuckets, val.postLegacyBuckets)
             archivedLedgers[sid] = {
               updatedAt: num(val.updatedAt) || 0,
               prunedBuckets,
+              ...(Object.keys(postLegacyBuckets).length > 0 ? { postLegacyBuckets } : {}),
               prunedStepCount: num(val.prunedStepCount),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
