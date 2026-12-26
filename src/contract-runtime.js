@@ -1858,6 +1858,8 @@ export class ContractRuntime {
         this.controller._finalizeTurn(state, rt)
         commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
         state.updatedAt = Date.now()
+        this.controller._trySelectModel(agent, effective.planner)
+        this.controller.syncSessionPhaseTools?.(sessionId, agent)
         this.store.scheduleSave()
         return false
       }

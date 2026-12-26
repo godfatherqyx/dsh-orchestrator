@@ -92,6 +92,10 @@ export function settleWorkerWave({
       rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + waveErrors
     }
   }
+  const sessionState = store.getSession(sessionId)
+  if (sessionState && Array.isArray(sessionState.unconfirmedColdRestartWorkers) && sessionState.unconfirmedColdRestartWorkers.length > 0) {
+    sessionState.unconfirmedColdRestartWorkers = sessionState.unconfirmedColdRestartWorkers.filter((pw) => pw?.workerId !== workerId)
+  }
   syncPersistedWorkers(sessionId)
   const execLabel = settled.executor || formatRoute(effective.executor)
   const planLabel = formatRoute(effective.planner)
@@ -145,7 +149,7 @@ export async function requestStopWorker({
   if (!w || workers.getParentSessionId(workerId) !== sessionId) {
     return { ok: false, error: `Worker "${workerId}" not found for this session.` }
   }
-  if (w.status === 'stopRequested') {
+  if (w.status === 'stopRequested' || (w.status === 'unconfirmed' && w.stopRequestedAt)) {
     return { ok: true, status: w.status, stopRequested: true }
   }
   if (isWorkerActiveStatus(w.status)) {
@@ -171,6 +175,7 @@ export async function requestStopWorker({
     }
     workers.markStopRequested(workerId)
     if (typeof syncPersistedWorkers === 'function') syncPersistedWorkers(sessionId)
+    return { ok: true, status: w.status, stopRequested: true }
   }
   return { ok: true, status: w.status, stopRequested: w.status === 'stopRequested' }
 }
@@ -314,6 +319,17 @@ export function runColdRestartReconcile({
             toModel: '(planner)',
             summary: `Reattached running Worker ${pw.workerId.slice(0, 12)}: ${pw.summary || 'isolated task'}`,
           })
+        } else if (!isConfirmedStopped) {
+          workers.restorePersisted(sessionId, pw, 'unconfirmed')
+          remainingActive.push({ ...pw, status: 'unconfirmed' })
+          if (prevActive.some((a) => a?.workerId === pw.workerId)) {
+            store.pushHistory(sessionId, {
+              type: 'cold_restart',
+              fromModel: pw.executor || '(executor)',
+              toModel: '(planner)',
+              summary: `Worker ${pw.workerId.slice(0, 12)} status unconfirmed after host restart: ${pw.summary || 'isolated task'}`,
+            })
+          }
         } else if (prevActive.some((a) => a?.workerId === pw.workerId)) {
           workers.restorePersisted(sessionId, pw, 'interrupted_restart')
           store.pushHistory(sessionId, {

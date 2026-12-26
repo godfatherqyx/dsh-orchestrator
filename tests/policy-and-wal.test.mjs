@@ -318,7 +318,7 @@ test('cold restart reconciles persisted activeWorkers & direct_exit auto-slims h
 
     const deadList = controller.workers.listForParent('sess-dead')
     assert.equal(deadList.length, 1)
-    assert.equal(deadList[0].status, 'interrupted_restart')
+    assert.equal(deadList[0].status, 'unconfirmed')
 
     // Test direct_exit auto pre-slim at >= 100K
     const agent = {

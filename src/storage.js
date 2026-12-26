@@ -118,6 +118,8 @@ function normalizePersistedWorker(raw) {
     name: typeof raw.name === 'string' ? capString(raw.name, 80) : raw.workerId.trim(),
     summary: typeof raw.summary === 'string' ? capString(raw.summary, 240) : '',
     executor: typeof raw.executor === 'string' ? capString(raw.executor, 120) : '',
+    status: raw.status === 'stopRequested' || raw.status === 'unconfirmed' ? raw.status : 'running',
+    wave: Number.isSafeInteger(raw.wave) && raw.wave > 0 ? raw.wave : 1,
     targetFiles: Array.isArray(raw.targetFiles) ? raw.targetFiles.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 40) : [],
     verifyCommand: typeof raw.verifyCommand === 'string' ? capString(raw.verifyCommand, 300) : '',
     startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : Date.now(),

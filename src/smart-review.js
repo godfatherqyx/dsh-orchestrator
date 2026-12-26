@@ -141,15 +141,15 @@ export function recordTurnOutcome(state, rt, store) {
   } else {
     state.reworkTurns = (state.reworkTurns || 0) + 1
   }
+  const workerBlocked = rt.isolatedWorkersDispatchedInTurn > 0
+    && (rt.isolatedWorkerHadFailureInTurn
+      || rt.isolatedWorkerVerifyFailed
+      || rt.isolatedWorkerVerifyMissed
+      || rt.isolatedWorkerCriteriaOnly
+      || (rt.lastUnverifiedWorkerDetails?.length > 0))
   const positivelyVerified = isContractTurn
     ? rt.contractOutcomeInTurn === 'verified'
-    : (rt.verifyEvidence?.status === 'passed'
-      || (rt.isolatedWorkersDispatchedInTurn > 0
-        && !rt.isolatedWorkerHadFailureInTurn
-        && !rt.isolatedWorkerVerifyFailed
-        && !rt.isolatedWorkerVerifyMissed
-        && !rt.isolatedWorkerCriteriaOnly
-        && !(rt.lastUnverifiedWorkerDetails?.length > 0)))
+    : (!workerBlocked && (rt.verifyEvidence?.status === 'passed' || rt.isolatedWorkersDispatchedInTurn > 0))
   if (positivelyVerified) {
     state.verifiedTurns = (state.verifiedTurns || 0) + 1
   }

@@ -299,13 +299,14 @@ export class OrchestratorController {
     const agent = this._agents.get(sessionId)
     if (agent) this._disposeToolRestriction(agent)
     this.runtime.delete(sessionId)
-    if (this.workers.countRunning(sessionId) === 0) {
+    if (this.workers.countRunning(sessionId) === 0 && !this.#inFlightResumes.has(sessionId)) {
       this.workers.clearParent(sessionId)
     }
   }
 
   _deliveries = new WeakMap()
   #sessionTurnSeq = new Map()
+  #inFlightResumes = new Set()
   #strictAgents = new WeakSet()
   #retiredSessions = new WeakSet()
   #toolRestrictions = new WeakMap()
@@ -2360,6 +2361,17 @@ export class OrchestratorController {
       return { ok: true, queued: true }
     }
 
+    const jobTurnSeq = rt.userTurnSeq || 0
+    const jobConfigGen = rt.configGen || 0
+    const jobPhase = state?.phase || 'planning'
+    const jobStillValid = () =>
+      this.runtime.get(sessionId) === rt
+      && !rt.guardStop
+      && !this._inactiveAgent(agent)
+      && (rt.userTurnSeq || 0) === jobTurnSeq
+      && (rt.configGen || 0) === jobConfigGen
+      && (this.store.getSession(sessionId)?.phase || 'planning') === jobPhase
+
     rt.compactingNow = true
     const switchedToExec = Boolean(effective.executor && validateRouteAvailable(this.llm, effective.executor).ok && this._trySelectModel(agent, effective.executor).ok)
     const ac = new AbortController()
@@ -2381,9 +2393,13 @@ export class OrchestratorController {
     } finally {
       clearTimeout(timer)
       rt.compactingNow = false
-      if (restoreRoute && (switchedToExec || targetRoute)) {
+      if (restoreRoute && (switchedToExec || targetRoute) && jobStillValid()) {
         this._trySelectModel(agent, restoreRoute)
       }
+    }
+
+    if (!jobStillValid()) {
+      return { ok: true, compacted: false, superseded: true }
     }
 
     const savedTokens = compactResult?.shadowedTokenCount || rt.lastBilledInput || 0
@@ -2860,12 +2876,12 @@ export class OrchestratorController {
           error: 'Dedicated Reviewer cannot use mode: "self"; approve concisely or hand off concrete fixes to Executor.',
         }
       }
-      if (this.workers.countRunning(sessionId) > 0) {
+      if (this.workers.countRunning(sessionId) > 0 || (Array.isArray(state.unconfirmedColdRestartWorkers) && state.unconfirmedColdRestartWorkers.length > 0)) {
         return {
           handedOff: false,
           executor: formatRoute(effective.planner),
           summary,
-          error: 'Cannot start mode: "self" while an isolated Worker is still running in this workspace. End your turn now and wait for the automatic Worker completion notice before reviewing or editing.',
+          error: 'Cannot start mode: "self" while an isolated Worker is still running or unconfirmed in this workspace. End your turn now and wait for the automatic Worker completion notice before reviewing or editing.',
         }
       }
       if (normFiles.length > this.plannerSelfMaxFiles) {
@@ -3003,6 +3019,10 @@ export class OrchestratorController {
           const failure = error => ({ handedOff: false, executor: resumeExecutor, summary, error })
           const stale = 'The resume request was sent. Its outcome needs reconciliation. Do not resend automatically.'
           const partial = 'The resume request was sent. Local changes may be incomplete. Reconcile before proceeding. Do not resend automatically.'
+          const resumeWorkspaceRoot = rt.workspaceRoot
+          const resumeOriginTurn = rt.userTurnSeq || 0
+          const resumeOriginTaskId = rt.contract?.taskId || null
+          this.#inFlightResumes.add(sessionId)
           try {
             await subagents.sendMessage(
               agent,
@@ -3012,6 +3032,8 @@ export class OrchestratorController {
             )
           } catch {
             return failure('The resume request outcome is unknown. Reconcile before proceeding. Do not resend automatically.')
+          } finally {
+            this.#inFlightResumes.delete(sessionId)
           }
           let registrationAttempted = false
           try {
@@ -3020,7 +3042,33 @@ export class OrchestratorController {
               : null
             if (!stillOwned() || existing.status !== status || existing.settled !== settled
               || existing.reworkCount !== wave) {
-              this.workers.markUnconfirmed(resumeWorkerId)
+              const marked = this.workers.markUnconfirmed(resumeWorkerId, {
+                targetFiles: effectiveTargets,
+                summary,
+                workspaceRoot: resumeWorkspaceRoot,
+                parentTurnSeq: resumeOriginTurn,
+                taskId: resumeOriginTaskId,
+                advanceWave: true,
+              })
+              if (!marked) {
+                const reReg = this.workers.register(sessionId, {
+                  workerId: resumeWorkerId,
+                  name: existing.name || resumeWorkerId,
+                  summary,
+                  executor: resumeExecutor,
+                  workspaceRoot: resumeWorkspaceRoot,
+                  targetFiles: [...new Set([...(existing.targetFiles || []), ...effectiveTargets])],
+                  verifyCommand: normVerify || existing.verifyCommand,
+                  parentTurnSeq: resumeOriginTurn,
+                  taskId: resumeOriginTaskId,
+                  status: 'unconfirmed',
+                })
+                if (reReg) {
+                  reReg.wave = (existing.wave || 1) + 1
+                  reReg.status = 'unconfirmed'
+                  reReg.settled = false
+                }
+              }
               this._syncPersistedWorkers(sessionId)
               return failure(stale)
             }
@@ -3047,9 +3095,14 @@ export class OrchestratorController {
               rt.plannerSelfScopeWarned = false
             }
             if (sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review') {
-              commitPhaseTransition(state, 'planning')
-              rt.activeReviewKind = null
-              rt.pendingReview = null
+              const planSel = this._trySelectModel(agent, effective.planner)
+              if (planSel.ok) {
+                commitPhaseTransition(state, 'planning')
+                rt.activeReviewKind = null
+                rt.pendingReview = null
+              } else {
+                this.logger?.warn?.('[dsh-orchestrator] Failed to return to Planner after resume (%s)', planSel.error || 'unknown')
+              }
             }
             rt.planningStepsInPhase = 0
             rt.planNudgesSentInPhase = 0
@@ -3221,8 +3274,19 @@ export class OrchestratorController {
           }
         }
 
-        // Parent stays in `planning` with zero model switches and zero switch tax!
-        commitPhaseTransition(state, 'planning')
+        // Parent returns to `planning` (re-selecting Planner when exiting dedicated reviewing phase).
+        if (sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review') {
+          const planSel = this._trySelectModel(agent, effective.planner)
+          if (planSel.ok) {
+            commitPhaseTransition(state, 'planning')
+            rt.activeReviewKind = null
+            rt.pendingReview = null
+          } else {
+            this.logger?.warn?.('[dsh-orchestrator] Failed to return to Planner after spawn (%s)', planSel.error || 'unknown')
+          }
+        } else {
+          commitPhaseTransition(state, 'planning')
+        }
         rt.plannerSelfExecuting = false
         rt.plannerSelfSteps = 0
         rt.plannerSelfModifiedFiles.clear()

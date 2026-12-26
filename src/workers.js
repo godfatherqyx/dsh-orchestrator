@@ -497,7 +497,14 @@ export class IsolatedWorkerRegistry {
    */
   markStopRequested(workerId) {
     const w = this.getWorker(workerId)
-    if (!w || w.settled || w.status !== 'running') return null
+    if (!w || w.settled) return null
+    if (w.status === 'stopRequested') return null
+    if (w.status === 'unconfirmed') {
+      if (w.stopRequestedAt) return null
+      w.stopRequestedAt = Date.now()
+      return w
+    }
+    if (w.status !== 'running') return null
     w.status = 'stopRequested'
     w.stopRequestedAt = Date.now()
     return w
@@ -506,10 +513,28 @@ export class IsolatedWorkerRegistry {
   /**
    * Mark a worker whose external dispatch was accepted but whose outcome/ownership
    * needs reconciliation. Keeps `isWorkerActiveStatus` true so target files stay locked.
+   * Preserves union of existing and newly requested targetFiles.
    */
-  markUnconfirmed(workerId) {
+  markUnconfirmed(workerId, patch = {}) {
     const w = this.getWorker(workerId)
     if (!w) return null
+    if (typeof patch.workspaceRoot === 'string' && patch.workspaceRoot.trim()) {
+      w.workspaceRoot = patch.workspaceRoot.trim()
+    }
+    if (Array.isArray(patch.targetFiles) && patch.targetFiles.length > 0) {
+      const next = patch.targetFiles.map((f) => normalizeFilePath(f, w.workspaceRoot)).filter(Boolean)
+      w.targetFiles = [...new Set([...(w.targetFiles || []), ...next])]
+    }
+    if (typeof patch.summary === 'string' && patch.summary.trim()) {
+      w.summary = patch.summary.trim()
+    }
+    if (patch.advanceWave) {
+      w.wave = (w.wave || 1) + 1
+      w.boundRunId = null
+      w.stopRequestedAt = null
+    }
+    if (Number.isSafeInteger(patch.parentTurnSeq)) w.parentTurnSeq = patch.parentTurnSeq
+    if (patch.taskId !== undefined) w.taskId = typeof patch.taskId === 'string' && patch.taskId ? patch.taskId : null
     w.status = 'unconfirmed'
     w.settled = false
     w.endedAt = null
@@ -629,7 +654,13 @@ export class IsolatedWorkerRegistry {
     })
     if (!w) return null
     if (typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt)) w.startedAt = entry.startedAt
-    if (status !== 'running') {
+    if (Number.isSafeInteger(entry.wave) && entry.wave > 0) w.wave = entry.wave
+    if (status === 'unconfirmed' || status === 'stopRequested') {
+      w.status = status
+      w.settled = false
+      w.endedAt = null
+      w.reattached = true
+    } else if (status !== 'running') {
       w.status = status
       w.settled = true
       w.endedAt = Date.now()
@@ -651,6 +682,7 @@ export class IsolatedWorkerRegistry {
         summary: w.summary,
         executor: w.executor,
         status: w.status,
+        wave: w.wave || 1,
         targetFiles: w.targetFiles.slice(),
         verifyCommand: w.verifyCommand,
         startedAt: w.startedAt,

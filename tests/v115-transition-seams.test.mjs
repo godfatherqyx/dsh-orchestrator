@@ -272,3 +272,114 @@ test('Batch 3 cold recovery: reconcileColdRestart is idempotent across consecuti
   assert.equal(store.getSession('cold-1').phase, 'planning')
   assert.equal(store.getSession('cold-1').history.filter((h) => h.type === 'cold_restart').length, 1)
 })
+
+test('F1-F3 cold unconfirmed: two workers preserve occupancy independently and release only matching one', () => {
+  const store = new OrchestratorStore({ storageDir: process.cwd() })
+  store.scheduleSave = () => {}
+  store.updateGlobal({ defaultEnabled: true, planner, executor })
+  const state = store.ensureSession('cold-2')
+  state.activeWorkers = [
+    { workerId: 'wa', name: 'wa', summary: 'a', executor: 'local/fixture-e', status: 'stopRequested', wave: 1, targetFiles: ['a.js'], startedAt: 1 },
+    { workerId: 'wb', name: 'wb', summary: 'b', executor: 'local/fixture-e', status: 'running', wave: 1, targetFiles: ['b.js'], startedAt: 2 },
+  ]
+  const ctrl = new OrchestratorController({
+    store,
+    getSubagents: () => ({}),
+    llm: { listProviders: () => [{ id: 'local' }], listModels: () => [planner, executor].map((r) => ({ id: r.model })) },
+    logger: { warn() {} },
+  })
+  ctrl.reconcileColdRestart()
+  assert.equal(ctrl.workers.getWorker('wa').status, 'unconfirmed')
+  assert.equal(ctrl.workers.getWorker('wa').settled, false)
+  assert.equal(ctrl.workers.getWorker('wb').status, 'unconfirmed')
+  assert.equal(ctrl.workers.countRunning('cold-2'), 2)
+  assert.equal(ctrl.workers.findOverlaps('cold-2', ['a.js']).length, 1)
+  assert.equal(ctrl.workers.findOverlaps('cold-2', ['b.js']).length, 1)
+  // Release only wa; wb remains unconfirmed and locked.
+  ctrl.onSubagentEnd({ id: 'wa', parentSessionId: 'cold-2', stopReason: 'aborted' })
+  assert.equal(ctrl.workers.getWorker('wa').status, 'stopped')
+  assert.equal(ctrl.workers.getWorker('wb').status, 'unconfirmed')
+  assert.equal(ctrl.workers.countRunning('cold-2'), 1)
+  assert.equal(store.getSession('cold-2').unconfirmedColdRestartWorkers.map((w) => w.workerId).join(','), 'wb')
+})
+
+test('F4-F6 stale accepted resume: preserves union of old and new targets and deduplicates stop requests', async () => {
+  const sending = Promise.withResolvers()
+  const delivered = Promise.withResolvers()
+  const f = setup()
+  assert.equal((await f.handoff('isolated', { targetFiles: ['a.js'] })).handedOff, true)
+  f.end('completed', 'run-1')
+  const origSend = f.ctrl.getSubagents().sendMessage
+  f.ctrl.getSubagents().sendMessage = () => {
+    sending.resolve()
+    return delivered.promise
+  }
+  const pendingResume = f.handoff('isolated', { resumeWorkerId: 'w', targetFiles: ['b.js'], summary: 'move to b', plan: 'edit b' })
+  await sending.promise
+  f.ctrl.forceHandback(f.agent.id, f.agent)
+  delivered.resolve('accepted-msg')
+  const res = await pendingResume
+  assert.equal(res.handedOff, false)
+  assert.equal(f.worker().status, 'unconfirmed')
+  assert.deepEqual(f.worker().targetFiles.sort(), ['a.js', 'b.js'])
+  const stop1 = await f.ctrl.stopWorker(f.agent.id, 'w')
+  const stop2 = await f.ctrl.stopWorker(f.agent.id, 'w')
+  assert.equal(stop1.stopRequested, true)
+  assert.equal(stop2.stopRequested, true)
+  assert.equal(f.calls.stop, 1)
+  f.ctrl.getSubagents().sendMessage = origSend
+})
+
+test('F7 guard: failed Planner model select during reviewing rework does not leave Reviewer in planning', async () => {
+  const reviewer = { provider: 'local', model: 'fixture-r' }
+  const store = new OrchestratorStore({ storageDir: process.cwd() })
+  store.scheduleSave = () => {}
+  store.updateGlobal({
+    defaultEnabled: true,
+    planner,
+    executor,
+    reviewer,
+    finalReview: 'smart',
+    enforceReadOnlyInPlan: true,
+    hideDisallowedToolsInPlan: true,
+  })
+  let route = reviewer
+  let refusePlanner = false
+  const agent = {
+    id: 'parent',
+    session: { id: 'parent', header: {} },
+    status: 'running',
+    model: {
+      current: () => route,
+      select(next) {
+        if (refusePlanner && next.model === planner.model) throw new Error('planner unavailable')
+        route = next
+      },
+    },
+    ctx: { tools: { restrict: () => () => {} } },
+    steer: () => true,
+  }
+  const subagents = {
+    getProvider: (n) => (n === 'spawn' ? { name: n } : null),
+    startActivation: async () => ({ childId: 'wr', name: 'wr', result: new Promise(() => {}), async dispose() {} }),
+  }
+  const ctrl = new OrchestratorController({
+    store,
+    getSubagents: () => subagents,
+    llm: { listProviders: () => [{ id: 'local' }], listModels: () => [planner, executor, reviewer].map((r) => ({ id: r.model })) },
+    logger: { warn() {} },
+  })
+  const state = store.ensureSession('parent')
+  state.phase = 'reviewing'
+  ctrl.onAgentCreated(agent)
+  refusePlanner = true
+  const r = await ctrl.executeHandoff({
+    mode: 'isolated',
+    plan: 'fix',
+    summary: 'fix',
+    targetFiles: ['a.js'],
+  }, { agent, callId: 'hr1', signal: new AbortController().signal })
+  assert.equal(r.handedOff, true)
+  assert.equal(store.getSession('parent').phase, 'reviewing')
+  assert.equal(route.model, reviewer.model)
+})
