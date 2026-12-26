@@ -12,6 +12,7 @@ import {
   mergeBucketsInto,
   pruneTelemetrySessions,
   stepDedupKey,
+  stepPayloadSignature,
 } from './telemetry-ledger.js'
 
 export const DEFAULT_MAX_TELEMETRY_SESSIONS = 100
@@ -45,7 +46,25 @@ export function extractEventUsage(event) {
 }
 
 /** Extract normalized per-step Token & Cache metering from a DSH assistant/message or assistant/attempt usage block. */
-export function extractStepUsage({ turn = 1, step = 1, provider = '', model = '', reasoningEffort = '', role = 'single', usage = {}, durationMs = 0, ts = Date.now(), isAttempt = false }) {
+export function extractStepUsage({
+  turn = 1,
+  step = 1,
+  provider = '',
+  model = '',
+  reasoningEffort = '',
+  role = 'single',
+  usage = {},
+  durationMs = 0,
+  ts = Date.now(),
+  isAttempt = false,
+  eventId = null,
+  seq = null,
+  requestId = null,
+  retryOfRequestId = null,
+  attemptIndex = null,
+  providerRequestId = null,
+  providerBillingId = null,
+}) {
   const uncachedInput = num(usage.inputTokens)
   const cacheRead = num(usage.cacheReadTokens)
   const cacheWrite = num(usage.cacheWriteTokens)
@@ -58,6 +77,14 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
   const cacheHitRate = billedInput > 0 ? cacheRead / billedInput : null
   const normalizedRole = role === 'planner' || role === 'executor' || role === 'reviewer' ? role : 'single'
   const effort = String(reasoningEffort || '').trim()
+  const cleanStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const eid = cleanStr(eventId)
+  const rid = cleanStr(requestId)
+  const retryRid = cleanStr(retryOfRequestId)
+  const provRid = cleanStr(providerRequestId)
+  const provBid = cleanStr(providerBillingId)
+  const validSeq = typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : null
+  const validAttemptIdx = typeof attemptIndex === 'number' && Number.isSafeInteger(attemptIndex) && attemptIndex > 0 ? attemptIndex : null
   return {
     ts,
     turn: num(turn) || 1,
@@ -67,6 +94,13 @@ export function extractStepUsage({ turn = 1, step = 1, provider = '', model = ''
     ...(effort ? { reasoningEffort: effort } : {}),
     role: normalizedRole,
     ...(isAttempt ? { isAttempt: true } : {}),
+    ...(eid ? { eventId: eid } : {}),
+    ...(validSeq !== null ? { seq: validSeq } : {}),
+    ...(rid ? { requestId: rid } : {}),
+    ...(retryRid ? { retryOfRequestId: retryRid } : {}),
+    ...(validAttemptIdx !== null ? { attemptIndex: validAttemptIdx } : {}),
+    ...(provRid ? { providerRequestId: provRid } : {}),
+    ...(provBid ? { providerBillingId: provBid } : {}),
     uncachedInput,
     cacheRead,
     cacheWrite,
@@ -492,6 +526,7 @@ export class TelemetryStore {
     const dir = options.storageDir || defaultStorageDir()
     this.filePath = options.filePath || join(dir, 'telemetry.json')
     this.walPath = `${this.filePath}.wal.jsonl`
+    this.walConflicts = []
     this.maxSessions = options.maxSessions || DEFAULT_MAX_TELEMETRY_SESSIONS
     this.maxStepsPerSession = options.maxStepsPerSession || DEFAULT_MAX_STEPS_PER_SESSION
     this.maxArchivedLedgers = options.maxArchivedLedgers || DEFAULT_MAX_ARCHIVED_LEDGERS
@@ -542,12 +577,22 @@ export class TelemetryStore {
             if (val.prunedBuckets && typeof val.prunedBuckets === 'object') mergeBucketsInto(prunedBuckets, val.prunedBuckets)
             const postLegacyBuckets = Object.create(null)
             if (val.postLegacyBuckets && typeof val.postLegacyBuckets === 'object') mergeBucketsInto(postLegacyBuckets, val.postLegacyBuckets)
+            const cleanSigs = (obj) => {
+              if (!obj || typeof obj !== 'object') return null
+              const out = Object.create(null)
+              for (const [k, v] of Object.entries(obj)) {
+                if (typeof k === 'string' && typeof v === 'string') out[k] = v
+              }
+              return Object.keys(out).length > 0 ? out : null
+            }
+            const archSigs = cleanSigs(val.foldedWalSignatures)
             archivedLedgers[sid] = {
               updatedAt: num(val.updatedAt) || 0,
               prunedBuckets,
               ...(Object.keys(postLegacyBuckets).length > 0 ? { postLegacyBuckets } : {}),
               prunedStepCount: num(val.prunedStepCount),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
+              ...(archSigs ? { foldedWalSignatures: archSigs } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
               ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
               ...(val.cumulativeIncomplete ? { cumulativeIncomplete: true } : {}),
@@ -561,12 +606,21 @@ export class TelemetryStore {
             const prunedBuckets = Object.create(null)
             if (val.prunedBuckets && typeof val.prunedBuckets === 'object') mergeBucketsInto(prunedBuckets, val.prunedBuckets)
             const hasLedgerFields = val.prunedStepCount !== undefined || val.prunedBuckets !== undefined
+            const recSigs = (() => {
+              if (!val.foldedWalSignatures || typeof val.foldedWalSignatures !== 'object') return null
+              const out = Object.create(null)
+              for (const [k, v] of Object.entries(val.foldedWalSignatures)) {
+                if (typeof k === 'string' && typeof v === 'string') out[k] = v
+              }
+              return Object.keys(out).length > 0 ? out : null
+            })()
             const rec = {
               updatedAt: num(val.updatedAt) || Date.now(),
               steps: val.steps.slice(),
               ...(val.prunedBuckets && typeof val.prunedBuckets === 'object' ? { prunedBuckets } : {}),
               ...(val.prunedStepCount !== undefined ? { prunedStepCount: num(val.prunedStepCount) } : {}),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
+              ...(recSigs ? { foldedWalSignatures: recSigs } : {}),
               ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
               ...(val.cumulativeIncomplete || (!hasLedgerFields && val.steps.length >= this.maxStepsPerSession) ? { cumulativeIncomplete: true } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
@@ -637,18 +691,34 @@ export class TelemetryStore {
       return 0
     }
     const existingKeys = new Set()
+    const existingSigs = new Map()
+    this.walConflicts = []
     for (const [sid, rec] of Object.entries(this.data.sessions)) {
       for (const st of (rec?.steps || [])) {
-        existingKeys.add(this._stepDedupKey(sid, st))
+        const k = this._stepDedupKey(sid, st)
+        existingKeys.add(k)
+        existingSigs.set(k, stepPayloadSignature(st))
       }
       for (const fk of (rec?.foldedWalKeys || [])) {
         existingKeys.add(fk)
+      }
+      if (rec?.foldedWalSignatures && typeof rec.foldedWalSignatures === 'object') {
+        for (const [fk, sig] of Object.entries(rec.foldedWalSignatures)) {
+          existingKeys.add(fk)
+          existingSigs.set(fk, sig)
+        }
       }
     }
     if (this.data.archivedLedgers) {
       for (const arch of Object.values(this.data.archivedLedgers)) {
         for (const fk of (arch?.foldedWalKeys || [])) {
           existingKeys.add(fk)
+        }
+        if (arch?.foldedWalSignatures && typeof arch.foldedWalSignatures === 'object') {
+          for (const [fk, sig] of Object.entries(arch.foldedWalSignatures)) {
+            existingKeys.add(fk)
+            existingSigs.set(fk, sig)
+          }
         }
       }
     }
@@ -667,8 +737,25 @@ export class TelemetryStore {
       const entry = item?.entry
       if (!isValidSessionId(sid) || !entry || typeof entry !== 'object') continue
       const key = this._stepDedupKey(sid, entry)
-      if (existingKeys.has(key)) continue
+      const sig = stepPayloadSignature(entry)
+      if (existingKeys.has(key)) {
+        if (existingSigs.has(key) && existingSigs.get(key) !== sig) {
+          this.walConflicts.push({ sid, key })
+          if (!Object.hasOwn(this.data.sessions, sid)) {
+            this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
+          } else {
+            this.data.sessions[sid].cumulativeIncomplete = true
+          }
+          if (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid)) {
+            this.data.archivedLedgers[sid].cumulativeIncomplete = true
+          }
+          this._summaryCache.delete(sid)
+          this.logger?.warn?.(`[dsh-orchestrator] Telemetry WAL event conflict detected for ${sid}; marking session incomplete.`)
+        }
+        continue
+      }
       existingKeys.add(key)
+      existingSigs.set(key, sig)
       if (!Object.hasOwn(this.data.sessions, sid)) {
         this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [] }
       }
@@ -718,6 +805,13 @@ export class TelemetryStore {
     const durationMs = (!isAttempt && startedAt) ? Math.max(0, Date.now() - startedAt) : 0
 
     const source = event.data?.message?.source || {}
+    const eventId = event.eventId ?? event.id ?? event.data?.eventId ?? event.data?.message?.id ?? null
+    const seq = event.seq ?? event.data?.seq ?? null
+    const requestId = event.requestId ?? event.data?.requestId ?? null
+    const retryOfRequestId = event.retryOfRequestId ?? event.data?.retryOfRequestId ?? null
+    const attemptIndex = event.attemptIndex ?? event.data?.attemptIndex ?? null
+    const providerRequestId = event.providerRequestId ?? event.data?.providerRequestId ?? null
+    const providerBillingId = event.providerBillingId ?? event.data?.providerBillingId ?? null
     const entry = extractStepUsage({
       turn,
       step,
@@ -729,6 +823,13 @@ export class TelemetryStore {
       durationMs,
       ts: Date.now(),
       isAttempt,
+      eventId,
+      seq,
+      requestId,
+      retryOfRequestId,
+      attemptIndex,
+      providerRequestId,
+      providerBillingId,
     })
 
     if (!Object.hasOwn(this.data.sessions, sessionId)) {
@@ -740,6 +841,19 @@ export class TelemetryStore {
     }
     if (meta && typeof meta.workerKind === 'string' && meta.workerKind) {
       rec.workerKind = meta.workerKind
+    }
+    const entryKey = this._stepDedupKey(sessionId, entry)
+    const entrySig = stepPayloadSignature(entry)
+    const existingMatch = rec.steps.find((st) => this._stepDedupKey(sessionId, st) === entryKey)
+    if (existingMatch && (entry.eventId || entry.seq !== undefined)) {
+      if (stepPayloadSignature(existingMatch) !== entrySig) {
+        if (!Array.isArray(this.walConflicts)) this.walConflicts = []
+        this.walConflicts.push({ sid: sessionId, key: entryKey })
+        rec.cumulativeIncomplete = true
+        this._summaryCache.delete(sessionId)
+        this.logger?.warn?.(`[dsh-orchestrator] Telemetry event conflict detected for ${sessionId}; marking session incomplete.`)
+      }
+      return existingMatch
     }
     rec.steps.push(entry)
     foldOverflowSteps(rec, this.maxStepsPerSession, { sessionId, extraThresholds: this._extraThresholds() })

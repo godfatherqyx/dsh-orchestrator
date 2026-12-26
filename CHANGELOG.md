@@ -2,6 +2,12 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.2.0-alpha.1 (2026-12-26)
+
+- Added minimal stable event identity support across `telemetry`, `telemetry-ledger` WAL/archive folding, and `benchmark-accounting` (`eventId` / native `seq`, optional `requestId` / `retryOfRequestId` / `attemptIndex` / `providerRequestId` / `providerBillingId`), avoiding timestamp-only dedup collisions while flagging same-ID payload conflicts as incomplete (`walConflicts` / `cumulativeIncomplete` / `event_conflict`).
+- Preserved legacy ledgers without fabricating historical IDs; retained folded WAL signatures across overflow folding and archive eviction.
+- Included all Alpha joint-integration fixes: D1 shared accounting protocol (20/20), D2 boundary regressions (9/9), ordered pre-assigned task comparison (`taskOrderKey`), and unobserved completion claim controls (`claimObservedCount` / `unobservedClaimCount` / `falsePassOrNull`).
+
 ## 1.1.6 (2026-12-26)
 
 `v1.2` Benchmark 准入前维护版：一次性收口 `v1.1.4` 独立复核清单中的全部 **22 项插件断言**（P1–P3、L1–L6、Q1–Q3、V1–V3、A1–A4）与离线比较器 **B1–B8**（`contractMode` 仍默认 `off`；12 RPC 合同不变；未启动任何付费模型评测）：

@@ -9,7 +9,11 @@
 import { calculateStepsCost } from './pricing.js'
 
 function stepDedupKey(sessionId, step, idx) {
+  if (typeof step?.eventId === 'string' && step.eventId.trim()) return step.eventId.trim()
   if (step?.id) return String(step.id)
+  if (typeof step?.seq === 'number' && Number.isSafeInteger(step.seq) && step.seq >= 0) {
+    return `${sessionId}|seq:${step.seq}`
+  }
   if (step?.ts != null && step?.turn != null && step?.step != null) {
     return `${sessionId}|${step.ts}|${step.turn}|${step.step}|${step.provider || ''}|${step.model || ''}|${step.isAttempt ? 1 : 0}`
   }
@@ -33,6 +37,9 @@ function stepContentSignature(step) {
     Number(step?.output ?? 0),
     Number(step?.reasoningTokens ?? 0),
     step?.billedInput ?? null,
+    step?.requestId ?? null,
+    step?.retryOfRequestId ?? null,
+    step?.attemptIndex ?? null,
   ])
 }
 

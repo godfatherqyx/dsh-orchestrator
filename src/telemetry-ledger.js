@@ -10,8 +10,47 @@ export function ledgerNum(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0
 }
 
+export function extractStableEventId(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  if (typeof entry.eventId === 'string' && entry.eventId.trim()) return entry.eventId.trim()
+  if (typeof entry.id === 'string' && entry.id.trim()) return entry.id.trim()
+  if (typeof entry.seq === 'number' && Number.isSafeInteger(entry.seq) && entry.seq >= 0) {
+    return `seq:${entry.seq}`
+  }
+  return null
+}
+
 export function stepDedupKey(sessionId, entry) {
+  const eid = extractStableEventId(entry)
+  if (eid !== null) {
+    return `${sessionId}|eid:${eid}`
+  }
   return `${sessionId}|${entry?.ts || 0}|${entry?.turn || 0}|${entry?.step || 0}|${entry?.provider || ''}|${entry?.model || ''}|${entry?.isAttempt ? 1 : 0}`
+}
+
+export function stepPayloadSignature(entry) {
+  if (!entry || typeof entry !== 'object') return ''
+  const uncachedInput = ledgerNum(entry.uncachedInput)
+  const cacheRead = ledgerNum(entry.cacheRead)
+  const cacheWrite = ledgerNum(entry.cacheWrite)
+  const billedInput = ledgerNum(entry.billedInput ?? (uncachedInput + cacheRead + cacheWrite))
+  return JSON.stringify([
+    entry.role === 'planner' || entry.role === 'executor' || entry.role === 'reviewer' ? entry.role : 'single',
+    String(entry.provider || ''),
+    String(entry.model || ''),
+    ledgerNum(entry.turn) || 1,
+    ledgerNum(entry.step) || 1,
+    Boolean(entry.isAttempt),
+    uncachedInput,
+    cacheRead,
+    cacheWrite,
+    billedInput,
+    ledgerNum(entry.output),
+    ledgerNum(entry.reasoningTokens),
+    typeof entry.requestId === 'string' && entry.requestId.trim() ? entry.requestId.trim() : null,
+    typeof entry.retryOfRequestId === 'string' && entry.retryOfRequestId.trim() ? entry.retryOfRequestId.trim() : null,
+    typeof entry.attemptIndex === 'number' && Number.isSafeInteger(entry.attemptIndex) && entry.attemptIndex > 0 ? entry.attemptIndex : null,
+  ])
 }
 
 /**
@@ -113,14 +152,23 @@ export function mergeBucketsInto(target, source, extraThresholds = []) {
   }
 }
 
-export function recordFoldedWalKey(rec, key) {
+export function recordFoldedWalKey(rec, key, signature = null) {
   if (!rec || !key) return
   if (!Array.isArray(rec.foldedWalKeys)) rec.foldedWalKeys = []
   if (!rec.foldedWalKeys.includes(key)) {
     rec.foldedWalKeys.push(key)
     if (rec.foldedWalKeys.length > MAX_FOLDED_WAL_KEYS) {
-      rec.foldedWalKeys.splice(0, rec.foldedWalKeys.length - MAX_FOLDED_WAL_KEYS)
+      const removed = rec.foldedWalKeys.splice(0, rec.foldedWalKeys.length - MAX_FOLDED_WAL_KEYS)
+      if (rec.foldedWalSignatures && typeof rec.foldedWalSignatures === 'object') {
+        for (const oldKey of removed) delete rec.foldedWalSignatures[oldKey]
+      }
     }
+  }
+  if (typeof signature === 'string' && signature) {
+    if (!rec.foldedWalSignatures || typeof rec.foldedWalSignatures !== 'object') {
+      rec.foldedWalSignatures = Object.create(null)
+    }
+    rec.foldedWalSignatures[key] = signature
   }
 }
 
@@ -140,7 +188,7 @@ export function foldOverflowSteps(rec, maxSteps, { sessionId = '', extraThreshol
   for (const s of overflow) {
     foldStepIntoBuckets(rec.prunedBuckets, s, extraThresholds)
     rec.prunedStepCount = ledgerNum(rec.prunedStepCount) + 1
-    if (sessionId) recordFoldedWalKey(rec, stepDedupKey(sessionId, s))
+    if (sessionId) recordFoldedWalKey(rec, stepDedupKey(sessionId, s), stepPayloadSignature(s))
   }
 }
 
@@ -211,12 +259,17 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       }
       let prunedStepCount = ledgerNum(evicted.prunedStepCount)
       const foldedWalKeys = Array.isArray(evicted.foldedWalKeys) ? evicted.foldedWalKeys.slice() : []
+      const foldedWalSignatures = Object.create(null)
+      if (evicted.foldedWalSignatures && typeof evicted.foldedWalSignatures === 'object') {
+        Object.assign(foldedWalSignatures, evicted.foldedWalSignatures)
+      }
       for (const s of (evicted.steps || [])) {
         foldStepIntoBuckets(ledgerBuckets, s, extraThresholds)
         if (parentFolded) foldStepIntoBuckets(postLegacyBuckets, s, extraThresholds)
         prunedStepCount += 1
         const dk = stepDedupKey(k, s)
         if (!foldedWalKeys.includes(dk)) foldedWalKeys.push(dk)
+        foldedWalSignatures[dk] = stepPayloadSignature(s)
       }
       const foldedChildIds = Array.isArray(evicted.foldedChildIds) ? evicted.foldedChildIds.slice() : []
       if (prevArch) {
@@ -229,16 +282,26 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         for (const fk of prevArch.foldedWalKeys || []) {
           if (!foldedWalKeys.includes(fk)) foldedWalKeys.push(fk)
         }
+        if (prevArch.foldedWalSignatures && typeof prevArch.foldedWalSignatures === 'object') {
+          for (const [fk, sig] of Object.entries(prevArch.foldedWalSignatures)) {
+            if (!Object.hasOwn(foldedWalSignatures, fk)) foldedWalSignatures[fk] = sig
+          }
+        }
       }
       const trimmedWalKeys = foldedWalKeys.length > MAX_FOLDED_WAL_KEYS
         ? foldedWalKeys.slice(-MAX_FOLDED_WAL_KEYS)
         : foldedWalKeys
+      const trimmedWalSignatures = Object.create(null)
+      for (const fk of trimmedWalKeys) {
+        if (Object.hasOwn(foldedWalSignatures, fk)) trimmedWalSignatures[fk] = foldedWalSignatures[fk]
+      }
       data.archivedLedgers[k] = {
         updatedAt: ledgerNum(evicted.updatedAt) || Date.now(),
         prunedBuckets: ledgerBuckets,
         ...(Object.keys(postLegacyBuckets).length > 0 ? { postLegacyBuckets } : {}),
         prunedStepCount,
         ...(trimmedWalKeys.length > 0 ? { foldedWalKeys: trimmedWalKeys } : {}),
+        ...(Object.keys(trimmedWalSignatures).length > 0 ? { foldedWalSignatures: trimmedWalSignatures } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
         ...(parentId ? { parentSessionId: parentId } : {}),
         ...((evicted.cumulativeIncomplete || prevArch?.cumulativeIncomplete) ? { cumulativeIncomplete: true } : {}),
