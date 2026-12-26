@@ -22,6 +22,22 @@ function sanitizeEvents(events) {
     })
 }
 
+function sanitizeAdmissions(admissions) {
+  if (!Array.isArray(admissions)) return []
+  return admissions
+    .filter((a) => a && typeof a === 'object'
+      && typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128
+      && Number.isSafeInteger(a.used) && a.used >= 0
+      && Number.isSafeInteger(a.blocked) && a.blocked >= 0)
+    .slice(-20)
+    .map((a) => ({
+      requestId: a.requestId.trim(),
+      used: a.used,
+      ...(Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? { remaining: a.remaining } : {}),
+      blocked: a.blocked,
+    }))
+}
+
 /**
  * Persistent host-wide `maxHostModelAttempts` counter (`<storageDir>/host-quota.json`).
  * Atomic writes via temp file + rename.
@@ -207,6 +223,7 @@ export class HostQuotaStore {
         used: parsed.used,
         blocked: parsed.blocked,
         events: sanitizeEvents(parsed.events),
+        admissions: sanitizeAdmissions(parsed.admissions),
       }
     } catch {
       this.corrupt = true
@@ -319,7 +336,7 @@ export class HostQuotaStore {
   }
 
   /** Synchronously persist quota state before upstream dispatch (crash-safe). */
-  saveSync({ used, blocked, events, writeFault = false, writeFaultReason = null }) {
+  saveSync({ used, blocked, events, admissions = [], writeFault = false, writeFaultReason = null }) {
     if (this.protectDiskLedger) {
       this.saveSidecarFaultSync({ blocked, reason: writeFaultReason || this.writeFaultReason || 'PROTECTED', usedFloor: used })
       return
@@ -332,6 +349,7 @@ export class HostQuotaStore {
       this.writeFault = false
       this.writeFaultReason = null
     }
+    const safeAdmissions = sanitizeAdmissions(admissions)
     const payload = this.corrupt
       ? JSON.stringify({
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -346,6 +364,7 @@ export class HostQuotaStore {
           used: Number.isSafeInteger(used) && used >= 0 ? used : 0,
           blocked: safeBlocked,
           events: sanitizeEvents(events),
+          ...(safeAdmissions.length > 0 ? { admissions: safeAdmissions } : {}),
           ...(this.writeFault ? { writeFault: true, writeFaultReason: this.writeFaultReason } : {}),
           updatedAt: Date.now(),
         }, null, 2)

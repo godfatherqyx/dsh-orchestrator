@@ -2,7 +2,7 @@
  * Host lifecycle & tool wiring for OrchestratorService, extracted so both index.js
  * and FakeCordisHost contract tests execute the exact same hook/event/tool logic.
  */
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { handleOrchestratorCommand } from './commands.js'
 import { isArtifactPathRequested, IsolationRootError, scanFilesystemArtifactDigests } from './artifact-isolation.js'
 import { CONTRACT_TOOL } from './contract.js'
@@ -479,9 +479,25 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           return { code: e.code, used: e.used, remaining: evRem, blocked: e.blocked }
         })
     : []
+  const admissions = enabled && quotaPersistence && Array.isArray(quotaPersistence.admissions)
+    ? quotaPersistence.admissions
+        .filter((a) => a && typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128
+          && Number.isSafeInteger(a.used) && a.used >= 0 && Number.isSafeInteger(a.blocked) && a.blocked >= 0)
+        .slice(-20)
+        .map((a) => ({
+          requestId: a.requestId.trim(),
+          used: a.used,
+          remaining: Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? a.remaining : Math.max(0, limit - a.used),
+          blocked: a.blocked,
+        }))
+    : []
   function record(code, evRemaining = currentRemaining()) {
     if (events.length === 20) events.shift()
     events.push({ code, used, remaining: code === 'LIMIT_REJECTED' ? 0 : evRemaining, blocked })
+  }
+  function recordAdmission(requestId, evRemaining = currentRemaining()) {
+    if (admissions.length === 20) admissions.shift()
+    admissions.push({ requestId, used, remaining: evRemaining, blocked })
   }
   function persistCurrent(strictThrow = false) {
     if (!quotaPersistence?.onUpdate) return { ok: true }
@@ -492,6 +508,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         writeFault,
         writeFaultReason,
         events: events.map((e) => ({ code: e.code, used: e.used, remaining: e.remaining, blocked: e.blocked })),
+        ...(admissions.length > 0 ? { admissions: admissions.map((a) => ({ ...a })) } : {}),
       })
       return { ok: true }
     } catch (err) {
@@ -505,7 +522,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   }
   let recoverDepth = 0
   let recoverQueue = Promise.resolve()
-  function admit(_options, next) {
+  function admit(options, next) {
     if (recoverDepth > 0) {
       blocked++
       record('LIMIT_REJECTED', 0)
@@ -548,11 +565,21 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       throw limitError()
     }
     // Reserve synchronously before downstream dispatch. Failed attempts never refund a slot.
+    const suppliedRid = typeof options?.requestId === 'string' && options.requestId.trim()
+      ? options.requestId.trim()
+      : (typeof options?.admissionId === 'string' && options.admissionId.trim() ? options.admissionId.trim() : null)
+    const admissionRequestId = suppliedRid && suppliedRid.length <= 128
+      ? suppliedRid
+      : randomBytes(32).toString('hex')
     const prevUsed = used
     const prevEventsLen = events.length
     const prevFirst = events.length === 20 ? events[0] : null
+    const prevAdmLen = admissions.length
+    const prevAdmFirst = admissions.length === 20 ? admissions[0] : null
     used++
-    record('ADMITTED', Math.max(0, limit - used))
+    const nextRemaining = Math.max(0, limit - used)
+    record('ADMITTED', nextRemaining)
+    recordAdmission(admissionRequestId, nextRemaining)
     const saved = persistCurrent(true)
     if (!saved.ok) {
       // Fail closed without inflating `used` when persistence fails before upstream dispatch.
@@ -561,6 +588,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         events.unshift(prevFirst)
       } else {
         events.length = prevEventsLen
+      }
+      if (prevAdmFirst) {
+        admissions.pop()
+        admissions.unshift(prevAdmFirst)
+      } else {
+        admissions.length = prevAdmLen
       }
       used = prevUsed
       writeFault = true
@@ -590,6 +623,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     },
     readHostLlmStreamEvents() {
       if (live) return events.map(event => ({ ...event }))
+    },
+    readHostAdmissions() {
+      if (live) return admissions.map(adm => ({ ...adm }))
     },
     recoverHostQuota({ reason, floorUsed = 0 } = {}) {
       if (!enabled) return Promise.resolve({ ok: false, error: 'Host attempt limit is not enabled.' })

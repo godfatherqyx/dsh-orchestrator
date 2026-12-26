@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { TelemetryStore } from '../src/telemetry.js'
 import { compareStrategyCohorts, evaluateTaskCohort } from '../src/benchmark-accounting.js'
+import { HostQuotaStore } from '../src/quota-store.js'
+import { wireOrchestratorHost } from '../src/host-wiring.js'
 
 function mkEntry({ eventId, seq, ts = 1700000000000, uncachedInput = 100, isAttempt = true, requestId = null, attemptIndex = null }) {
   return {
@@ -511,4 +513,45 @@ test('Beta: reasoningEffort and providerBillingId drift trigger event_conflict; 
   const cmp = compareStrategyCohorts([hostRetry, { ...streamRetry, strategy: 'C' }])
   assert.equal(cmp.winner, null)
   assert.equal(cmp.reason, 'tie')
+})
+
+test('Beta: host admission layer assigns 64-hex requestId, reuses caller-supplied ID, and persists across restart', async () => {
+  const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-adm-rid-'))
+  const qs1 = new HostQuotaStore({ storageDir })
+  const loaded1 = await qs1.load()
+  let admitFn = null
+  const ctx = {
+    effect: (fn) => fn(),
+    on: (name, cb) => { if (name === 'llm/stream') admitFn = cb; return () => {} },
+    tools: { guard: () => () => {}, include: () => () => {} },
+    systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+  }
+  const h1 = wireOrchestratorHost({
+    ctx,
+    controller: { isToolAdmitted: () => false },
+    store: {},
+    telemetry: null,
+    quotaPersistence: {
+      ...loaded1,
+      onUpdate: (state) => qs1.saveSync(state),
+    },
+    defineTool: (x) => x,
+    maxHostModelAttempts: 5,
+  })
+  assert.equal(admitFn({}, () => 'ok'), 'ok')
+  const preset = 'c'.repeat(64)
+  assert.equal(admitFn({ requestId: preset }, () => 'ok'), 'ok')
+  const evs = h1.readHostLlmStreamEvents()
+  const adms = h1.readHostAdmissions()
+  assert.equal(evs.length, 2)
+  assert.equal('requestId' in evs[0], false)
+  assert.equal(adms.length, 2)
+  assert.match(adms[0].requestId, /^[0-9a-f]{64}$/)
+  assert.equal(adms[1].requestId, preset)
+
+  const qs2 = new HostQuotaStore({ storageDir })
+  const loaded2 = await qs2.load()
+  assert.equal(loaded2.admissions.length, 2)
+  assert.equal(loaded2.admissions[0].requestId, adms[0].requestId)
+  assert.equal(loaded2.admissions[1].requestId, preset)
 })
