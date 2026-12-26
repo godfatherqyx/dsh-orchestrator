@@ -125,35 +125,77 @@ for (const [field, mutate] of Object.entries({
   })
 }
 
-test('unobserved completion claim preserves unknown falsePassOrNull while counting claimObservedCount', () => {
-  const cohort = evaluateTaskCohort({
+test('unobserved completion claim controls: all-unknown, known-false, mixed, and unstarted excluded from denominator', () => {
+  const mkStep = (id) => ({
+    id,
+    sessionId: 'root',
+    turn: 1,
+    step: 1,
+    provider: 'fixture',
+    model: 'low',
+    uncachedInput: 1000,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+  })
+  const baseOpts = { budgetCapUsd: 1, pricingOverrides: price }
+
+  // 1. All unobserved
+  const allUnknown = evaluateTaskCohort({
+    ...baseOpts,
     strategy: 'B',
     preassignedTasks: ['t'],
-    budgetCapUsd: 1,
-    pricingOverrides: price,
-    runs: [{
-      taskId: 't',
-      started: true,
-      delivered: true,
-      externalAccepted: true,
-      steps: [{
-        id: 'e1',
-        sessionId: 'root',
-        turn: 1,
-        step: 1,
-        provider: 'fixture',
-        model: 'low',
-        uncachedInput: 1000,
-        cacheRead: 0,
-        cacheWrite: 0,
-        output: 0,
-      }],
-    }],
+    runs: [{ taskId: 't', started: true, delivered: true, externalAccepted: true, steps: [mkStep('e1')] }],
   })
-  assert.equal(cohort.claimObservedCount, 0)
-  assert.equal(cohort.unobservedClaimCount, 1)
-  assert.equal(cohort.falsePassCount, 0)
-  assert.equal(cohort.falsePassOrNull, null)
-  assert.equal(cohort.rows[0].claimObserved, false)
-  assert.equal(cohort.rows[0].internalVerified, null)
+  assert.equal(allUnknown.claimObservedCount, 0)
+  assert.equal(allUnknown.unobservedClaimCount, 1)
+  assert.equal(allUnknown.falsePassCount, 0)
+  assert.equal(allUnknown.falsePassOrNull, null)
+  assert.equal(allUnknown.rows[0].claimObserved, false)
+  assert.equal(allUnknown.rows[0].internalVerified, null)
+
+  // 2. Explicit false is observed
+  const knownFalse = evaluateTaskCohort({
+    ...baseOpts,
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    runs: [{ taskId: 't', started: true, delivered: false, externalAccepted: false, claimedDone: false, steps: [mkStep('e2')] }],
+  })
+  assert.equal(knownFalse.claimObservedCount, 1)
+  assert.equal(knownFalse.unobservedClaimCount, 0)
+  assert.equal(knownFalse.falsePassCount, 0)
+  assert.equal(knownFalse.falsePassOrNull, 0)
+  assert.equal(knownFalse.rows[0].claimObserved, true)
+  assert.equal(knownFalse.rows[0].internalVerified, false)
+
+  // 3. Mixed known + unknown => falsePassOrNull stays null
+  const mixed = evaluateTaskCohort({
+    ...baseOpts,
+    strategy: 'B',
+    preassignedTasks: ['t1', 't2'],
+    runs: [
+      { taskId: 't1', started: true, delivered: true, externalAccepted: false, claimedDone: true, steps: [mkStep('e3')] },
+      { taskId: 't2', started: true, delivered: true, externalAccepted: true, steps: [mkStep('e4')] },
+    ],
+  })
+  assert.equal(mixed.claimObservedCount, 1)
+  assert.equal(mixed.unobservedClaimCount, 1)
+  assert.equal(mixed.falsePassCount, 1)
+  assert.equal(mixed.falsePassOrNull, null)
+
+  // 4. Unstarted excluded from claim denominator
+  const withUnstarted = evaluateTaskCohort({
+    ...baseOpts,
+    strategy: 'B',
+    preassignedTasks: ['t1', 't2'],
+    runs: [
+      { taskId: 't1', started: true, delivered: true, externalAccepted: true, claimedDone: false, steps: [mkStep('e5')] },
+      { taskId: 't2', started: false, unstartedReason: 'budget_exhausted' },
+    ],
+  })
+  assert.equal(withUnstarted.claimObservedCount, 1)
+  assert.equal(withUnstarted.unobservedClaimCount, 0)
+  assert.equal(withUnstarted.unstartedCount, 1)
+  assert.equal(withUnstarted.falsePassCount, 0)
+  assert.equal(withUnstarted.falsePassOrNull, 0)
 })
