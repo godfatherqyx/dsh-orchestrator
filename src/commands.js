@@ -1,4 +1,5 @@
 import { fetchModelCatalog, formatRoute, parseRouteInput, validateRouteAvailable } from './catalog.js'
+import { applySessionModePhase } from './session-transitions.js'
 import { exportTelemetryReport } from './export.js'
 import { calculateStepsCost, extractRuntimeCostsByKey } from './pricing.js'
 import { aggregateSessionTelemetry, summarizeSteps } from './telemetry.js'
@@ -286,10 +287,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'on') {
-    const state = store.ensureSession(sessionId)
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
-    state.entered = true
+    applySessionModePhase(store, sessionId, { enabled: true, entered: true })
     store.updateSession(sessionId, { enabled: true })
     controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
@@ -310,12 +308,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
   }
 
   if (sub === 'off') {
-    const s = store.getSession(sessionId)
-    if (s) {
-      s.phase = 'planning'
-      s.directOnce = false
-      s.executorStepsSinceReview = 0
-    }
+    applySessionModePhase(store, sessionId, { enabled: false })
     store.updateSession(sessionId, { enabled: false })
     controller.bumpConfigGen?.(sessionId)
     const flushErr = await flushPersist()
@@ -609,10 +602,7 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
       }
     }
 
-    const state = store.ensureSession(sessionId)
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
-    state.entered = true
+    applySessionModePhase(store, sessionId, { enabled: true, entered: true })
     store.updateSession(sessionId, {
       enabled: true,
       planner: pRes.route,

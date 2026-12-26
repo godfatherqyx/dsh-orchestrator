@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { join, relative, resolve } from 'node:path'
 
 import { formatRoute, validateRouteAvailable } from './catalog.js'
+import { commitPhaseTransition } from './session-transitions.js'
 import {
   applyContractBind,
   applyContractReview,
@@ -576,8 +577,7 @@ export class ContractRuntime {
       })
       if (rt.guardStop || this.controller._inactiveAgent(agent)) return { kind: 'reject', reason: 'inactive_turn' }
       this.controller._finalizeTurn(state, rt)
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
+      commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
       rt.plannerSelfExecuting = false
       state.updatedAt = Date.now()
       this.controller._trySelectModel(agent, effective.planner)
@@ -608,8 +608,7 @@ export class ContractRuntime {
         }).catch(() => false)
         if (rt.guardStop || this.runtime.get(sessionId) !== rt) return { kind: 'reject', reason: 'inactive_turn' }
         this.controller._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
+        commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
         rt.plannerSelfExecuting = false
         state.updatedAt = Date.now()
         this.controller.syncSessionPhaseTools?.(sessionId)
@@ -695,8 +694,7 @@ export class ContractRuntime {
       }).catch(() => {})
       if (state) {
         this.controller._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
+        commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
         rt.plannerSelfExecuting = false
         state.updatedAt = Date.now()
         const liveAgent = this._agents.get(sessionId)
@@ -749,8 +747,7 @@ export class ContractRuntime {
         const liveAgent = this._agents.get(sessionId)
         if (canAdj && (!liveAgent || this.controller._trySelectModel(liveAgent, effective.planner).ok)) {
           const st = this.store.ensureSession(sessionId)
-          st.phase = 'planning'
-          st.executorStepsSinceReview = 0
+          commitPhaseTransition(st, 'planning', { resetExecutorSteps: true })
           st.updatedAt = Date.now()
           rt.plannerSelfExecuting = false
           rt.contractPendingSpinAdjudicate = {
@@ -1354,8 +1351,7 @@ export class ContractRuntime {
       // already have been replaced. Do not reset the next owner's phase.
       if (stopped()) return false
       this.controller._finalizeTurn(state, rt, delivery)
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
+      commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
       state.updatedAt = Date.now()
       this.controller._trySelectModel(agent, effective.planner)
       this.store.scheduleSave()
@@ -1672,8 +1668,7 @@ export class ContractRuntime {
           })
           if (!preempted) {
             this.controller._finalizeTurn(state, rt)
-            state.phase = 'planning'
-            state.executorStepsSinceReview = 0
+            commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
             rt.plannerSelfExecuting = false
             state.updatedAt = Date.now()
             this.controller._trySelectModel(agent, effective.planner)
@@ -1691,8 +1686,7 @@ export class ContractRuntime {
       rt.contractDedupedFailures = [...preDispatch.dedupedFailures]
       if (!preempted) {
         this.controller._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
+        commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
         rt.plannerSelfExecuting = false
         state.updatedAt = Date.now()
         this.controller._trySelectModel(agent, effective.planner)
@@ -1834,7 +1828,7 @@ export class ContractRuntime {
       if (stopped()) return false
       rt.hadContractLocalFixInTurn = true
       this.controller._trySelectModel(agent, effective.planner)
-      state.phase = 'planning'
+      commitPhaseTransition(state, 'planning')
       rt.plannerSelfExecuting = false
       rt.contractAdjudicationDone = true
       agent.steer?.(this.freezeContractNotice(`[orchestrator: contract adjudicate] Persistent failure on (${decision.evidenceIds.join(', ')}). Provide a targeted technical ruling and re-submit or instruct the Executor.`))
@@ -1862,8 +1856,7 @@ export class ContractRuntime {
         }).catch(() => false)
         if (!reviewCurrent()) return false
         this.controller._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
+        commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
         state.updatedAt = Date.now()
         this.store.scheduleSave()
         return false
@@ -1889,7 +1882,7 @@ export class ContractRuntime {
         return pauseReview('final_review_steer_failed')
       }
       if (!reviewCurrent()) return false
-      state.phase = useDedicated ? 'reviewing' : 'planning'
+      commitPhaseTransition(state, useDedicated ? 'reviewing' : 'planning')
       rt.plannerSelfExecuting = false
       this.controller.syncSessionPhaseTools?.(sessionId, agent)
       reviewWindows.set(contract, {
@@ -1947,8 +1940,7 @@ export class ContractRuntime {
     }
     if (done || partial) rt.contractOutcomeInTurn = done && saved === true ? 'verified' : 'unverified'
     this.controller._finalizeTurn(state, rt, notify?.(saved))
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
+    commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
     state.updatedAt = Date.now()
     this.controller._trySelectModel(agent, effective.planner)
     this.controller.syncSessionPhaseTools?.(sessionId, agent)
@@ -2576,7 +2568,7 @@ export class ContractRuntime {
         return { ok: false, action: 'escalate', error: `Failed to switch model to Planner: ${selRes.error}` }
       }
 
-      state.phase = 'planning'
+      commitPhaseTransition(state, 'planning')
       rt.plannerSelfExecuting = false
       state.executorStepsSinceReview = 0
       rt.contractWriteLocked = false
@@ -3249,7 +3241,7 @@ export class ContractRuntime {
       }
     }
 
-    state.phase = 'executing'
+    commitPhaseTransition(state, 'executing')
     state.activePlan = contract.plan
     state.activePlanSummary = contract.summary
     state.executorStepsSinceReview = 0

@@ -1,5 +1,51 @@
 import { recordTurnOutcome } from './smart-review.js'
 
+const VALID_PHASES = new Set(['planning', 'executing', 'reviewing', 'direct'])
+
+/**
+ * Single synchronous phase commit point for session records.
+ * Validates the target phase, optionally resets executor step counters / timestamps,
+ * and optionally re-projects tool visibility on the same stack.
+ */
+export function commitPhaseTransition(state, nextPhase, {
+  resetExecutorSteps = false,
+  touch = false,
+  sessionId = null,
+  agent = null,
+  syncTools = null,
+} = {}) {
+  if (!state) return null
+  if (!VALID_PHASES.has(nextPhase)) {
+    throw new Error(`Invalid session phase transition: ${String(nextPhase)}`)
+  }
+  state.phase = nextPhase
+  if (resetExecutorSteps) {
+    state.executorStepsSinceReview = 0
+  }
+  if (touch) {
+    state.updatedAt = Date.now()
+  }
+  const targetSessionId = sessionId || state?.sessionId || agent?.id || null
+  if (targetSessionId && typeof syncTools === 'function') {
+    syncTools(targetSessionId, agent)
+  }
+  return nextPhase
+}
+
+/**
+ * Shared mode-change phase reset used by both slash commands and RPC handlers.
+ */
+export function applySessionModePhase(store, sessionId, { enabled, entered = false } = {}) {
+  const state = enabled ? store.ensureSession(sessionId) : store.getSession(sessionId)
+  if (!state) return null
+  if (entered) state.entered = true
+  if (enabled === false || enabled === true) {
+    state.directOnce = false
+  }
+  commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
+  return state
+}
+
 /**
  * Reset turn-scoped runtime fields after turn outcome has been recorded.
  * Preserves session ownership fields (`userTurnSeq`, `configGen`, `guardStop`,

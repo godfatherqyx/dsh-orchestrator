@@ -1,5 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { OrchestratorController } from '../src/state-machine.js'
 import { OrchestratorStore } from '../src/storage.js'
 
@@ -231,4 +233,42 @@ test('R5: interrupt ack sets stopRequested and keeps target locked until termina
   assert.equal(f.worker().status, 'stopped')
   assert.equal(f.ctrl.workers.countRunning('parent'), 0)
   assert.equal((await f.handoff('inline')).handedOff, true)
+})
+
+test('Batch 4 guard: only session-transitions, storage, and strict-turn may write .phase directly', () => {
+  const allowed = new Set(['session-transitions.js', 'storage.js', 'strict-turn.js'])
+  const srcDir = join(process.cwd(), 'src')
+  const violations = []
+  for (const file of readdirSync(srcDir)) {
+    if (!file.endsWith('.js') || allowed.has(file)) continue
+    const text = readFileSync(join(srcDir, file), 'utf8')
+    const lines = text.split('\n')
+    lines.forEach((line, idx) => {
+      if (/\b(?:state|s|st|base|session)\.phase\s*=\s*[^=]/.test(line)) {
+        violations.push(`${file}:${idx + 1}: ${line.trim()}`)
+      }
+    })
+  }
+  assert.deepEqual(violations, [], `Unexpected direct .phase assignments:\n${violations.join('\n')}`)
+})
+
+test('Batch 3 cold recovery: reconcileColdRestart is idempotent across consecutive calls', () => {
+  const store = new OrchestratorStore({ storageDir: process.cwd() })
+  store.scheduleSave = () => {}
+  store.updateGlobal({ defaultEnabled: true, planner, executor })
+  const state = store.ensureSession('cold-1')
+  state.phase = 'executing'
+  state.executorStepsSinceReview = 3
+  state.handoffsInTurn = 1
+  const ctrl = new OrchestratorController({
+    store,
+    llm: { listProviders: () => [{ id: 'local' }], listModels: () => [planner, executor].map((r) => ({ id: r.model })) },
+    logger: { warn() {} },
+  })
+  const first = ctrl.reconcileColdRestart()
+  const second = ctrl.reconcileColdRestart()
+  assert.equal(first, 1)
+  assert.equal(second, 0)
+  assert.equal(store.getSession('cold-1').phase, 'planning')
+  assert.equal(store.getSession('cold-1').history.filter((h) => h.type === 'cold_restart').length, 1)
 })

@@ -1,5 +1,7 @@
 import { evaluateExecutionEfficiency } from './policy.js'
 import { formatRoute } from './catalog.js'
+import { commitPhaseTransition } from './session-transitions.js'
+import { rememberColdGuardStop } from './task-progress.js'
 import { isWorkerActiveStatus, mapStopReasonToWorkerStatus } from './workers.js'
 
 /**
@@ -200,4 +202,157 @@ export async function requestStopAllWorkers({
   if (changed && typeof syncPersistedWorkers === 'function') {
     syncPersistedWorkers(sessionId)
   }
+}
+
+/**
+ * Reconcile durable session/contract/worker state once at plugin init.
+ * Safe to call repeatedly: only touches sessions still marked executing/reviewing
+ * or direct-once, and tracks unconfirmed worker stops conservatively.
+ */
+export function runColdRestartReconcile({
+  store,
+  contracts,
+  workers,
+  getSubagents,
+  runtimeFor,
+  clearRuntime,
+} = {}) {
+  let reconciled = 0
+  const subagents = typeof getSubagents === 'function' ? getSubagents() : null
+  const unconfirmedWorkerSessions = new Set()
+  for (const [sessionId, state] of Object.entries(store.data.sessions || {})) {
+    if (!state) continue
+    const ledger = contracts?.loadSessionSync?.(sessionId)
+    if (ledger?.pendingActionId) {
+      store.pushHistory(sessionId, {
+        type: 'cold_restart',
+        fromModel: '(contract)',
+        toModel: '(planner)',
+        summary: `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`,
+      })
+      reconciled += 1
+    } else if (ledger && !ledger.pendingActionId && (ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
+      const pausedLedger = contracts?.pauseActiveOnColdRestartSync?.(sessionId)
+      if (pausedLedger) {
+        store.pushHistory(sessionId, {
+          type: 'cold_restart',
+          fromModel: '(contract)',
+          toModel: '(planner)',
+          summary: `Cold restart: interrupted contract ${pausedLedger.taskId} paused (${pausedLedger.verificationStatus}); review or re-submit from Planning`,
+        })
+        reconciled += 1
+      }
+    }
+
+    const prevActive = Array.isArray(state.activeWorkers) ? state.activeWorkers : []
+    const prevUnconfirmed = Array.isArray(state.unconfirmedColdRestartWorkers) ? state.unconfirmedColdRestartWorkers : []
+    const workersToCheck = []
+    const seenWorkerIds = new Set()
+    for (const pw of [...prevActive, ...prevUnconfirmed]) {
+      if (!pw?.workerId || seenWorkerIds.has(pw.workerId)) continue
+      seenWorkerIds.add(pw.workerId)
+      workersToCheck.push(pw)
+    }
+    if (workersToCheck.length > 0) {
+      const remainingActive = []
+      const nextUnconfirmed = []
+      for (const pw of workersToCheck) {
+        let hostStatus = null
+        let queryThrew = false
+        try {
+          if (subagents && typeof subagents.getStatus === 'function') {
+            hostStatus = subagents.getStatus(pw.workerId)
+          } else if (subagents && typeof subagents.list === 'function') {
+            const list = subagents.list()
+            if (Array.isArray(list)) hostStatus = list.find((item) => (item?.childId || item?.id || item?.sessionId) === pw.workerId) || null
+          }
+        } catch {
+          hostStatus = null
+          queryThrew = true
+        }
+        const isAlive = Boolean(hostStatus && (hostStatus.status === 'running' || hostStatus.running === true || hostStatus.active === true))
+        const isConfirmedStopped = Boolean(
+          !queryThrew
+          && hostStatus
+          && !isAlive
+          && hostStatus.status !== 'unknown'
+          && (hostStatus.status === 'stopped'
+            || hostStatus.status === 'completed'
+            || hostStatus.status === 'failed'
+            || hostStatus.status === 'cancelled'
+            || hostStatus.status === 'exited'
+            || hostStatus.status === 'interrupted'
+            || hostStatus.running === false
+            || hostStatus.active === false),
+        )
+        if (!isAlive && !isConfirmedStopped) {
+          unconfirmedWorkerSessions.add(sessionId)
+          nextUnconfirmed.push(pw)
+        }
+        if (isAlive) {
+          workers.restorePersisted(sessionId, pw, 'running')
+          remainingActive.push(pw)
+          store.pushHistory(sessionId, {
+            type: 'worker_reattached',
+            fromModel: pw.executor || '(executor)',
+            toModel: '(planner)',
+            summary: `Reattached running Worker ${pw.workerId.slice(0, 12)}: ${pw.summary || 'isolated task'}`,
+          })
+        } else if (prevActive.some((a) => a?.workerId === pw.workerId)) {
+          workers.restorePersisted(sessionId, pw, 'interrupted_restart')
+          store.pushHistory(sessionId, {
+            type: 'cold_restart',
+            fromModel: pw.executor || '(executor)',
+            toModel: '(planner)',
+            summary: `Worker ${pw.workerId.slice(0, 12)} interrupted by host restart: ${pw.summary || 'isolated task'}`,
+          })
+        }
+        reconciled += 1
+      }
+      state.activeWorkers = remainingActive
+      state.unconfirmedColdRestartWorkers = nextUnconfirmed
+      state.updatedAt = Date.now()
+    }
+
+    if (state.phase === 'direct') {
+      if (state.directOnce) {
+        commitPhaseTransition(state, 'planning', { touch: true })
+        state.directOnce = false
+        reconciled += 1
+      }
+      continue
+    }
+    if (state.phase !== 'executing' && state.phase !== 'reviewing') continue
+    const prevPhase = state.phase
+    commitPhaseTransition(state, 'planning', { resetExecutorSteps: true, touch: true })
+    state.handoffsInTurn = 0
+    store.pushHistory(sessionId, {
+      type: 'cold_restart',
+      fromModel: prevPhase === 'reviewing' ? '(reviewer)' : '(executor)',
+      toModel: '(planner)',
+      summary: 'Cold restart: resumed in Planning phase (runtime counters were not persisted)',
+    })
+    clearRuntime(sessionId)
+    reconciled += 1
+  }
+  for (const [sessionId] of Object.entries(store.data.sessions || {})) {
+    const ledger = contracts?.loadSessionSync?.(sessionId)
+    if (ledger && (ledger.pendingActionId || ledger.workStatus === 'paused' || ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
+      const rt = runtimeFor(sessionId)
+      rt.coldRestartPendingInfo = {
+        taskId: ledger.taskId || null,
+        generation: Number(ledger.generation || 1),
+        actionId: ledger.pendingActionId || null,
+        verificationStatus: ledger.verificationStatus || 'unverified',
+        pendingCheckIds: (Array.isArray(ledger.checks) ? ledger.checks : [])
+          .filter((c) => c && c.when !== 'before' && c.status !== 'passed')
+          .map((c) => c.id),
+        unconfirmedWorkerStop: unconfirmedWorkerSessions.has(sessionId),
+        noticePending: true,
+      }
+      rememberColdGuardStop(contracts, sessionId, rt, ledger)
+    }
+  }
+  if (reconciled > 0) store.scheduleSave()
+  return reconciled
 }

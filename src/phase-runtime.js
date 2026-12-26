@@ -7,6 +7,7 @@ import {
   isToolHiddenInReadOnlyPhase,
 } from './protocol.js'
 import { progressIdentity } from './task-progress.js'
+import { commitPhaseTransition } from './session-transitions.js'
 
 /** Create a fresh per-session runtime state object. */
 export function createSessionRuntime() {
@@ -274,8 +275,7 @@ export function stopOrdinaryTurnOnGuardViolation(controller, agent, { toolName =
   }
   const state = controller.store.ensureSession(sessionId)
   if (state.phase === 'executing' || state.phase === 'reviewing') {
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
+    commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
   }
   rt.plannerSelfExecuting = false
   state.updatedAt = Date.now()

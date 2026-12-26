@@ -7,6 +7,7 @@
  * injected explicitly; no `ctx` or host service is imported.
  */
 import { classifyRoute, fetchModelCatalog, suggestDefaultPair } from './catalog.js'
+import { applySessionModePhase } from './session-transitions.js'
 import {
   attachCatalogPricing,
   calculateOrchestratorSavings,
@@ -723,18 +724,9 @@ export function createOrchestratorRemote({
       const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch
       const restore = snapshotSession(sessionId)
       if (effectivePatch?.enabled === true) {
-        const state = store.ensureSession(sessionId)
-        state.entered = true
-        state.phase = 'planning'
-        state.directOnce = false
-        state.executorStepsSinceReview = 0
+        applySessionModePhase(store, sessionId, { enabled: true, entered: true })
       } else if (effectivePatch?.enabled === false) {
-        const state = store.getSession(sessionId)
-        if (state) {
-          state.phase = 'planning'
-          state.directOnce = false
-          state.executorStepsSinceReview = 0
-        }
+        applySessionModePhase(store, sessionId, { enabled: false })
       }
       store.updateSession(sessionId, effectivePatch)
       controller.bumpConfigGen?.(sessionId)

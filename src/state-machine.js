@@ -73,11 +73,16 @@ import {
 import {
   requestStopAllWorkers,
   requestStopWorker,
+  runColdRestartReconcile,
   settleWorkerWave,
 } from './worker-lifecycle.js'
 import {
+  commitPhaseTransition,
   finishOrdinaryTurn,
 } from './session-transitions.js'
+import {
+  runIdleCompaction,
+} from './turn-lifecycle.js'
 import { isValidSessionId } from './storage.js'
 import { progressIdentity, readTaskProgress, rememberColdGuardStop, trackDelivery } from './task-progress.js'
 
@@ -557,147 +562,14 @@ export class OrchestratorController {
    */
   reconcileColdRestart() {
     this._deliveries = new WeakMap()
-    let reconciled = 0
-    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
-    const unconfirmedWorkerSessions = new Set()
-    for (const [sessionId, state] of Object.entries(this.store.data.sessions || {})) {
-      if (!state) continue
-      const ledger = this.contracts?.loadSessionSync?.(sessionId)
-      if (ledger?.pendingActionId) {
-        this.store.pushHistory(sessionId, {
-          type: 'cold_restart',
-          fromModel: '(contract)',
-          toModel: '(planner)',
-          summary: `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`,
-        })
-        reconciled += 1
-      } else if (ledger && !ledger.pendingActionId && (ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
-        const pausedLedger = this.contracts?.pauseActiveOnColdRestartSync?.(sessionId)
-        if (pausedLedger) {
-          this.store.pushHistory(sessionId, {
-            type: 'cold_restart',
-            fromModel: '(contract)',
-            toModel: '(planner)',
-            summary: `Cold restart: interrupted contract ${pausedLedger.taskId} paused (${pausedLedger.verificationStatus}); review or re-submit from Planning`,
-          })
-          reconciled += 1
-        }
-      }
-
-      const prevActive = Array.isArray(state.activeWorkers) ? state.activeWorkers : []
-      const prevUnconfirmed = Array.isArray(state.unconfirmedColdRestartWorkers) ? state.unconfirmedColdRestartWorkers : []
-      const workersToCheck = []
-      const seenWorkerIds = new Set()
-      for (const pw of [...prevActive, ...prevUnconfirmed]) {
-        if (!pw?.workerId || seenWorkerIds.has(pw.workerId)) continue
-        seenWorkerIds.add(pw.workerId)
-        workersToCheck.push(pw)
-      }
-      if (workersToCheck.length > 0) {
-        const remainingActive = []
-        const nextUnconfirmed = []
-        for (const pw of workersToCheck) {
-          let hostStatus = null
-          let queryThrew = false
-          try {
-            if (subagents && typeof subagents.getStatus === 'function') {
-              hostStatus = subagents.getStatus(pw.workerId)
-            } else if (subagents && typeof subagents.list === 'function') {
-              const list = subagents.list()
-              if (Array.isArray(list)) hostStatus = list.find((item) => (item?.childId || item?.id || item?.sessionId) === pw.workerId) || null
-            }
-          } catch {
-            hostStatus = null
-            queryThrew = true
-          }
-          const isAlive = Boolean(hostStatus && (hostStatus.status === 'running' || hostStatus.running === true || hostStatus.active === true))
-          const isConfirmedStopped = Boolean(
-            !queryThrew
-            && hostStatus
-            && !isAlive
-            && hostStatus.status !== 'unknown'
-            && (hostStatus.status === 'stopped'
-              || hostStatus.status === 'completed'
-              || hostStatus.status === 'failed'
-              || hostStatus.status === 'cancelled'
-              || hostStatus.status === 'exited'
-              || hostStatus.status === 'interrupted'
-              || hostStatus.running === false
-              || hostStatus.active === false),
-          )
-          if (!isAlive && !isConfirmedStopped) {
-            unconfirmedWorkerSessions.add(sessionId)
-            nextUnconfirmed.push(pw)
-          }
-          if (isAlive) {
-            this.workers.restorePersisted(sessionId, pw, 'running')
-            remainingActive.push(pw)
-            this.store.pushHistory(sessionId, {
-              type: 'worker_reattached',
-              fromModel: pw.executor || '(executor)',
-              toModel: '(planner)',
-              summary: `Reattached running Worker ${pw.workerId.slice(0, 12)}: ${pw.summary || 'isolated task'}`,
-            })
-          } else if (prevActive.some((a) => a?.workerId === pw.workerId)) {
-            this.workers.restorePersisted(sessionId, pw, 'interrupted_restart')
-            this.store.pushHistory(sessionId, {
-              type: 'cold_restart',
-              fromModel: pw.executor || '(executor)',
-              toModel: '(planner)',
-              summary: `Worker ${pw.workerId.slice(0, 12)} interrupted by host restart: ${pw.summary || 'isolated task'}`,
-            })
-          }
-          reconciled += 1
-        }
-        state.activeWorkers = remainingActive
-        state.unconfirmedColdRestartWorkers = nextUnconfirmed
-        state.updatedAt = Date.now()
-      }
-
-      if (state.phase === 'direct') {
-        if (state.directOnce) {
-          state.phase = 'planning'
-          state.directOnce = false
-          state.updatedAt = Date.now()
-          reconciled += 1
-        }
-        continue
-      }
-      if (state.phase !== 'executing' && state.phase !== 'reviewing') continue
-      const prevPhase = state.phase
-      state.phase = 'planning'
-      state.executorStepsSinceReview = 0
-      state.handoffsInTurn = 0
-      state.updatedAt = Date.now()
-      this.store.pushHistory(sessionId, {
-        type: 'cold_restart',
-        fromModel: prevPhase === 'reviewing' ? '(reviewer)' : '(executor)',
-        toModel: '(planner)',
-        summary: 'Cold restart: resumed in Planning phase (runtime counters were not persisted)',
-      })
-      this.clearRuntime(sessionId)
-      reconciled += 1
-    }
-    for (const [sessionId] of Object.entries(this.store.data.sessions || {})) {
-      const ledger = this.contracts?.loadSessionSync?.(sessionId)
-      if (ledger && (ledger.pendingActionId || ledger.workStatus === 'paused' || ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
-        const rt = this._runtimeFor(sessionId)
-        rt.coldRestartPendingInfo = {
-          taskId: ledger.taskId || null,
-          generation: Number(ledger.generation || 1),
-          actionId: ledger.pendingActionId || null,
-          verificationStatus: ledger.verificationStatus || 'unverified',
-          pendingCheckIds: (Array.isArray(ledger.checks) ? ledger.checks : [])
-            .filter((c) => c && c.when !== 'before' && c.status !== 'passed')
-            .map((c) => c.id),
-          unconfirmedWorkerStop: unconfirmedWorkerSessions.has(sessionId),
-          noticePending: true,
-        }
-        rememberColdGuardStop(this.contracts, sessionId, rt, ledger)
-      }
-    }
-    if (reconciled > 0) this.store.scheduleSave()
-    return reconciled
+    return runColdRestartReconcile({
+      store: this.store,
+      contracts: this.contracts,
+      workers: this.workers,
+      getSubagents: this.getSubagents,
+      runtimeFor: (sid) => this._runtimeFor(sid),
+      clearRuntime: (sid) => this.clearRuntime(sid),
+    })
   }
 
   getSnapshot(sessionId) {
@@ -958,7 +830,7 @@ export class OrchestratorController {
       rt.toolErrorsInTurn = 0
       this._resetDirectRuntime(rt)
 
-      state.phase = 'direct'
+      commitPhaseTransition(state, 'direct')
       state.directOnce = nextOnce
       state.executorStepsSinceReview = 0
       state.entered = true
@@ -992,7 +864,7 @@ export class OrchestratorController {
       if (!selRes.ok) return { ok: false, error: selRes.error }
     }
     const wasDirect = state.phase === 'direct'
-    state.phase = 'planning'
+    commitPhaseTransition(state, 'planning')
     state.directOnce = false
     state.executorStepsSinceReview = 0
     state.updatedAt = Date.now()
@@ -1089,7 +961,7 @@ export class OrchestratorController {
     rt.contractWriteLocked = true
     rt.contractOutcomeInTurn = 'guard_violation'
     const state = this.store.ensureSession(sessionId)
-    state.phase = 'planning'
+    commitPhaseTransition(state, 'planning')
     state.activePlan = state.activePlanSummary = null
     state.executorStepsSinceReview = state.handoffsInTurn = 0
     state.updatedAt = Date.now()
@@ -1232,8 +1104,7 @@ export class OrchestratorController {
       })
     }
 
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
+    commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
     state.handoffsInTurn = 0
     state.entered = true
     state.updatedAt = Date.now()
@@ -1788,7 +1659,7 @@ export class OrchestratorController {
         const errMsg = String(rawMsg).trim().replace(/\s+/g, ' ').slice(0, 220)
         if (state?.phase === 'planning' && rt.lastErroredCheckpoint && rt.lastErroredCheckpoint.step === rt.lastStepEnded) {
           const cp = rt.lastErroredCheckpoint
-          state.phase = 'executing'
+          commitPhaseTransition(state, 'executing')
           state.executorStepsSinceReview = Math.max(0, (cp.prevStepsSinceReview || 1) - 1)
           if (Array.isArray(state.history) && state.history.at(-1)?.type === cp.historyType) {
             state.history.pop()
@@ -1956,7 +1827,7 @@ export class OrchestratorController {
               if (liveAgent?.model && !this._trySelectModel(liveAgent, effective.planner).ok) {
                 return
               }
-              state.phase = 'planning'
+              commitPhaseTransition(state, 'planning')
               state.directOnce = false
               state.executorStepsSinceReview = 0
               state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
@@ -2011,8 +1882,7 @@ export class OrchestratorController {
             if (liveAgent?.model && !this._trySelectModel(liveAgent, effective.planner).ok) {
               return
             }
-            state.phase = 'planning'
-            state.executorStepsSinceReview = 0
+            commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
             state.autoFailoverCount = (state.autoFailoverCount || 0) + 1
             state.updatedAt = Date.now()
             rt.hadAutoFailoverInTurn = true
@@ -2080,8 +1950,7 @@ export class OrchestratorController {
       rt.lastErroredCheckpoint = null
     }
 
-    state.phase = 'planning'
-    state.executorStepsSinceReview = 0
+    commitPhaseTransition(state, 'planning', { resetExecutorSteps: true })
     // Scheduled checkpoints must NOT consume handoffsInTurn budget (only explicit handoffs count).
     state.updatedAt = Date.now()
 
@@ -2194,9 +2063,7 @@ export class OrchestratorController {
         })
         return false
       }
-      state.phase = dedicated ? 'reviewing' : 'planning'
-      state.executorStepsSinceReview = 0
-      state.updatedAt = Date.now()
+      commitPhaseTransition(state, dedicated ? 'reviewing' : 'planning', { resetExecutorSteps: true, touch: true })
       this.syncSessionPhaseTools(sessionId, agent)
       rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
       rt.activeReviewKind = 'final_review'
@@ -2277,8 +2144,7 @@ export class OrchestratorController {
       this._resetDirectRuntime(rt)
       if (state.directOnce) {
         state.directOnce = false
-        state.phase = 'planning'
-        state.updatedAt = Date.now()
+        commitPhaseTransition(state, 'planning', { touch: true })
         this.store.pushHistory(sessionId, {
           type: 'direct_exit',
           fromModel: formatRoute(effective.executor),
@@ -2433,137 +2299,22 @@ export class OrchestratorController {
    * is idle and still on the cheap Executor model, then switches to Planner or triggers Final Review.
    */
   async onAgentStatus(agent, status) {
-    if (status !== 'idle' || !agent?.id || this._inactiveAgent(agent)) return
-    if (this.isSubagentSession(agent)) return
-    const sessionId = agent.id
-    const rt = this.runtime.get(sessionId)
-    if (!rt?.pendingIdleCompact || rt.compactingNow || rt.guardStop) return
-
-    const job = rt.pendingIdleCompact
-    rt.pendingIdleCompact = null
-    rt.compactingNow = true
-
-    const compaction = typeof this.getCompaction === 'function' ? this.getCompaction() : null
-    let compactResult = null
-    if (compaction && typeof compaction.compactNow === 'function') {
-      if (job.selectExecutorFirst && job.executorRoute && validateRouteAvailable(this.llm, job.executorRoute).ok) {
-        this._trySelectModel(agent, job.executorRoute)
-      }
-      const ac = new AbortController()
-      let timer
-      const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          ac.abort()
-          reject(new Error(`Idle compaction timed out after ${this.compactTimeoutMs}ms`))
-        }, this.compactTimeoutMs)
-      })
-      try {
-        compactResult = await Promise.race([
-          Promise.resolve(compaction.compactNow(agent, ac.signal)),
-          timeoutPromise,
-        ])
-      } catch (err) {
-        this.logger?.warn?.('[dsh-orchestrator] Idle pre-return compaction failed: %s', err instanceof Error ? err.message : String(err))
-      } finally {
-        clearTimeout(timer)
-        rt.compactingNow = false
-      }
-    } else {
-      rt.compactingNow = false
-    }
-
-    const effective = this.store.getEffective(sessionId)
-    if (!this.isReady(effective)) return
-    const state = this.store.getSession(sessionId)
-    if (!state) return
-
-    // Guard against stale compaction finishing after a new user turn or mode/phase change.
-    if (
-      rt.guardStop || this.runtime.get(sessionId) !== rt || this._inactiveAgent(agent)
-      || (rt.userTurnSeq || 0) !== job.turnSeq
-      || (rt.configGen || 0) !== job.configGen
-      || state.phase !== job.expectedPhase
-    ) {
-      return
-    }
-
-    if (compactResult) {
-      const savedK = compactResult.shadowedTokenCount
-        ? Math.round(compactResult.shadowedTokenCount / 1000)
-        : Math.round((job.tokens || 0) / 1000)
-      const histType = job.reason === 'cliff_compact'
-        ? 'cliff_compact'
-        : (job.reason === 'pre_switch' ? 'pre_switch_compact' : (job.reason === 'manual' ? 'manual_compact' : 'pre_return_compact'))
-      const summary = job.reason === 'cliff_compact'
-        ? `Auto-slimmed ~${savedK}K before ${Math.round((job.cliffTokens || 0) / 1000)}K price cliff`
-        : `Compacted ~${savedK}K via host compaction before ${formatRoute(job.targetRoute || effective.planner)}`
-      this.store.pushHistory(sessionId, {
-        type: histType,
-        fromModel: formatRoute(job.executorRoute),
-        toModel: formatRoute(job.executorRoute),
-        summary,
-      })
-      rt.lastBilledInput = 0
-    }
-
-    if (job.enterFinalReview) {
-      const reviewerRoute = effective.reviewer || null
-      const reviewerSel = reviewerRoute ? toModelSelection(reviewerRoute) : null
-      let useDedicatedReviewer = Boolean(job.useDedicatedReviewer && reviewerRoute && reviewerSel && validateRouteAvailable(this.llm, reviewerRoute).ok)
-      let targetRoute = useDedicatedReviewer ? reviewerRoute : effective.planner
-      let selRes = this._trySelectModel(agent, targetRoute)
-      if (!selRes.ok && useDedicatedReviewer) {
-        this.logger?.warn?.('[dsh-orchestrator] Dedicated reviewer switch failed (%s), falling back to Planner', selRes.error || 'unknown')
-        useDedicatedReviewer = false
-        targetRoute = effective.planner
-        selRes = this._trySelectModel(agent, targetRoute)
-      }
-      if (!selRes.ok) {
-        this._finalizeTurn(state, rt)
-        state.phase = 'planning'
-        state.executorStepsSinceReview = 0
-        state.updatedAt = Date.now()
-        this.syncSessionPhaseTools(sessionId, agent)
-        this.store.scheduleSave()
-        return
-      }
-      state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
-      state.executorStepsSinceReview = 0
-      state.updatedAt = Date.now()
-      this.syncSessionPhaseTools(sessionId, agent)
-      rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
-      rt.activeReviewKind = 'final_review'
-      rt.compactedBeforeReturn = false
-      rt.compactedBeforeFinalReview = false
-      this.store.pushHistory(sessionId, {
-        type: 'final_review',
-        fromModel: formatRoute(job.executorRoute),
-        toModel: formatRoute(targetRoute),
-        summary: job.planSummary || state.activePlanSummary || 'Final review',
-      })
-      this.store.scheduleSave()
-      const notice = buildReviewNotice('final_review', {
-        executor: formatRoute(job.executorRoute),
-        reviewer: useDedicatedReviewer ? formatRoute(reviewerRoute) : undefined,
-        dedicatedReviewer: useDedicatedReviewer,
-        compacted: Boolean(compactResult),
-        planSummary: job.planSummary || state.activePlanSummary,
-        verification: job.verification || rt.verifyEvidence,
-      })
-      if (typeof agent.followup === 'function') {
-        agent.followup(notice)
-      } else {
-        agent.steer(notice)
-      }
-      return
-    }
-
-    if (job.targetRoute) {
-      this._trySelectModel(agent, job.targetRoute)
-    } else if (state.phase === 'planning') {
-      this._trySelectModel(agent, effective.planner)
-    }
-    this.store.scheduleSave()
+    return runIdleCompaction({
+      agent,
+      status,
+      runtime: this.runtime,
+      store: this.store,
+      llm: this.llm,
+      logger: this.logger,
+      compactTimeoutMs: this.compactTimeoutMs,
+      getCompaction: this.getCompaction,
+      isSubagentSession: (a) => this.isSubagentSession(a),
+      inactiveAgent: (a) => this._inactiveAgent(a),
+      isReady: (eff) => this.isReady(eff),
+      trySelectModel: (a, r) => this._trySelectModel(a, r),
+      finalizeTurn: (s, r, d, o) => this._finalizeTurn(s, r, d, o),
+      syncSessionPhaseTools: (sid, a) => this.syncSessionPhaseTools(sid, a),
+    })
   }
 
   /**
@@ -3457,7 +3208,7 @@ export class OrchestratorController {
         }
 
         // Parent stays in `planning` with zero model switches and zero switch tax!
-        state.phase = 'planning'
+        commitPhaseTransition(state, 'planning')
         rt.plannerSelfExecuting = false
         rt.plannerSelfSteps = 0
         rt.plannerSelfModifiedFiles.clear()
@@ -3593,7 +3344,7 @@ export class OrchestratorController {
         : { status: 'not-requested', command: null, callId: null, detail: null })
     rt.hadExecutedInTurn = true
 
-    state.phase = 'executing'
+    commitPhaseTransition(state, 'executing')
     state.activePlan = enrichedPlan
     state.activePlanSummary = summary
     state.lastInterruptedPlanSummary = null
@@ -3679,7 +3430,7 @@ export class OrchestratorController {
     rt.compressCallId = null
     rt.pendingPhaseAnchor = false
 
-    state.phase = 'planning'
+    commitPhaseTransition(state, 'planning')
     state.directOnce = false
     state.executorStepsSinceReview = 0
     state.updatedAt = Date.now()
@@ -3735,7 +3486,7 @@ export class OrchestratorController {
     const wasDirect = prevPhase === 'direct'
     const wasActive = prevPhase === 'executing' || prevPhase === 'reviewing'
     const activeExec = rt.activeExecutorRoute || effective.executor
-    state.phase = 'planning'
+    commitPhaseTransition(state, 'planning')
     state.directOnce = false
     state.executorStepsSinceReview = 0
     state.updatedAt = Date.now()
