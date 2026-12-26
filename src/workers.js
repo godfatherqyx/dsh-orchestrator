@@ -503,6 +503,19 @@ export class IsolatedWorkerRegistry {
     return w
   }
 
+  /**
+   * Mark a worker whose external dispatch was accepted but whose outcome/ownership
+   * needs reconciliation. Keeps `isWorkerActiveStatus` true so target files stay locked.
+   */
+  markUnconfirmed(workerId) {
+    const w = this.getWorker(workerId)
+    if (!w) return null
+    w.status = 'unconfirmed'
+    w.settled = false
+    w.endedAt = null
+    return w
+  }
+
   /** Idempotent terminal settlement: returns the worker on the first valid settlement, or `null` if stale/already settled. */
   markSettled(workerId, {
     status = 'completed',
@@ -637,6 +650,7 @@ export class IsolatedWorkerRegistry {
         name: w.name,
         summary: w.summary,
         executor: w.executor,
+        status: w.status,
         targetFiles: w.targetFiles.slice(),
         verifyCommand: w.verifyCommand,
         startedAt: w.startedAt,

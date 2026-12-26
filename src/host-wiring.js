@@ -129,6 +129,7 @@ export function buildToolDefinitions({ controller }) {
           workerId: { type: 'string' },
           workerName: { type: 'string' },
           resumed: { type: 'boolean' },
+          superseded: { type: 'boolean' },
           fallbackReason: { type: 'string' },
           advisory: { type: 'string' },
           error: { type: 'string' },
@@ -146,6 +147,7 @@ export function buildToolDefinitions({ controller }) {
         const requested = typeof args?.resumeWorkerId === 'string' ? args.resumeWorkerId.trim() : ''
         if (!res.handedOff) {
           if (res.resumed === true) return uncertain()
+          if (res.superseded === true) return notice('Worker activation was superseded by a newer turn. The child worker is tracked for conflict protection and needs reconciliation.')
           if (requested) return notice('Resume outcome needs reconciliation. Check the current session for worker activity and completion notices. A missing entry does not rule out delivery.')
           const ordinary = args && typeof args === 'object' && !Array.isArray(args)
             && Object.hasOwn(args, 'plan') && typeof args.plan === 'string' && args.plan.trim().length > 0

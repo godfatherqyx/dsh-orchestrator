@@ -313,6 +313,8 @@
     "overview.bestEmpirical": "实测最佳组合：{pair}（首过率 {rate} · {turns} 轮）",
     "workers.reattached": "重启已接回",
     "workers.interrupted_restart": "重启已中断",
+    "workers.stopRequested": "待停止（仍锁定）",
+    "workers.unconfirmed": "待核对（仍锁定）",
     "policy.contractMode": "契约模式",
     "policy.contractModeSub": "在 auto / inline 回合启用结构化方案与证据验收。",
     "policy.contractOff": "关闭",

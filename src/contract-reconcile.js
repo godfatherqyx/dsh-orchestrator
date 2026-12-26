@@ -28,6 +28,7 @@ export async function inspectContractReconcileState({
   const liveAgent = agent || agents.get(sessionId)
   const inFlightCalls = (rt?.contractTracker?.summarize?.().inFlightCount || 0) + (rt?.verifyPendingCalls?.size || 0)
   const runningWorkers = workers.countRunning(sessionId)
+  const unconfirmedColdWorkers = Array.isArray(state?.unconfirmedColdRestartWorkers) ? state.unconfirmedColdRestartWorkers.length : 0
   const agentStatus = liveAgent?.status || null
   const agentBusy = Boolean(agentStatus && agentStatus !== 'idle')
   const sameTaskExecuting = Boolean(
@@ -37,7 +38,7 @@ export async function inspectContractReconcileState({
     && Number(rt.contract.generation || 1) === Number(ledger.generation || 1)
     && (state?.phase === 'executing' || rt.plannerSelfExecuting),
   )
-  const writerStopped = !agentBusy && runningWorkers === 0 && !sameTaskExecuting
+  const writerStopped = !agentBusy && runningWorkers === 0 && unconfirmedColdWorkers === 0 && !sameTaskExecuting
   const hasMatchingTerminalEvidence = Boolean(
     ledger?.pendingActionId
     && inFlightCalls === 0

@@ -325,6 +325,8 @@ window.__ModuleLoader__.load({
       "overview.bestEmpirical": "Top Track Record: {pair} ({rate} first-pass, {turns} turns)",
       "workers.reattached": "reattached",
       "workers.interrupted_restart": "interrupted by restart",
+      "workers.stopRequested": "stopping (locked)",
+      "workers.unconfirmed": "unconfirmed (locked)",
       "policy.contractMode": "Contract Mode",
       "policy.contractModeSub": "Structured plan/evidence verification for auto & inline turns.",
       "policy.contractOff": "Off",
@@ -659,6 +661,8 @@ window.__ModuleLoader__.load({
       "overview.bestEmpirical": "实测最佳组合：{pair}（首过率 {rate} · {turns} 轮）",
       "workers.reattached": "重启已接回",
       "workers.interrupted_restart": "重启已中断",
+      "workers.stopRequested": "待停止（仍锁定）",
+      "workers.unconfirmed": "待核对（仍锁定）",
       "policy.contractMode": "契约模式",
       "policy.contractModeSub": "在 auto / inline 回合启用结构化方案与证据验收。",
       "policy.contractOff": "关闭",
@@ -3090,7 +3094,7 @@ window.__ModuleLoader__.load({
           h('h3', null, t('workers.title'), h('span', { className: 'dsho-badge dsho-mono' }, String(workers.length))),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             workers.map((w) => {
-              const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' ? 'warn' : ''))
+              const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' || w.status === 'stopRequested' || w.status === 'unconfirmed' ? 'warn' : ''))
               const wStatusLabel = t(`workers.${w.status}`) || w.status
               const showLocalRework = Boolean(w && typeof w === 'object' && w.reattached === false && Number.isSafeInteger(w.reworkCount) && w.reworkCount > 0)
               return h('div', { key: w.workerId, className: 'dsho-worker-item' },
@@ -3101,7 +3105,7 @@ window.__ModuleLoader__.load({
                   ),
                   h('div', { className: 'dsho-row', style: { gap: 4, flex: 'none' } },
                     w.reattached && h('span', { className: 'dsho-badge plan' }, t('workers.reattached')),
-                    h('span', { className: `dsho-badge ${w.status === 'running' ? 'exec' : (w.status === 'failed' || w.status === 'interrupted_restart' ? 'bad' : 'plan')}` }, wStatusLabel),
+                    h('span', { className: `dsho-badge ${w.status === 'running' ? 'exec' : (w.status === 'failed' || w.status === 'interrupted_restart' || w.status === 'stopRequested' || w.status === 'unconfirmed' ? 'bad' : 'plan')}` }, wStatusLabel),
                     w.status === 'running' && sessionId && h('button', {
                       type: 'button',
                       className: 'dsho-btn sm',

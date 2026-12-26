@@ -35,16 +35,18 @@ export function settleWorkerWave({
   if (!settled) return null
   const effective = store.getEffective(sessionId)
   const rt = runtimeFor(sessionId)
-  rt.planningStepsInPhase = 0
-  rt.planNudgesSentInPhase = 0
-  rt.pendingPlanningNudge = null
-  if (mapped.status === 'failed' || mapped.status === 'stopped') {
-    if ((settled.parentTurnSeq || 0) === (rt.userTurnSeq || 0)) {
+  const isCurrentBatch = Number.isSafeInteger(settled.parentTurnSeq)
+    && settled.parentTurnSeq === (rt.userTurnSeq || 0)
+    && !(rt.isolatedWorkerBatchIds && rt.isolatedWorkerBatchIds.size > 0 && !rt.isolatedWorkerBatchIds.has(workerId))
+  const isLateTurnSettlement = !isCurrentBatch
+  if (isCurrentBatch) {
+    rt.planningStepsInPhase = 0
+    rt.planNudgesSentInPhase = 0
+    rt.pendingPlanningNudge = null
+    if (mapped.status === 'failed' || mapped.status === 'stopped') {
       rt.isolatedWorkerHadFailureInTurn = true
     }
   }
-  const isLateTurnSettlement = Number.isSafeInteger(settled.parentTurnSeq)
-    && settled.parentTurnSeq !== (rt.userTurnSeq || 0)
   if (isLateTurnSettlement) {
     if (!Array.isArray(rt.lateSettledWorkers)) rt.lateSettledWorkers = []
     const key = `${workerId}:${settled.wave || 1}`
@@ -85,8 +87,9 @@ export function settleWorkerWave({
     })
     if (wEff.thrashing) rt.isolatedWorkerHadThrashing = true
     if (settled.hardCapped) rt.isolatedWorkerHardCapped = true
-    if (settled.toolErrors > 0) {
-      rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + settled.toolErrors
+    const waveErrors = settled.waveToolErrors ?? settled.toolErrors ?? 0
+    if (waveErrors > 0) {
+      rt.toolErrorsInTurn = (rt.toolErrorsInTurn || 0) + waveErrors
     }
   }
   syncPersistedWorkers(sessionId)
@@ -142,6 +145,9 @@ export async function requestStopWorker({
   if (!w || workers.getParentSessionId(workerId) !== sessionId) {
     return { ok: false, error: `Worker "${workerId}" not found for this session.` }
   }
+  if (w.status === 'stopRequested') {
+    return { ok: true, status: w.status, stopRequested: true }
+  }
   if (isWorkerActiveStatus(w.status)) {
     const subagents = typeof getSubagents === 'function' ? getSubagents() : null
     const canInterrupt = Boolean(
@@ -186,18 +192,23 @@ export async function requestStopAllWorkers({
   const subagents = typeof getSubagents === 'function' ? getSubagents() : null
   let changed = false
   for (const w of list) {
-    if (subagents) {
-      try {
-        if (typeof subagents.interruptByUser === 'function') {
-          await subagents.interruptByUser(w.workerId)
-        } else if (typeof subagents.interrupt === 'function') {
-          await subagents.interrupt(w.workerId, { kind: 'user' })
-        }
-      } catch (err) {
-        logger?.warn?.('[dsh-orchestrator] Failed to interrupt worker %s: %s', w.workerId, err instanceof Error ? err.message : String(err))
+    if (w.status === 'stopRequested') continue
+    if (!subagents) continue
+    const canInterrupt = typeof subagents.interruptByUser === 'function' || typeof subagents.interrupt === 'function'
+    if (!canInterrupt) continue
+    let accepted = false
+    try {
+      let intRes
+      if (typeof subagents.interruptByUser === 'function') {
+        intRes = await subagents.interruptByUser(w.workerId)
+      } else {
+        intRes = await subagents.interrupt(w.workerId, { kind: 'user' })
       }
+      accepted = !(intRes && typeof intRes === 'object' && intRes.accepted === false)
+    } catch (err) {
+      logger?.warn?.('[dsh-orchestrator] Failed to interrupt worker %s: %s', w.workerId, err instanceof Error ? err.message : String(err))
     }
-    if (workers.markStopRequested(w.workerId)) changed = true
+    if (accepted && workers.markStopRequested(w.workerId)) changed = true
   }
   if (changed && typeof syncPersistedWorkers === 'function') {
     syncPersistedWorkers(sessionId)
@@ -224,13 +235,18 @@ export function runColdRestartReconcile({
     if (!state) continue
     const ledger = contracts?.loadSessionSync?.(sessionId)
     if (ledger?.pendingActionId) {
-      store.pushHistory(sessionId, {
-        type: 'cold_restart',
-        fromModel: '(contract)',
-        toModel: '(planner)',
-        summary: `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`,
-      })
-      reconciled += 1
+      const pendingSummary = `Cold restart: unresolved pending contract action ${ledger.pendingActionId} preserved`
+      const alreadyRecorded = Array.isArray(state.history)
+        && state.history.some((h) => h?.type === 'cold_restart' && h.summary === pendingSummary)
+      if (!alreadyRecorded) {
+        store.pushHistory(sessionId, {
+          type: 'cold_restart',
+          fromModel: '(contract)',
+          toModel: '(planner)',
+          summary: pendingSummary,
+        })
+        reconciled += 1
+      }
     } else if (ledger && !ledger.pendingActionId && (ledger.workStatus === 'running' || ledger.workStatus === 'reviewing')) {
       const pausedLedger = contracts?.pauseActiveOnColdRestartSync?.(sessionId)
       if (pausedLedger) {

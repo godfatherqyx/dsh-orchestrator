@@ -30,6 +30,19 @@ export async function runIdleCompaction({
 
   const job = rt.pendingIdleCompact
   rt.pendingIdleCompact = null
+
+  const preEffective = store.getEffective(sessionId)
+  const preState = store.getSession(sessionId)
+  if (
+    !isReady(preEffective) || !preState
+    || rt.guardStop || runtime.get(sessionId) !== rt || inactiveAgent(agent)
+    || (rt.userTurnSeq || 0) !== job.turnSeq
+    || (rt.configGen || 0) !== job.configGen
+    || preState.phase !== job.expectedPhase
+  ) {
+    return
+  }
+
   rt.compactingNow = true
 
   const compaction = typeof getCompaction === 'function' ? getCompaction() : null

@@ -313,6 +313,8 @@
     "overview.bestEmpirical": "Top Track Record: {pair} ({rate} first-pass, {turns} turns)",
     "workers.reattached": "reattached",
     "workers.interrupted_restart": "interrupted by restart",
+    "workers.stopRequested": "stopping (locked)",
+    "workers.unconfirmed": "unconfirmed (locked)",
     "policy.contractMode": "Contract Mode",
     "policy.contractModeSub": "Structured plan/evidence verification for auto & inline turns.",
     "policy.contractOff": "Off",

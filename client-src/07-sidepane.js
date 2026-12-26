@@ -340,7 +340,7 @@
           h('h3', null, t('workers.title'), h('span', { className: 'dsho-badge dsho-mono' }, String(workers.length))),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
             workers.map((w) => {
-              const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' ? 'warn' : ''))
+              const wDot = w.status === 'running' ? 'exec' : (w.status === 'completed' ? 'plan' : (w.status === 'failed' || w.status === 'stopRequested' || w.status === 'unconfirmed' ? 'warn' : ''))
               const wStatusLabel = t(`workers.${w.status}`) || w.status
               const showLocalRework = Boolean(w && typeof w === 'object' && w.reattached === false && Number.isSafeInteger(w.reworkCount) && w.reworkCount > 0)
               return h('div', { key: w.workerId, className: 'dsho-worker-item' },
@@ -351,7 +351,7 @@
                   ),
                   h('div', { className: 'dsho-row', style: { gap: 4, flex: 'none' } },
                     w.reattached && h('span', { className: 'dsho-badge plan' }, t('workers.reattached')),
-                    h('span', { className: `dsho-badge ${w.status === 'running' ? 'exec' : (w.status === 'failed' || w.status === 'interrupted_restart' ? 'bad' : 'plan')}` }, wStatusLabel),
+                    h('span', { className: `dsho-badge ${w.status === 'running' ? 'exec' : (w.status === 'failed' || w.status === 'interrupted_restart' || w.status === 'stopRequested' || w.status === 'unconfirmed' ? 'bad' : 'plan')}` }, wStatusLabel),
                     w.status === 'running' && sessionId && h('button', {
                       type: 'button',
                       className: 'dsho-btn sm',

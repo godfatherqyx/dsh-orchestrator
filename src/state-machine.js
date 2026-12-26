@@ -243,6 +243,8 @@ export class OrchestratorController {
     let rt = this.runtime.get(sessionId)
     if (!rt) {
       rt = createSessionRuntime()
+      const lastSeq = this.#sessionTurnSeq.get(sessionId) || 0
+      if (lastSeq > 0) rt.userTurnSeq = lastSeq
       this.runtime.set(sessionId, rt)
     }
     return rt
@@ -303,6 +305,7 @@ export class OrchestratorController {
   }
 
   _deliveries = new WeakMap()
+  #sessionTurnSeq = new Map()
   #strictAgents = new WeakSet()
   #retiredSessions = new WeakSet()
   #toolRestrictions = new WeakMap()
@@ -1006,7 +1009,8 @@ export class OrchestratorController {
       this.clearTurnGuardStop(agent.id)
     }
     this._deliveries.delete(turnRt)
-    turnRt.userTurnSeq = (turnRt.userTurnSeq || 0) + 1
+    turnRt.userTurnSeq = Math.max(turnRt.userTurnSeq || 0, this.#sessionTurnSeq.get(agent.id) || 0) + 1
+    this.#sessionTurnSeq.set(agent.id, turnRt.userTurnSeq)
     turnRt.compactedForCliffInTurn = false
     let capturedUserText = ''
     let capturedUserReview = false
@@ -3015,7 +3019,11 @@ export class OrchestratorController {
               ? [...new Set([...(rt.isolatedWorkerTargetFiles || []), ...effectiveTargets])]
               : null
             if (!stillOwned() || existing.status !== status || existing.settled !== settled
-              || existing.reworkCount !== wave) return failure(stale)
+              || existing.reworkCount !== wave) {
+              this.workers.markUnconfirmed(resumeWorkerId)
+              this._syncPersistedWorkers(sessionId)
+              return failure(stale)
+            }
             registrationAttempted = true
             const resumed = this.workers.markResumed(resumeWorkerId, {
               summary,
@@ -3038,6 +3046,11 @@ export class OrchestratorController {
               rt.plannerSelfModifiedFiles.clear()
               rt.plannerSelfScopeWarned = false
             }
+            if (sourcePhase === 'reviewing' || rt.activeReviewKind === 'final_review') {
+              commitPhaseTransition(state, 'planning')
+              rt.activeReviewKind = null
+              rt.pendingReview = null
+            }
             rt.planningStepsInPhase = 0
             rt.planNudgesSentInPhase = 0
             rt.pendingPlanningNudge = null
@@ -3054,6 +3067,7 @@ export class OrchestratorController {
             rt.isolatedWorkerBatchIds?.add(resumeWorkerId)
             if (normReview === 'required') rt.isolatedWorkerReviewRequired = true
             if (targets) rt.isolatedWorkerTargetFiles = targets
+            this.syncSessionPhaseTools(sessionId, agent)
           } catch {
             return failure(registrationAttempted ? partial : stale)
           }
@@ -3278,12 +3292,12 @@ export class OrchestratorController {
       fallbackReason = 'Isolated Worker unavailable (host subagents/spawn not ready); executed inline.'
     }
 
-    if (this.workers.countRunning(sessionId) > 0) {
+    if (this.workers.countRunning(sessionId) > 0 || (Array.isArray(state.unconfirmedColdRestartWorkers) && state.unconfirmedColdRestartWorkers.length > 0)) {
       return {
         handedOff: false,
         executor: formatRoute(effective.executor),
         summary,
-        error: 'Cannot switch to inline Execution while an isolated Worker is still running in this workspace. End your turn now and wait for the automatic Worker completion notice (or spawn a non-overlapping isolated Worker).',
+        error: 'Cannot switch to inline Execution while an isolated Worker is still running or unconfirmed in this workspace. End your turn now and wait for the automatic Worker completion notice (or reconcile unconfirmed workers first).',
       }
     }
 

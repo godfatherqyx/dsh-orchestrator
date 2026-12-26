@@ -70,6 +70,7 @@ function renderStatus(controller, snap, progress, ownerHostQuota = null) {
   const caps = snap.hostCapabilities || (typeof controller.getHostCapabilities === 'function' ? controller.getHostCapabilities() : null)
   const workers = Array.isArray(s?.workers) ? s.workers : []
   const runningWorkers = workers.filter((w) => w.status === 'running').length
+  const pendingStopWorkers = workers.filter((w) => w.status === 'stopRequested' || w.status === 'unconfirmed').length
   const lines = [
     `DSH Orchestrator: ${eff.enabled ? 'ON' : 'OFF'}`,
     `- Phase: ${s?.phase === 'direct' ? (s.directOnce ? 'direct (once)' : 'direct') : (s?.phase || 'planning')}`,
@@ -106,7 +107,10 @@ function renderStatus(controller, snap, progress, ownerHostQuota = null) {
     lines.push(`- Soft budget: ${eff.sessionBudgetUsd > 0 ? `$${eff.sessionBudgetUsd}` : 'unlimited USD'} / ${eff.sessionBudgetPlannerSteps > 0 ? `${eff.sessionBudgetPlannerSteps} planner steps` : 'unlimited steps'}`)
   }
   if (s?.suggestedVerifyCommand?.command) lines.push(`- Suggested verify: \`${s.suggestedVerifyCommand.command}\` (${s.suggestedVerifyCommand.source})`)
-  if (workers.length > 0) lines.push(`- Workers: ${runningWorkers} running / ${workers.length} total`)
+  if (workers.length > 0) {
+    const pendingNote = pendingStopWorkers > 0 ? `, ${pendingStopWorkers} awaiting confirmation` : ''
+    lines.push(`- Workers: ${runningWorkers} running${pendingNote} / ${workers.length} total`)
+  }
   if (s?.activePlanSummary) lines.push(`- Active plan: ${s.activePlanSummary}`)
   else if (s?.lastInterruptedPlanSummary) lines.push(`- Last interrupted plan: ${s.lastInterruptedPlanSummary}`)
   if (s?.totalHandoffs) lines.push(`- Total handoffs in session: ${s.totalHandoffs}`)
@@ -823,6 +827,9 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     if (!res?.ok) return { kind: 'error', text: res?.error || 'Failed to stop worker.' }
     const flushErr = await flushPersist()
     if (flushErr) return { kind: 'error', text: flushErr }
+    if (res.stopRequested) {
+      return { kind: 'success', text: `Stop requested for Worker ${workerId}. Target files remain locked until terminal confirmation.` }
+    }
     return { kind: 'success', text: `Stopped Worker ${workerId}.` }
   }
 

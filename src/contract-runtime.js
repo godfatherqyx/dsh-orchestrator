@@ -2697,6 +2697,8 @@ export class ContractRuntime {
         || (rt.configGen || 0) !== submitToken.configGen
         || routeKey(curEffective.planner) !== submitToken.plannerKey
         || routeKey(resolveActiveContractRoute('inline', curEffective, rt)) !== submitToken.executorKey
+        || (this.controller.workers?.countRunning?.(sessionId) || 0) > 0
+        || (Array.isArray(curState.unconfirmedColdRestartWorkers) && curState.unconfirmedColdRestartWorkers.length > 0)
         || !shellReady()
       ) {
         return { ok: false }
