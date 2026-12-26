@@ -10,6 +10,13 @@ import { ContractStore } from '../src/contract-store.js'
 import { OrchestratorController } from '../src/state-machine.js'
 import { assessCheckOutputHealth, EVIDENCE_STATUS, EvidenceTracker } from '../src/evidence.js'
 import { handleOrchestratorCommand } from '../src/commands.js'
+import { HostQuotaStore } from '../src/quota-store.js'
+import { wireOrchestratorHost } from '../src/host-wiring.js'
+import { createOrchestratorRemote } from '../src/remote.js'
+import { TelemetryStore } from '../src/telemetry.js'
+import { chmod, stat } from 'node:fs/promises'
+import vm from 'node:vm'
+import { rc10Host } from './helpers/rc10-host.mjs'
 
 const PLANNER = { provider: 'local', model: 'planner' }
 const EXECUTOR = { provider: 'local', model: 'executor' }
@@ -334,4 +341,254 @@ test('P2 F-03: 3 shared items keep 5-key taskProgress and status reports honest 
     })
     assert.match(status.text, /Verification scope: 3 declared items share 1 passed check; requirement coverage not independently confirmed; no repo-wide regression configured\./)
   })
+})
+
+// ---------------------------------------------------------------------------
+// Wave 2 (P1-3a, P1-3b, P1-5, Review §4): Approvals, 429 ownership, quota, lifecycle
+// ---------------------------------------------------------------------------
+
+test('P1-3a: late-bind approval rejects model change (A->B and A->B->A), Keep planning allows revised resubmit, and detail lists all checks', async () => {
+  for (const mode of ['flip', 'roundtrip']) {
+    await withFixture(`p13a-bind-${mode}`, async ({ store, ctrl, agent, user, submit }) => {
+      store.updateGlobal({ requireUserApproval: true })
+      const questions = []
+      ctrl.getUserQuestions = () => ({
+        async ask({ questions: [q] }) {
+          questions.push(q)
+          if (questions.length === 2) {
+            await handleOrchestratorCommand({ agent, rawInput: 'executor local/other --custom', controller: ctrl, store, llm: LLM, canAccessSession: () => true })
+            if (mode === 'roundtrip') {
+              await handleOrchestratorCommand({ agent, rawInput: 'executor local/executor', controller: ctrl, store, llm: LLM, canAccessSession: () => true })
+            }
+          }
+          return { answers: [{ id: q.id, selected: ['Approve'] }] }
+        },
+      })
+      user('运行测试')
+      const sub = await submit({
+        action: 'submit',
+        plan: '运行测试',
+        writeTargets: [],
+        items: [{ id: 'one', quote: '运行测试', expect: '通过', checks: ['ci'] }],
+        checks: [{ id: 'ci', when: 'after' }],
+      })
+      assert.equal(sub.ok, true, sub.error)
+      const bind = await submit({ action: 'bind', bindings: [{ id: 'ci', command: 'pytest -q' }] }, 'bind-1')
+      assert.equal(bind.ok, false)
+      assert.match(bind.error, /invalidated|expired/i)
+      const boundCmd = ctrl.runtime.get(`p13a-bind-${mode}`).contract?.checks[0].command
+      assert.equal(boundCmd, null)
+    })
+  }
+
+  await withFixture('p13a-keep-planning', async ({ store, ctrl, user, submit }) => {
+    store.updateGlobal({ requireUserApproval: true })
+    const questions = []
+    ctrl.getUserQuestions = () => ({
+      async ask({ questions: [q] }) {
+        questions.push(q)
+        return { answers: [{ id: q.id, selected: [questions.length === 1 ? 'Keep planning' : 'Approve'] }] }
+      },
+    })
+    user('运行测试')
+    const first = await submit({
+      action: 'submit',
+      plan: '运行测试',
+      writeTargets: [],
+      items: [{ id: 'one', quote: '运行测试', expect: '通过', checks: ['c1', 'c2'] }],
+      checks: [
+        { id: 'c1', when: 'after', command: 'pytest -q' },
+        { id: 'c2', when: 'after', command: 'pytest -q tests', cwd: 'api' },
+      ],
+    }, 'sub-1')
+    assert.equal(first.ok, false)
+    assert.match(first.error, /keep planning/i)
+    assert.match(questions[0].detail, /c1.*pytest -q/)
+    assert.match(questions[0].detail, /c2.*api/)
+
+    const second = await submit({
+      action: 'submit',
+      plan: '运行修订测试',
+      writeTargets: [],
+      items: [{ id: 'one', quote: '运行测试', expect: '通过', checks: ['c1'] }],
+      checks: [{ id: 'c1', when: 'after', command: 'pytest -q tests' }],
+    }, 'sub-2')
+    assert.equal(second.ok, true, second.error)
+    assert.equal(questions.length, 2)
+  })
+})
+
+test('P1-3b: after 429 without fallback, new topic switches to planning while explicit continue resumes old task', async () => {
+  for (const [msg, expectResume] of [['解释排序算法', false], ['继续', true]]) {
+    await withFixture(`p13b-${expectResume ? 'resume' : 'new'}`, async ({ store, ctrl, agent, event, user, submit, finish }) => {
+      store.updateGlobal({ executionMode: 'auto', fallbackExecutor: null })
+      user('修正表头')
+      const sub = await submit({
+        action: 'submit',
+        plan: '修正表头',
+        writeTargets: [],
+        items: [{ id: 'i1', quote: '修正表头', expect: 'ok', checks: ['c1'] }],
+        checks: [{ id: 'c1', when: 'after', command: 'node -e "process.exit(0)"' }],
+      })
+      assert.equal(sub.ok, true, sub.error)
+      assert.equal(store.getSession(`p13b-${expectResume ? 'resume' : 'new'}`).phase, 'executing')
+
+      event('turn/end', { reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429' } } })
+      assert.equal(ctrl.runtime.get(`p13b-${expectResume ? 'resume' : 'new'}`).awaitingExecutorResume, true)
+
+      user(msg, 2)
+      const s = store.getSession(`p13b-${expectResume ? 'resume' : 'new'}`)
+      assert.equal(s.phase, expectResume ? 'executing' : 'planning')
+      if (!expectResume) {
+        assert.equal(ctrl.runtime.get(`p13b-new`).contract, null)
+        assert.equal(s.history.some((e) => e.type === 'error_task_switch'), true)
+      }
+      await finish(2)
+    })
+  }
+})
+
+test('P1-5: unreadable quota ledger stays locked without replacing original file, and first fault keeps client card visible', async () => {
+  if (process.platform === 'win32' || process.getuid?.() === 0) return
+  for (const scenario of ['recover', 'unreadable']) {
+    await withFixture(`p15-${scenario}`, async ({ root, store, contracts, ctrl }) => {
+      const qDir = join(root, 'quota')
+      await mkdir(qDir, { recursive: true })
+      const telemetry = new TelemetryStore({ storageDir: join(root, 'db') })
+      await telemetry.load()
+      const q = new HostQuotaStore({ storageDir: qDir })
+      const init = await q.load()
+      const hooks = []
+      const ctx = {
+        on: (n, f, o = {}) => { if (n === 'llm/stream' && o.global) o.prepend ? hooks.unshift(f) : hooks.push(f); return () => {} },
+        effect: (f) => f(),
+        agents: { list: () => [] },
+        tools: { guard: () => () => {}, include: () => () => {} },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+        logger: {},
+      }
+      const wired = wireOrchestratorHost({
+        ctx,
+        controller: ctrl,
+        store,
+        telemetry,
+        defineTool: (t) => t,
+        maxHostModelAttempts: 2,
+        quotaPersistence: {
+          ...init,
+          onUpdate: (s) => q.saveSync(s),
+          verifyPersisted: (expected) => q.verifyTrustedUncommittedSync(expected),
+          onRecover: () => { q.writeFault = false; q.writeFaultReason = null },
+        },
+      })
+      let forwarded = 0
+      const stream = () => {
+        try { hooks.reduceRight((next, f) => () => f(Object.freeze({ messages: [] }), next), () => ++forwarded)(); return 'sent' }
+        catch (e) { if (e.code !== 'ORCHESTRATOR_REQUEST_LIMIT') throw e; return 'blocked' }
+      }
+      const remote = createOrchestratorRemote({ store, telemetry, contracts, controller: ctrl, llm: LLM, quotaStore: q, isOwnerCaller: () => true })
+      const source = await readFile(new URL('../client-src/03-store.js', import.meta.url), 'utf8')
+      const { createStore, parse } = vm.runInNewContext(`${source}\n;({createStore,parse:JSON.parse})`, { callRpc: (rpc, method, args) => rpc(method, args) })
+      const observe = async () => {
+        const state = await remote.getState(`p15-${scenario}`)
+        const reply = { ...state, hostLlmStreamAttempts: wired.readHostLlmStreamAttempts(), hostLlmStreamEvents: wired.readHostLlmStreamEvents() }
+        const client = createStore(async (method) => parse(JSON.stringify(method === 'getCatalog' ? {} : reply)))
+        await client.refresh(`p15-${scenario}`, false, true)
+        return {
+          flag: state.storageHealth.quotaWriteFaultDetected,
+          card: client.getState().sessionSnapshots[`p15-${scenario}`]?.hostLlmStreamAttempts ?? null,
+        }
+      }
+
+      assert.equal(stream(), 'sent')
+      assert.equal(forwarded, 1)
+      const before = await stat(q.filePath)
+      try {
+        if (scenario === 'unreadable') await chmod(q.filePath, 0)
+        await chmod(qDir, 0o500)
+        assert.equal(stream(), 'blocked')
+        const first = await observe()
+        assert.equal(first.flag, true, 'first write failure must expose quotaWriteFaultDetected immediately')
+        assert.ok(first.card, 'client quota card must stay visible on first write failure')
+        assert.equal(first.card.used, 1)
+        assert.equal(first.card.remaining, 0)
+
+        await chmod(qDir, 0o700)
+        if (scenario === 'unreadable') {
+          assert.equal(stream(), 'blocked')
+          assert.equal(stream(), 'blocked')
+          assert.equal(forwarded, 1)
+          const after = await stat(q.filePath)
+          assert.equal(after.ino, before.ino, 'unreadable ledger file must NOT be replaced')
+        } else {
+          assert.equal(stream(), 'sent')
+          assert.equal(forwarded, 2)
+        }
+      } finally {
+        await chmod(qDir, 0o700)
+        await chmod(q.filePath, 0o600)
+      }
+    })
+  }
+})
+
+test('Review §4: scheduled checkpoint on errored step triggers fallbackExecutor, and post-compact final review hides tools before pre-step', async () => {
+  const dir1 = await mkdtemp(join(tmpdir(), 'v113-cp-'))
+  const dir2 = await mkdtemp(join(tmpdir(), 'v113-compact-'))
+  try {
+    // 1. Checkpoint on step 3 with NO assistant/message (upstream 429) must switch to backup executor
+    const store1 = new OrchestratorStore({ storageDir: dir1 })
+    store1.scheduleSave = () => {}
+    store1.updateGlobal({
+      ...BASE_CONFIG,
+      contractMode: 'off',
+      executionMode: 'auto',
+      fallbackExecutor: { provider: 'local', model: 'backup' },
+      reviewEverySteps: 3,
+      finalReview: 'always',
+    })
+    const c1 = new OrchestratorController({ store: store1, llm: LLM })
+    const h1 = rc10Host({ strict: false, controller: c1, store: store1, inherited: ['edit', 'bash', 'cua_run_code'] })
+    c1.onInboxClaimed(h1.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix title' }] }, 1)
+    await c1.executeHandoff({ plan: 'Fix title', targetFiles: ['title.js'], mode: 'inline' }, { agent: h1.agent, signal: h1.signal })
+    for (let step = 2; step <= 4; step += 1) {
+      await c1.onPreStep({ agent: h1.agent, step, signal: h1.signal, modelSelection: h1.agent.model.current() }, async () => ({ kind: 'enter', messages: [] }))
+      h1.event('step/start', { step })
+      if (step < 4) h1.event('assistant/message', { step, usage: { inputTokens: 2000 } })
+      h1.event('step/end', { step })
+    }
+    h1.event('turn/end', { reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: '429 Too Many Requests' } } })
+    assert.equal(store1.getSession(h1.agent.id).phase, 'executing')
+    assert.equal(h1.agent.model.current().model, 'backup')
+    assert.equal(h1.continuations.length, 1)
+
+    // 2. Post-compaction final review hides disallowed tools BEFORE pre-step snapshot (both Planner and Reviewer)
+    for (const reviewer of [null, { provider: 'local', model: 'other' }]) {
+      const store2 = new OrchestratorStore({ storageDir: dir2 })
+      store2.scheduleSave = () => {}
+      store2.updateGlobal({
+        ...BASE_CONFIG,
+        contractMode: 'off',
+        executionMode: 'auto',
+        reviewer,
+        finalReview: 'always',
+        compactBeforePlannerTokens: 20000,
+        enforceReadOnlyInPlan: true,
+        hideDisallowedToolsInPlan: true,
+        blockShellInPlan: true,
+      })
+      const c2 = new OrchestratorController({ store: store2, llm: LLM, getCompaction: () => ({ compactNow: async () => ({ shadowedTokenCount: 10000 }) }) })
+      const h2 = rc10Host({ strict: false, controller: c2, store: store2, inherited: ['edit', 'bash', 'cua_run_code'] })
+      c2.onInboxClaimed(h2.agent, { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix title' }] }, 1)
+      await c2.executeHandoff({ plan: 'Fix title', targetFiles: ['title.js'], mode: 'inline' }, { agent: h2.agent, signal: h2.signal })
+      h2.event('assistant/message', { usage: { inputTokens: 21000, outputTokens: 50 } })
+      await c2.onTurnStopping({ agent: h2.agent, turn: 1 })
+      await c2.onAgentStatus(h2.agent, 'idle')
+      const visible = h2.snapshot().declarations.map((t) => t.name).filter((n) => ['write', 'edit', 'bash', 'cua_run_code'].includes(n))
+      assert.deepEqual(visible, [], `post-compact ${reviewer ? 'reviewer' : 'planner'} snapshot must hide mutating/shell/CUA tools`)
+    }
+  } finally {
+    await rm(dir1, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+    await rm(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
+  }
 })

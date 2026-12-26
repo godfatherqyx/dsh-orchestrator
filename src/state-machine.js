@@ -1428,7 +1428,8 @@ export class OrchestratorController {
       }
     }
     const existingState = this.store.getSession(agent.id)
-    const isExecutorResume = Boolean(existingState?.phase === 'executing' && turnRt.awaitingExecutorResume)
+    const isExplicitResume = !capturedUserText || /^(?:继续|接着做?|继续执行|重试|再试一次|恢复|continue|resume|retry|proceed|go on|keep going)[。.!！\s]*$/i.test(capturedUserText)
+    const isExecutorResume = Boolean(existingState?.phase === 'executing' && turnRt.awaitingExecutorResume && isExplicitResume)
     if (!isExecutorResume && turnRt.checkPlanGate) {
       turnRt.checkPlanGate = null
       if (!capturedUserText) turnRt.lastUserText = ''
@@ -1469,7 +1470,7 @@ export class OrchestratorController {
       return
     }
 
-    if (prevPhase === 'executing' && rt.awaitingExecutorResume) {
+    if (prevPhase === 'executing' && rt.awaitingExecutorResume && isExecutorResume) {
       rt.awaitingExecutorResume = false
       rt.lastExecutorError = null
       rt.pendingIdleCompact = null
@@ -1487,6 +1488,7 @@ export class OrchestratorController {
     const wasExecuting = prevPhase === 'executing'
     const wasReviewing = prevPhase === 'reviewing'
     const wasSelfExecuting = Boolean(prevPhase === 'planning' && rt.plannerSelfExecuting)
+    const wasAwaitingExecutorResume = Boolean(rt.awaitingExecutorResume)
     const prevExecutorRoute = rt.activeExecutorRoute || effective.executor
     let interruptSnapshot = null
     if (wasExecuting || wasReviewing || wasSelfExecuting) {
@@ -1499,12 +1501,13 @@ export class OrchestratorController {
     }
 
     if (wasExecuting || wasReviewing || wasSelfExecuting) {
-      rt.pendingReview = { kind: 'user_interrupt', interruptSnapshot }
+      const reviewKind = wasAwaitingExecutorResume ? 'error_task_switch' : 'user_interrupt'
+      rt.pendingReview = { kind: reviewKind, interruptSnapshot }
       this.store.pushHistory(sessionId, {
-        type: 'user_interrupt',
+        type: reviewKind,
         fromModel: formatRoute(wasReviewing ? (effective.reviewer || effective.planner) : (wasSelfExecuting ? effective.planner : prevExecutorRoute)),
         toModel: formatRoute(effective.planner),
-        summary: state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : 'User interrupted execution'),
+        summary: state.activePlanSummary || (wasReviewing ? 'User interrupted final review' : (wasAwaitingExecutorResume ? 'New task after upstream executor error' : 'User interrupted execution')),
       })
     }
 
@@ -2011,6 +2014,7 @@ export class OrchestratorController {
       return
     }
     if (event.type === 'assistant/message') {
+      rt.lastAssistantMessageStep = event.data?.step ?? null
       const state = this.store.getSession(sessionId)
       if (!state || state.phase === 'planning') {
         rt.lastPlannerStepTs = Date.now()
@@ -2039,6 +2043,17 @@ export class OrchestratorController {
         rt.pendingIdleCompact = null
         const rawMsg = event.data?.reason?.error?.message || event.data?.reason?.message || 'Upstream model error'
         const errMsg = String(rawMsg).trim().replace(/\s+/g, ' ').slice(0, 220)
+        if (state?.phase === 'planning' && rt.lastErroredCheckpoint && rt.lastErroredCheckpoint.step === rt.lastStepEnded) {
+          const cp = rt.lastErroredCheckpoint
+          state.phase = 'executing'
+          state.executorStepsSinceReview = Math.max(0, (cp.prevStepsSinceReview || 1) - 1)
+          if (Array.isArray(state.history) && state.history.at(-1)?.type === cp.historyType) {
+            state.history.pop()
+          }
+          rt.pendingReview = null
+          rt.lastErroredCheckpoint = null
+          this.syncSessionPhaseTools(sessionId, this._agents.get(sessionId))
+        }
         if (state?.phase === 'executing') {
           const failingRoute = rt.activeExecutorRoute || effective.executor
           rt.lastExecutorError = { ts: Date.now(), model: formatRoute(failingRoute), message: errMsg }
@@ -2329,6 +2344,7 @@ export class OrchestratorController {
     }
     if (rt.scheduledReviewAfterStep !== event.data?.step) return
 
+    rt.lastStepEnded = event.data?.step ?? null
     const reviewKind = rt.scheduledReviewKind || 'scheduled_checkpoint'
     const reviewEff = rt.scheduledReviewEfficiency || null
     rt.scheduledReviewAfterStep = null
@@ -2340,6 +2356,13 @@ export class OrchestratorController {
     rt.pendingPhaseAnchor = false
     const state = this.store.ensureSession(sessionId)
     const stepsCompleted = state.executorStepsSinceReview
+    const historyType = reviewKind === 'efficiency_checkpoint' ? 'efficiency_review' : 'scheduled_review'
+
+    if (event.data?.step != null && rt.lastAssistantMessageStep !== event.data.step) {
+      rt.lastErroredCheckpoint = { step: event.data.step, prevStepsSinceReview: stepsCompleted, historyType }
+    } else {
+      rt.lastErroredCheckpoint = null
+    }
 
     state.phase = 'planning'
     state.executorStepsSinceReview = 0
@@ -2356,7 +2379,7 @@ export class OrchestratorController {
     }
 
     this.store.pushHistory(sessionId, {
-      type: reviewKind === 'efficiency_checkpoint' ? 'efficiency_review' : 'scheduled_review',
+      type: historyType,
       fromModel: formatRoute(effective.executor),
       toModel: formatRoute(effective.planner),
       summary: `Checkpoint after ${stepsCompleted} step(s)`,
@@ -2899,12 +2922,14 @@ export class OrchestratorController {
         state.phase = 'planning'
         state.executorStepsSinceReview = 0
         state.updatedAt = Date.now()
+        this.syncSessionPhaseTools(sessionId, agent)
         this.store.scheduleSave()
         return
       }
       state.phase = useDedicatedReviewer ? 'reviewing' : 'planning'
       state.executorStepsSinceReview = 0
       state.updatedAt = Date.now()
+      this.syncSessionPhaseTools(sessionId, agent)
       rt.reviewRoundsInTurn = (rt.reviewRoundsInTurn || 0) + 1
       rt.activeReviewKind = 'final_review'
       rt.compactedBeforeReturn = false

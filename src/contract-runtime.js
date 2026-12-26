@@ -290,9 +290,11 @@ export class ContractRuntime {
         }
       }
     }
-    const advisoryText = plannedChecks.length > 0
+    const advisoryText = plannedChecks.length === 1
       ? ` | Isolation plan (${plannedChecks[0].checkId}): use \`${plannedChecks[0].command}\` to isolate unrequested/extra artifacts while preserving thresholds.`
-      : ''
+      : (plannedChecks.length > 1
+        ? ` | Isolation plan: ${plannedChecks.map((p) => `${p.checkId} (cwd: ${p.cwd || '.'}): \`${p.command}\``).join('; ')}`
+        : '')
     return { checks: nextChecks, verifyCommand: nextVerifyCommand, plannedChecks, advisoryText }
   }
 
@@ -2179,7 +2181,7 @@ export class ContractRuntime {
           id: REVIEW_QUESTION_ID,
           header: 'Orchestrator Contract Approval',
           question: `Approve ${scopeOnly ? 'scope only for ' : ''}${owner} (${formatRoute(route)}) for ${contract.summary}?`,
-          detail: `Targets: ${contract.writeTargets.join(', ') || '(none)'}\nChecks: ${contract.checks.map(c => `${c.id}(${c.when})`).join(', ')}${planText}`,
+          detail: `Targets: ${contract.writeTargets.join(', ') || '(none)'}\nChecks: ${contract.checks.map(c => `${c.id}(${c.when}${c.cwd ? `, cwd: ${c.cwd}` : ''})${c.command ? `: ${c.command}` : ''}`).join(' | ')}${planText}`,
           options: [
             { label: APPROVE_LABEL, description: scopeOnly ? 'Approve scope only; no shell permission.' : `Approve ${owner} execution.` },
             { label: KEEP_PLANNING_LABEL, description: 'Stay in Planning and revise.' },
@@ -2383,10 +2385,34 @@ export class ContractRuntime {
           if (rt.bindingCheckPlan === scope) rt.bindingCheckPlan = null
         }
       }
+      // Capture approval pinning context BEFORE any await/question prompt.
+      const bindTurnSeq = rt.userTurnSeq || 0
+      const bindConfigGen = rt.configGen || 0
+      const bindExecMode = effective.executionMode || 'auto'
+      const bindReqApproval = Boolean(effective.requireUserApproval)
+      const bindRoute = scope.owner === 'self' ? effective.planner : effective.executor
+      const bindRouteKey = formatRoute(bindRoute)
+      const bindWorkRev = scope.workRev
+      const bindAttempt = Symbol()
+      if (bindReqApproval) approvalAttempts.set(rt, bindAttempt)
+      const ownsBindAttempt = () => !bindReqApproval || approvalAttempts.get(rt) === bindAttempt
       // Resolve any required root and plan final isolated commands BEFORE persisting or asking approval.
       let bindIsolationAdvice
       let bindGate = null
       let plannedBind = { checks: res.contract.checks, plannedChecks: [], advisoryText: '' }
+      const bindContextValid = () => {
+        const curEff = this.store.getEffective(sessionId)
+        const curRoute = scope.owner === 'self' ? curEff.planner : curEff.executor
+        return !exec.signal?.aborted && !rt.contractCancelled && this.runtime.get(sessionId) === rt
+          && rt.contract === scope && scope.workRev === bindWorkRev
+          && (rt.userTurnSeq || 0) === bindTurnSeq && (rt.configGen || 0) === bindConfigGen
+          && (curEff.executionMode || 'auto') === bindExecMode
+          && Boolean(curEff.requireUserApproval) === bindReqApproval
+          && formatRoute(curRoute) === bindRouteKey
+          && ownsBindAttempt()
+          && this.isContractExecutionActive(sessionId)
+          && this.#hasCheckShell(agent, scope.owner, Boolean(scope.executionPlan))
+      }
       try {
         const bindReq = detectRequestedArtifacts({ userText: rt.lastUserText || '', summary: rt.contract.summary,
           plan: rt.contract.plan, writeTargets: rt.contract.writeTargets, items: rt.contract.items })
@@ -2411,12 +2437,14 @@ export class ContractRuntime {
               ...plannedBind.plannedChecks,
             ],
           }
-          if (effective.requireUserApproval) {
+          if (bindReqApproval) {
             bindGate = { plan: null }
             rt.checkPlanGate = bindGate
-            const route = scope.owner === 'self' ? effective.planner : effective.executor
-            const err = await this.askCheckApproval(res.contract, scope.owner, route, plannedBind.advisoryText, exec, rt)
+            const err = await this.askCheckApproval(res.contract, scope.owner, bindRoute, plannedBind.advisoryText, exec, rt, false, ownsBindAttempt)
             if (err) return { ok: false, action: 'bind', error: err }
+            if (!bindContextValid() || rt.checkPlanGate !== bindGate) {
+              return { ok: false, action: 'bind', error: 'Approval invalidated by config/mode/state change; no binding occurred.' }
+            }
           }
         }
         bindIsolationAdvice = { advisoryText: plannedBind.advisoryText }
@@ -2425,13 +2453,9 @@ export class ContractRuntime {
         return { ok: false, action: 'bind', error: err instanceof CommandChangeDenied ? err.message : 'Cannot confirm a safe isolated check command.' }
       }
       if (res.boundIds.length > 0) {
-        const { contractTracker: tracker, userTurnSeq, configGen } = rt
+        const { contractTracker: tracker } = rt
         const before = this.contracts?.getCached?.(sessionId)
-        const { workRev } = scope
-        const active = () => !exec.signal?.aborted && !rt.contractCancelled && this.runtime.get(sessionId) === rt
-          && rt.contract === scope && rt.contractTracker === tracker && scope.workRev === workRev
-          && rt.userTurnSeq === userTurnSeq && rt.configGen === configGen && this.isContractExecutionActive(sessionId)
-          && this.#hasCheckShell(agent, scope.owner, Boolean(scope.executionPlan))
+        const active = () => rt.contractTracker === tracker && bindContextValid() && (!bindGate || rt.checkPlanGate === bindGate)
         const expired = { ok: false, action, error: 'Binding expired or could not be saved. Stop and report the blocked checks.' }
         if (!tracker || !active()) return expired
         const checks = new Map(tracker.checks)
@@ -2995,9 +3019,6 @@ export class ContractRuntime {
       return { ok: false, action: 'submit', error: err instanceof CommandChangeDenied ? err.message
         : 'Cannot confirm a safe test plan. Keep planning; do not run the original command.' }
     }
-    if (rt.checkPlanGate && !executionPlan && !awaitingCheckPlan) {
-      return { ok: false, action: 'submit', error: 'A confirmed test plan is required. Do not substitute an unplanned command.' }
-    }
     if (executionPlan) this.observePlan(executionPlan, effective, 'planned', { callId: exec.callId })
     let plannedRunnerChecks = null
     if (!executionPlan && !awaitingCheckPlan) {
@@ -3028,6 +3049,9 @@ export class ContractRuntime {
         return { ok: false, action: 'submit', error: err instanceof CommandChangeDenied ? err.message
           : 'Cannot confirm a safe test plan. Keep planning; do not run the original command.' }
       }
+    }
+    if (rt.checkPlanGate && !executionPlan && !awaitingCheckPlan && !(plannedRunnerChecks?.plannedChecks?.length > 0)) {
+      return { ok: false, action: 'submit', error: 'A confirmed test plan is required. Do not substitute an unplanned command.' }
     }
     const scopeOnly = '\nScope only. No shell permission until the final test plan is bound and confirmed.'
     const preIsolationText = plannedRunnerChecks?.advisoryText || ''

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -41,6 +41,7 @@ export class HostQuotaStore {
     this.writeFaultReason = null
     this.writeFailures = 0
     this.lastWriteError = null
+    this._lastTrustedIdentity = null
   }
 
   getHealth() {
@@ -90,6 +91,7 @@ export class HostQuotaStore {
       }
       this.writeFault = Boolean(parsed.writeFault)
       this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
+      if (!this.writeFault) this._recordTrustedIdentity(parsed.used)
       return {
         corrupt: false,
         corruptBackupPath: null,
@@ -101,6 +103,7 @@ export class HostQuotaStore {
       }
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        this._lastTrustedIdentity = { missing: true, used: 0, dev: null, ino: null }
         return { corrupt: false, corruptBackupPath: null, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
       }
       this.corrupt = true
@@ -128,28 +131,53 @@ export class HostQuotaStore {
     }
   }
 
+  _recordTrustedIdentity(used) {
+    try {
+      const st = lstatSync(this.filePath, { bigint: true })
+      if (st.isFile()) {
+        this._lastTrustedIdentity = { missing: false, used, dev: st.dev, ino: st.ino }
+      }
+    } catch {
+      // Leave identity unchanged if stat fails
+    }
+  }
+
   /** Synchronously inspect the on-disk ledger to confirm whether an uncommitted write left it intact. */
   readPersistedSync() {
     try {
+      const st = lstatSync(this.filePath, { bigint: true })
       const raw = readFileSync(this.filePath, 'utf8')
       const parsed = JSON.parse(raw)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false }
       if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION) return { ok: false }
-      if (parsed.corruptLocked === true) return { ok: true, corruptLocked: true, used: 0, blocked: Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0 }
+      if (parsed.corruptLocked === true) return { ok: true, corruptLocked: true, used: 0, blocked: Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0, dev: st.dev, ino: st.ino }
       if (!Number.isSafeInteger(parsed.used) || parsed.used < 0 || !Number.isSafeInteger(parsed.blocked) || parsed.blocked < 0) return { ok: false }
       return {
         ok: true,
+        missing: false,
         corruptLocked: false,
         writeFault: Boolean(parsed.writeFault),
         used: parsed.used,
         blocked: parsed.blocked,
+        dev: st.dev,
+        ino: st.ino,
       }
     } catch (err) {
       if (err && err.code === 'ENOENT') {
-        return { ok: true, missing: true, corruptLocked: false, writeFault: false, used: 0, blocked: 0 }
+        return { ok: true, missing: true, corruptLocked: false, writeFault: false, used: 0, blocked: 0, dev: null, ino: null }
       }
       return { ok: false }
     }
+  }
+
+  /** Confirm an uncommitted write left the ORIGINAL trusted ledger file intact and fault-free. */
+  verifyTrustedUncommittedSync(expectedUsed) {
+    const d = this.readPersistedSync()
+    if (!d.ok || d.corruptLocked || d.writeFault || d.used !== expectedUsed) return false
+    const trusted = this._lastTrustedIdentity
+    if (!trusted) return false
+    if (trusted.missing) return Boolean(d.missing && expectedUsed === 0)
+    return Boolean(!d.missing && d.dev === trusted.dev && d.ino === trusted.ino)
   }
 
   /** Synchronously persist quota state before upstream dispatch (crash-safe). */
@@ -254,11 +282,19 @@ export class HostQuotaStore {
       writeFileSync(tmpPath, payload, 'utf8')
       renamed = true
       renameSync(tmpPath, this.filePath)
+      if (!this.corrupt && !this.writeFault) {
+        try {
+          const parsed = JSON.parse(payload)
+          if (Number.isSafeInteger(parsed?.used) && parsed.used >= 0) this._recordTrustedIdentity(parsed.used)
+        } catch { /* ignore */ }
+      }
     } catch (err) {
       try { unlinkSync(tmpPath) } catch { /* ignore */ }
       if (!renamed && err && typeof err === 'object') {
         try { err.quotaUncommitted = true } catch { /* ignore */ }
       }
+      this.writeFault = true
+      this.writeFaultReason = (typeof err?.code === 'string' && /^[A-Z_]+$/.test(err.code)) ? err.code : 'WRITE_FAILED'
       this.writeFailures += 1
       this.lastWriteError = err instanceof Error ? err.message : String(err)
       this.logger?.warn?.('[dsh-orchestrator] failed to persist host quota ledger')
@@ -273,8 +309,16 @@ export class HostQuotaStore {
       await mkdir(dir, { recursive: true })
       await writeFile(tmpPath, payload, 'utf8')
       await rename(tmpPath, this.filePath)
+      if (!this.corrupt && !this.writeFault) {
+        try {
+          const parsed = JSON.parse(payload)
+          if (Number.isSafeInteger(parsed?.used) && parsed.used >= 0) this._recordTrustedIdentity(parsed.used)
+        } catch { /* ignore */ }
+      }
     } catch (err) {
       await unlink(tmpPath).catch(() => {})
+      this.writeFault = true
+      this.writeFaultReason = (typeof err?.code === 'string' && /^[A-Z_]+$/.test(err.code)) ? err.code : 'WRITE_FAILED'
       this.writeFailures += 1
       this.lastWriteError = err instanceof Error ? err.message : String(err)
       this.logger?.warn?.('[dsh-orchestrator] failed to persist host quota ledger')

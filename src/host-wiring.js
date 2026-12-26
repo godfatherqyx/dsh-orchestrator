@@ -451,6 +451,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   let writeFault = Boolean(enabled && quotaPersistence?.writeFault)
   let writeFaultReason = enabled && typeof quotaPersistence?.writeFaultReason === 'string' ? quotaPersistence.writeFaultReason : null
   let uncommittedFault = false
+  let protectDiskLedger = false
   let live = true
   const currentRemaining = () => (corruptLocked || writeFault) ? 0 : Math.max(0, limit - used)
   const events = enabled && quotaPersistence && Array.isArray(quotaPersistence.events)
@@ -496,18 +497,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       throw limitError()
     }
     if (writeFault) {
-      const canRecover = uncommittedFault
+      const wasUncommitted = uncommittedFault
+      const canRecover = wasUncommitted
         && typeof quotaPersistence?.verifyPersisted === 'function'
         && quotaPersistence.verifyPersisted(used) === true
       if (!canRecover) {
+        if (wasUncommitted) protectDiskLedger = true
+        uncommittedFault = false
         blocked++
         record('LIMIT_REJECTED', 0)
-        persistCurrent(false)
+        if (!protectDiskLedger) persistCurrent(false)
         throw limitError()
       }
       writeFault = false
       writeFaultReason = null
       uncommittedFault = false
+      protectDiskLedger = false
+      if (typeof quotaPersistence?.onRecover === 'function') quotaPersistence.onRecover()
     }
     if (used >= limit) {
       blocked++
