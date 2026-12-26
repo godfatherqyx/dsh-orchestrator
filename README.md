@@ -10,7 +10,7 @@
 
 | 发布源码 | DSH 声明范围 | Node.js | 宿主服务 |
 | --- | --- | --- | --- |
-| [v1.1.2](https://github.com/godfatherqyx/dsh-orchestrator/releases/tag/v1.1.2) | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | `remoteAccess` |
+| [v1.1.3](https://github.com/godfatherqyx/dsh-orchestrator/releases/tag/v1.1.3) | `>=0.2.2-rc.2 <0.4.0-0` | `>=22` | `remoteAccess` |
 
 1. 下载上方发布页的 **Source code (zip)** 并解压。在 DSH 的 **插件 → 添加插件** 中选择解压后的项目根目录。请认准这个仓库的源码，不要按同名 npm 包安装。[安装与升级说明](docs/INSTALL.md)
 2. 打开新会话，在输入框旁的 **Orchestrator** 选择规划者（Planner）和执行者（Executor），开启当前会话的编排。你也可以单独指定终审模型（Reviewer）。

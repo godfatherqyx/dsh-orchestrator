@@ -2,6 +2,30 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.3 (2026-12-26)
+
+包含 `f207831`（Windows NTFS 64 位 FileId `BigInt` 校验与 macOS 26 CI 稳定化）以及针对 `v1.1.2` 评审清单 P1-1 ～ P1-6 与 P2 项的收口修复（`contractMode` 仍默认 `off`）：
+
+- **P1-1 · 检查目录、启动/结束摘要与普通路径失效**：仓库回归（`__repo_regression__`）有效目录固定为工作区根，子目录同名测试不再冒充全仓回归；`trackToolCall` 启动时记录 `startInputDigests`，回执到达与结算时核对并发/等长改写（拦截测试运行期间改坏文件）；普通 `inline` 路径后续写入撤销旧 `passed` 为 `stale` 并触发 `smart` 终审；敏感文件名目标（如 `secret-store.js`）继续不读内容并显式标为 `input_unconfirmed`。
+- **P1-2 · 统一测试运行器输出解析**：新增 `analyzeTestRunnerOutput` 并在 `evidence.js`、`state-machine.js` 与 `workers.js` 复用，识别 Node（含 `TAP`/`spec` 与跳过）、pytest、Go、Cargo 多套件（通过单测不被空 doc-test 否决）、Jest 与 Mocha，静默退出 0 仍通过，非零退出不被“passed”文本覆盖。
+- **P1-3 · 晚绑定审批锁定与 429 任务归属**：晚绑定在提问前锁定 `configGen`、`userTurnSeq`、`workRev`、执行路由、模式及唯一尝试身份（换模 A→B 与 A→B→A 均失效）；拒批后同回合修订重提允许重新送审，审批详情列全所有规划命令与目录；上游 429 无备用路由后，非明确“继续/重试”的新用户消息自动切回 `planning` 并保留中断快照。
+- **P1-4 · 累计预算与缺价计量**：`TelemetryStore` 在步数/会话裁剪前将溢出用量折叠至按阶梯分桶的 `prunedBuckets` 与 `archivedLedgers`（保留 `CURRENT_TELEMETRY_VERSION = 1` 且兼容旧无裁剪字段格式，升级前已截断记录显式标为 `cumulativeIncomplete` 失败关闭）；`createSessionUsdReader` 与 `remote.js` 统一按累计用量核算预算。任意编排步缺价时（明确 `$0` 免费模型除外），`savedUsd`/`savedPct` 置 `null`，仅展示已知支出下界、缺价模型与计价步覆盖率。
+- **P1-5 · 持久化额度恢复与首次故障卡片**：`HostQuotaStore` 写入失败立即置 `writeFault = true` 使首次拒绝即向客户端同步故障标记、保留额度卡片；核验失败时保护磁盘原文件不被后续拒绝替换，并要求盘面 `(dev, ino)` 与最后可信文件一致才允许自动恢复；`readPersistedSync()` 保持返回 JSON-safe 对象。
+- **P1-6 · Worker 按当前批次归属与迟到结果隔离**：修复 `_evaluateSmartFinalReview` 中 `state.sessionId` 缺失问题；按当前波次/批次要求所有产生写入的 Worker 具备可信 `waveVerifyStatus === 'passed'`，历史通过不再掩盖新失败/未验证编辑；迟到结算的旧回合 Worker 进入 `lateSettledWorkers` 并保留审计历史，不污染新回合计数。
+- **Review §4 / F-03 / F-07**：`step/end` 遇无助手产出的报错步时在 `turn/end(error)` 精确回滚并触发 `fallbackExecutor`；压缩后唤醒终审前同步隐藏受限工具（覆盖 Planner 与 Reviewer）；测试断言文本中的 `expected 200, got 401` 不再误判为 `missing credentials`；`contract-store` 持久化 `scopeNote` 并在 `/orchestrator status` 展示共用检查范围（保持 `taskProgress` 五键兼容）。
+- **验证边界**：本地与三端 CI 使用模拟宿主与离线测试（`325/325` 通过）；未接入真实付费模型、未执行真实桌面 UI 键盘/中英文切换实测或原生 Windows 宿主端到端测试。历史基准与估算值不代表新版实测节省幅度。
+
+Includes `f207831` (Windows NTFS 64-bit FileId `BigInt` check and macOS 26 CI stabilization) plus fixes for `v1.1.2` review checklist items P1-1 through P1-6 and targeted P2 items (`contractMode` remains default `off`):
+
+- **P1-1 · Check scope, start/end digests & inline invalidation**: Pins `__repo_regression__` to workspace root so subdirectory checks never satisfy repo-wide regression; records `startInputDigests` at check launch to catch mid-flight modifications before exit; revokes inline `verifyEvidence` from `passed` to `stale` on subsequent writes and triggers `smart` final review; keeps sensitive-named targets unread while marking them `input_unconfirmed`.
+- **P1-2 · Unified test-runner output parser**: Shares `analyzeTestRunnerOutput` across `evidence.js`, `state-machine.js`, and `workers.js` covering Node (TAP/spec & skipped), pytest, Go, multi-suite Cargo, Jest, and Mocha while keeping silent `exitCode: 0` commands passing and non-zero exits failing.
+- **P1-3 · Late-bind approval pinning & 429 task ownership**: Pins `configGen`, `userTurnSeq`, `workRev`, route, mode, and attempt identity before prompting during late `bind` (invalidating both `A->B` and `A->B->A`); allows revised re-submission after `Keep planning` and lists all planned commands/cwds in approval detail; switches back to `planning` with an interrupt snapshot when a non-resume message arrives after an upstream 429 without fallback.
+- **P1-4 · Cumulative budget & honest unpriced savings**: Folds evicted steps/sessions into tier-banded `prunedBuckets` and `archivedLedgers` in `TelemetryStore` (preserving `v1` wire format for unpruned snapshots and failing closed on legacy truncated records marked `cumulativeIncomplete`); aligns `createSessionUsdReader` and `remote.js` with cumulative session spend; sets `savedUsd`/`savedPct` to `null` whenever any orchestrated step is unpriced (explicit `$0` free models remain priced) and reports the known spend floor and priced step coverage.
+- **P1-5 · Quota fault recovery & first-fault card visibility**: Marks `HostQuotaStore.writeFault = true` immediately on write error so the client card stays visible on the first rejection; protects unconfirmed on-disk files from replacement on subsequent rejections and requires matching `(dev, ino)` identity to auto-recover; keeps `readPersistedSync()` JSON-safe.
+- **P1-6 · Worker batch attribution & late settlements**: Passes `sessionId` into `_evaluateSmartFinalReview`; evaluates only current-batch workers and requires every mutating worker in the batch to hold `waveVerifyStatus === 'passed'`; isolates late worker settlements from prior turns into `lateSettledWorkers` without corrupting the active turn.
+- **Review §4 / F-03 / F-07**: Rolls back scheduled checkpoints on errored steps with no assistant output so `fallbackExecutor` runs; syncs tool hiding before post-compaction final review wake-ups (Planner & Reviewer); avoids classifying assertion text like `expected 200, got 401` as missing credentials; persists `scopeNote` in `contract-store` and renders it in `/orchestrator status` while keeping the 5-key `taskProgress` schema.
+- **Verification scope**: Verified offline with simulated hosts and automated tests (`325/325` passing); live paid model benchmarks, desktop UI keyboard/locale QA, and native Windows host E2E are not included.
+
 ## 1.1.2 (2026-12-25)
 
 根据[项目目标与取舍原则](docs/strategy/PROJECT-GOALS.zh.md)，落实 [v1.1.1 评审](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/Review-v1.1.1.zh.md)附录 A 的四组修复与 CI 回归测试（[原复现脚本](https://github.com/godfatherqyx/dsh-orchestrator/blob/v1.1.2/docs/strategy/repro-v111.mjs)）：

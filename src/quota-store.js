@@ -142,8 +142,7 @@ export class HostQuotaStore {
     }
   }
 
-  /** Synchronously inspect the on-disk ledger to confirm whether an uncommitted write left it intact. */
-  readPersistedSync() {
+  _readPersistedWithIdentitySync() {
     try {
       const st = lstatSync(this.filePath, { bigint: true })
       const raw = readFileSync(this.filePath, 'utf8')
@@ -170,9 +169,23 @@ export class HostQuotaStore {
     }
   }
 
+  /** Synchronously inspect the on-disk ledger (JSON-safe DTO without BigInt). */
+  readPersistedSync() {
+    const res = this._readPersistedWithIdentitySync()
+    if (!res.ok) return { ok: false }
+    return {
+      ok: true,
+      ...(res.missing !== undefined ? { missing: res.missing } : {}),
+      corruptLocked: Boolean(res.corruptLocked),
+      ...(res.writeFault !== undefined ? { writeFault: Boolean(res.writeFault) } : {}),
+      used: res.used,
+      blocked: res.blocked,
+    }
+  }
+
   /** Confirm an uncommitted write left the ORIGINAL trusted ledger file intact and fault-free. */
   verifyTrustedUncommittedSync(expectedUsed) {
-    const d = this.readPersistedSync()
+    const d = this._readPersistedWithIdentitySync()
     if (!d.ok || d.corruptLocked || d.writeFault || d.used !== expectedUsed) return false
     const trusted = this._lastTrustedIdentity
     if (!trusted) return false
