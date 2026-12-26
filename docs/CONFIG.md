@@ -39,7 +39,7 @@ These fields come from host configuration, not persisted policies or session ove
 | `overridePersisted` | When true, host config overrides persisted global settings at startup. |
 | `storageDir` | Override the JSON storage directory (default `$DSH_HOME/storages/dsh-orchestrator`). |
 | `maxHostModelAttempts` | Optional positive safe integer. Caps `llm/stream` admissions across all sessions on this Cordis host. Omit for no plugin cap. By default the count lasts one plugin lifetime; see `persistHostQuota`. Does not enable strict mode or cap other hosts. |
-| `persistHostQuota` | Optional boolean (default `false`). When enabled alongside `maxHostModelAttempts`, persists `used`/`blocked`/recent events to `<storageDir>/host-quota.json` across restarts and fails closed if the ledger file is corrupted. |
+| `persistHostQuota` | Optional boolean (default `false`). When enabled alongside `maxHostModelAttempts`, persists `used`/`blocked`/recent events to `<storageDir>/host-quota.json` across restarts, preserves unreadable original files via a sidecar `.fault.json`, and fails closed until explicitly recovered by the host owner (`/orchestrator quota recover --confirm [--used N] <reason>`, which preserves historical `used`). |
 | `createOnlyTarget` | Optional fixed canonical local absolute file path. Enables dedicated strict mode; omit for ordinary tool policy. Only native `write` may create this one target with `createIfAbsent`. Use the exact absolute path, or the bare basename only from its parent directory. No overwrite, edit, delete, move, patch, shell, remote tools or aliases. |
 
 ### Dedicated strict mode

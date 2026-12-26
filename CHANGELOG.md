@@ -2,6 +2,36 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.4 (2026-12-26)
+
+收口 `v1.1.3` 独立复核清单（R1–R7 + Scope Note）与三项结构性短板：核心状态机/契约/遥测模块拆分、P2/P3（`F-14` 不可读账本保全与 Owner 可审计恢复、`F-16` 桌面 UI 键盘无障碍与中英文告警），以及为 `v1.2.0` 真实编排收益评测准备的离线任务级记账校准（`contractMode` 仍默认 `off`；未新增模型角色或默认复核轮次）：
+
+- **R1 · 验证跟踪器抽离与跨版本/跨目录修复（`src/verify-tracker.js`）**：统一非契约 `inline` 与 `isolated` Worker 的 `verifyCommand` 追踪；写入时无条件递增 `workRev` 并清空 `matchedSubcommands`（即使当前总状态为 `not-observed`），阻止“A 过 → 改坏 A → 只跑 B”拼成全部通过；新增 `extractVerifySubcommandSpecs` 与结果端 `structured.cwd` 校验，拦截子目录同名测试冒充根目录验证。
+- **R2 · 零有效测试、全 TODO 与长输出保护（`src/evidence.js`）**：识别 Node `tests 0`（空套件）与 `todo` 全待办（以及 Jest `todo`）；优先使用 `onToolPostExecute` 基于完整未截断输出计算的 `runnerStats`，避免 2,048 字符预览截断把长多套件输出（如 Cargo）误判为空套件。
+- **R3 & R6 · 累计账本模块抽离与口径统一（`src/telemetry-ledger.js`）**：
+  - 恰好 1,000 步的完整新版记录落盘 `prunedStepCount: 0`，重载不再误标 `cumulative_history_incomplete`（`< 1,000` 步仍保持 `v1` 线格式兼容）。
+  - 被归档的 Worker 不再并入父会话 `foldedChildIds`，保留独立 `archivedLedgers[k]`，同 ID 续做时精确计入新增用量并保持按调用者权限可见（预算门禁 `enforceFullTree: true` 仍计全树）。
+  - 新增 `foldedWalKeys` 环形去重，防止快照写入后、清空 WAL 前崩溃导致 `prunedBuckets` 双重计费；支持 4K 子分桶与动态运行时阶梯阈值（如 `65,536`），阶梯跨桶时预算精确计价失败关闭。
+  - `remote.js`、`/orchestrator usage` 与 `budgetStatus` 统一使用累计账本；已裁剪历史撤回序列相关的确定净节省（`savedUsd`/`savedPct = null`），`costPerPassedTurn` 仅统计完整已计价回合。
+- **R4 & F-14 · 冷启动不可读账本保全与 Owner 可审计恢复（`src/quota-store.js`）**：`load()` 区分“读不到（`EACCES` 等）”与“读到了但损坏”；不可读或备份失败时置 `protectDiskLedger = true`，故障元数据仅写独立 `.fault.json`，严禁覆盖原件。新增 Owner 专属可审计恢复（`updateGlobal({ recoverHostQuota })` 与 `/orchestrator quota recover --confirm [--used N] <reason>`），严格保留历史 `used` 次数不归零，并追加 `.audit.jsonl` 审计日志。
+- **A1 & R5 · 契约审批与对账模块抽离（`src/contract-approval.js`、`src/contract-reconcile.js`）**：审批详情完整展示条目→检查映射、显式 `cwd` 与独立全仓回归 `verifyCommand`；429 切换备用模型后在 `submit`/`bind` 中统一展示并锁定实际 `activeExecutorRoute`；新尝试获批激活后清除旧的 `contractApprovalInvalid` 失效标记；拒批后的修订/缩小方案可重新送审（获批前仍锁死 Shell）。
+- **R7 & Scope Note**：`onTurnStopping` 改为按当前回合/批次等待 Worker；硬步数上限仅归属当前回合 Worker；终审提示新增 `workerVerifications` 明细与专用 `error_task_switch` 文案；429 换话题时将旧计划转入 `lastInterruptedPlanSummary`；`buildEvidenceScopeNote` 改为按真实条目→检查引用关系生成说明。
+- **模块瘦身**：抽离 `verify-tracker.js`、`phase-runtime.js`、`smart-review.js`、`telemetry-ledger.js`、`contract-approval.js`、`contract-reconcile.js`，`src/state-machine.js` 净减 319 行、`src/contract-runtime.js` 净减 ~165 行、`src/telemetry.js` 净减 131 行。
+- **F-16 · 桌面 UI 键盘无障碍与中英文告警**：Composer 弹层补充 `aria-haspopup`/`aria-expanded`/`aria-controls`/`role="dialog"`、`Escape` 关闭并恢复焦点；控制中心页签补充 WAI-ARIA `tablist`/`tab`/`tabpanel` 与 `ArrowRight`/`ArrowLeft`/`Home`/`End` 键盘导航；存储损坏、新版本写入暂停、预算不完整、额度锁定告警全部改为中英文 `t(...)` 本地化（修复 `ModelsTab` 空 `query.trim()` 防御）。
+- **离线基准记账校准（`src/benchmark-accounting.js`）**：实现 1 行 = 1 预分配任务、父子与重试去重、未启动任务保留分母、外部验收与内部 `verified` 分离、缺价撤回结论、允许“便宜直跑胜出”的离线评估器（零付费调用）。真实付费模型编排收益评测留给 `v1.2.0`。
+- **验证边界**：本地与三端 CI 使用模拟宿主与离线回归（`335/335` 通过，`review-v113.test.mjs` `18/18` 通过）；本地 macOS WebView 实测键盘交互与 EN→ZH 告警切换；原生 Windows 物理桌面 `pwsh` 端到端与真实付费模型基准对比仍未执行，计划在 `v1.2.0` 推进。
+
+Resolves `v1.1.3` review items (`R1`–`R7` + scope note) and three structural gaps: core module decomposition, `F-14`/`F-16`, and offline task-level benchmark accounting calibration ahead of `v1.2.0` live ROI evaluation (`contractMode` remains default `off`; no new model roles or default review rounds):
+
+- **R1 (`src/verify-tracker.js`)**: Unifies non-contract `inline` and `isolated` verify tracking with unconditional `workRev` invalidation on writes (clearing partial `matchedSubcommands` even when status is `not-observed`) and directory-aware subcommand/result `cwd` verification.
+- **R2 (`src/evidence.js`)**: Detects Node empty (`tests 0`) and TODO-only suites (plus Jest `todo`), and prefers unclipped `runnerStats` computed in `onToolPostExecute` so 2,048-char log previews never flip long multi-suite runs (e.g. Cargo) into `empty_test_suite`.
+- **R3 & R6 (`src/telemetry-ledger.js`)**: Marks exact 1,000-step records with `prunedStepCount: 0` (preserving `v1` wire format below 1,000); keeps archived Worker ledgers separate under `archivedLedgers[k]` so resumed Workers count only new deltas while preserving caller permission scope (budget enforcement uses `enforceFullTree: true`); adds `foldedWalKeys` WAL replay dedup across `prunedBuckets`; adds 4K sub-bands and dynamic runtime tier thresholds (`65,536`); unifies `remote.js`, `/orchestrator usage`, and `budgetStatus` on cumulative entries while withholding sequence-dependent `savedUsd`/`savedPct` on pruned histories and scoping `costPerPassedTurn` to fully priced turns.
+- **R4 & F-14 (`src/quota-store.js`)**: Separates unreadable I/O errors from corrupt content so unreadable or un-backed-up ledgers are never overwritten (sidecar `.fault.json`); adds owner-only auditable recovery (`updateGlobal({ recoverHostQuota })` and `/orchestrator quota recover --confirm [--used N] <reason>`) that strictly preserves historical `used` counts and appends `.audit.jsonl`.
+- **A1 & R5 (`src/contract-approval.js`, `src/contract-reconcile.js`)**: Displays item-to-check mappings, explicit `cwd`, and standalone `verifyCommand` in approval prompts; displays and pins actual `activeExecutorRoute` after 429 fallback across `submit`/`bind`; clears stale `contractApprovalInvalid` once a fresh approval succeeds; allows revised/shrunk resubmissions after rejection to re-prompt cleanly while keeping shell blocked.
+- **R7 & Scope Note**: Scopes `onTurnStopping` waiting and hard-step caps to the active turn/batch; adds `workerVerifications` to final review notices and a dedicated `error_task_switch` notice; moves interrupted plans to `lastInterruptedPlanSummary`; derives `buildEvidenceScopeNote` from actual item-to-check references.
+- **F-16**: Adds `Escape`-close + focus restoration, `role="dialog"`, `aria-expanded`, WAI-ARIA `tablist`/`tab`/`tabpanel` with arrow/Home/End keyboard navigation, and full EN/ZH localization for storage/corrupt/newer-version/incomplete-budget/quota-lock alerts.
+- **Offline benchmark accounting (`src/benchmark-accounting.js`)**: Implements zero-cost task-level cohort accounting (`1 row = 1 pre-assigned task`, parent/child/retry dedup, unstarted denominator retention, external acceptance vs internal `verified`, unpriced withholding, allowing `direct_low_cost` to win). Live paid ROI benchmarks remain deferred to `v1.2.0`.
+
 ## 1.1.3 (2026-12-26)
 
 包含 `f207831`（Windows NTFS 64 位 FileId `BigInt` 校验与 macOS 26 CI 稳定化）以及针对 `v1.1.2` 评审清单 P1-1 ～ P1-6 与 P2 项的收口修复（`contractMode` 仍默认 `off`）：
