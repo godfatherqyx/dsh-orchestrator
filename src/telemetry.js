@@ -844,16 +844,35 @@ export class TelemetryStore {
     }
     const entryKey = this._stepDedupKey(sessionId, entry)
     const entrySig = stepPayloadSignature(entry)
-    const existingMatch = rec.steps.find((st) => this._stepDedupKey(sessionId, st) === entryKey)
-    if (existingMatch && (entry.eventId || entry.seq !== undefined)) {
-      if (stepPayloadSignature(existingMatch) !== entrySig) {
-        if (!Array.isArray(this.walConflicts)) this.walConflicts = []
-        this.walConflicts.push({ sid: sessionId, key: entryKey })
-        rec.cumulativeIncomplete = true
-        this._summaryCache.delete(sessionId)
-        this.logger?.warn?.(`[dsh-orchestrator] Telemetry event conflict detected for ${sessionId}; marking session incomplete.`)
+    if (entry.eventId || entry.seq !== undefined) {
+      const existingMatch = rec.steps.find((st) => this._stepDedupKey(sessionId, st) === entryKey)
+      const arch = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
+        ? this.data.archivedLedgers[sessionId]
+        : null
+      const hasKnownSig = existingMatch
+        || Boolean(rec.foldedWalSignatures && Object.hasOwn(rec.foldedWalSignatures, entryKey))
+        || Boolean(arch?.foldedWalSignatures && Object.hasOwn(arch.foldedWalSignatures, entryKey))
+      const hasKnownKey = hasKnownSig
+        || Boolean(Array.isArray(rec.foldedWalKeys) && rec.foldedWalKeys.includes(entryKey))
+        || Boolean(Array.isArray(arch?.foldedWalKeys) && arch.foldedWalKeys.includes(entryKey))
+      if (hasKnownKey) {
+        const knownSig = existingMatch
+          ? stepPayloadSignature(existingMatch)
+          : (rec.foldedWalSignatures && Object.hasOwn(rec.foldedWalSignatures, entryKey)
+            ? rec.foldedWalSignatures[entryKey]
+            : (arch?.foldedWalSignatures && Object.hasOwn(arch.foldedWalSignatures, entryKey)
+              ? arch.foldedWalSignatures[entryKey]
+              : null))
+        if (knownSig !== null && knownSig !== entrySig) {
+          if (!Array.isArray(this.walConflicts)) this.walConflicts = []
+          this.walConflicts.push({ sid: sessionId, key: entryKey })
+          rec.cumulativeIncomplete = true
+          if (arch) arch.cumulativeIncomplete = true
+          this._summaryCache.delete(sessionId)
+          this.logger?.warn?.(`[dsh-orchestrator] Telemetry event conflict detected for ${sessionId}; marking session incomplete.`)
+        }
+        return existingMatch || entry
       }
-      return existingMatch
     }
     rec.steps.push(entry)
     foldOverflowSteps(rec, this.maxStepsPerSession, { sessionId, extraThresholds: this._extraThresholds() })

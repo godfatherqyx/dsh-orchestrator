@@ -20,12 +20,15 @@ function stepDedupKey(sessionId, step, idx) {
   return `${sessionId}|idx:${idx}`
 }
 
-function stepContentSignature(step) {
+function stepContentSignature(step, fallbackOwner = null) {
+  const effectiveSid = step?.sessionId ?? fallbackOwner?.sid ?? null
+  const effectiveParentSid = step?.parentSessionId !== undefined
+    ? step.parentSessionId
+    : (fallbackOwner?.parentSessionId ?? null)
   return JSON.stringify([
-    step?.sessionId ?? null,
-    step?.parentSessionId ?? null,
+    effectiveSid,
+    effectiveParentSid,
     step?.role ?? null,
-    step?.ts ?? null,
     step?.turn ?? null,
     step?.step ?? null,
     Boolean(step?.isAttempt),
@@ -169,10 +172,15 @@ export function evaluateTaskCohort({
     const uniqueSteps = []
     const stepGroups = []
     for (const r of sortedRuns) {
-      if (Array.isArray(r.steps)) stepGroups.push({ sid: r.sessionId || `${taskId}:a${r.attempt || 0}`, steps: r.steps })
+      const rootSid = r.sessionId || `${taskId}:a${r.attempt || 0}`
+      if (Array.isArray(r.steps)) stepGroups.push({ sid: rootSid, parentSessionId: null, steps: r.steps })
       for (const child of Array.isArray(r.childSessions) ? r.childSessions : []) {
         if (Array.isArray(child?.steps)) {
-          stepGroups.push({ sid: child.sessionId || `${taskId}:child`, steps: child.steps })
+          stepGroups.push({
+            sid: child.sessionId || `${taskId}:child`,
+            parentSessionId: child.parentSessionId ?? rootSid,
+            steps: child.steps,
+          })
         }
       }
     }
@@ -180,7 +188,7 @@ export function evaluateTaskCohort({
       for (let i = 0; i < group.steps.length; i += 1) {
         const st = group.steps[i]
         const dk = stepDedupKey(group.sid, st, i)
-        const sig = stepContentSignature(st)
+        const sig = stepContentSignature(st, group)
         if (seenById.has(dk)) {
           if (seenById.get(dk) !== sig) {
             eventConflictCount += 1

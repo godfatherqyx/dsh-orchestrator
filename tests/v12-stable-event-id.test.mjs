@@ -212,3 +212,119 @@ test('benchmark accounting uses eventId/seq over timestamps and flags payload co
   assert.equal(cmp.winner, null)
   assert.equal(cmp.reason, 'event_conflict')
 })
+
+test('live folded event redelivery deduplicates same payload and rejects differing payload without inflating spend', async () => {
+  const mkEv = (eventId, inputTokens) => ({
+    type: 'assistant/attempt',
+    eventId,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { source: { provider: 'fixture', model: 'low' } },
+      stream: [{ type: 'usage', usage: { inputTokens, outputTokens: 0 } }],
+    },
+  })
+  const sumInput = (store, sid) => {
+    const rec = store.data.sessions[sid]
+    const live = (rec?.steps || []).reduce((a, s) => a + s.uncachedInput, 0)
+    const pruned = Object.values(rec?.prunedBuckets || {}).reduce((a, b) => a + b.uncachedInput, 0)
+    return live + pruned
+  }
+
+  // Same payload redelivery after A is folded out by B: stays 300, zero conflict
+  const dir1 = await mkdtemp(join(tmpdir(), 'orch-live-fold-same-'))
+  const s1 = new TelemetryStore({ storageDir: dir1, maxStepsPerSession: 1 })
+  await s1.load()
+  s1.recordSessionEvent({ id: 's' }, mkEv('A', 100), 'executor')
+  s1.recordSessionEvent({ id: 's' }, mkEv('B', 200), 'executor')
+  s1.recordSessionEvent({ id: 's' }, mkEv('A', 100), 'executor')
+  assert.equal(sumInput(s1, 's'), 300)
+  assert.equal(s1.walConflicts.length, 0)
+  assert.equal(Boolean(s1.data.sessions.s.cumulativeIncomplete), false)
+
+  // Differing payload redelivery after A is folded out by B: stays 300, flagged conflict & incomplete
+  const dir2 = await mkdtemp(join(tmpdir(), 'orch-live-fold-diff-'))
+  const s2 = new TelemetryStore({ storageDir: dir2, maxStepsPerSession: 1 })
+  await s2.load()
+  s2.recordSessionEvent({ id: 's' }, mkEv('A', 100), 'executor')
+  s2.recordSessionEvent({ id: 's' }, mkEv('B', 200), 'executor')
+  s2.recordSessionEvent({ id: 's' }, mkEv('A', 101), 'executor')
+  assert.equal(sumInput(s2, 's'), 300)
+  assert.equal(s2.walConflicts.length, 1)
+  assert.equal(s2.data.sessions.s.cumulativeIncomplete, true)
+})
+
+test('benchmark accounting resolves outer parent/child ownership and ignores 1ms ts-only drift', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  const bareStep = (eventId, ts = 1000, uncachedInput = 100) => ({
+    eventId,
+    ts,
+    turn: 1,
+    step: 1,
+    provider: 'fixture',
+    model: 'low',
+    role: 'executor',
+    uncachedInput,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 0,
+  })
+
+  // Same explicit eventId across root and worker (outer sessionId only) => event_conflict, no winner
+  const sharedIdAcrossOwner = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      sessionId: 'root',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [bareStep('same-id', 1000, 100)],
+      childSessions: [{ sessionId: 'worker-1', steps: [bareStep('same-id', 1000, 100)] }],
+    }],
+  })
+  const distinctIds = evaluateTaskCohort({
+    strategy: 'C',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      sessionId: 'root',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [bareStep('id-root', 1000, 100)],
+      childSessions: [{ sessionId: 'worker-1', steps: [bareStep('id-worker', 1000, 100)] }],
+    }],
+  })
+  assert.equal(sharedIdAcrossOwner.eventConflictCount, 1)
+  assert.equal(distinctIds.eventConflictCount, 0)
+  assert.equal(distinctIds.totalStepCount, 2)
+  assert.equal(Math.round(distinctIds.totalSpendUsd * 1e6), 200)
+  const cmp = compareStrategyCohorts([sharedIdAcrossOwner, distinctIds])
+  assert.equal(cmp.winner, null)
+  assert.equal(cmp.reason, 'event_conflict')
+
+  // Same session, same content, ts differs by 1ms => clean dedup, zero conflict
+  const tsDrift = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      sessionId: 'root',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [bareStep('dup-ts', 1000, 100), bareStep('dup-ts', 1001, 100)],
+    }],
+  })
+  assert.equal(tsDrift.eventConflictCount, 0)
+  assert.equal(tsDrift.totalStepCount, 1)
+  assert.equal(Math.round(tsDrift.totalSpendUsd * 1e6), 100)
+})
