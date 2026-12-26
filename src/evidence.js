@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { basename, relative, resolve } from 'node:path'
 
@@ -25,6 +26,132 @@ const SECRET_FILE_PATTERNS = [
   /\.netrc$/i,
 ]
 
+function canonicalizePath(p, base = '') {
+  const abs = base ? resolve(base, p) : resolve(p)
+  try {
+    return realpathSync(abs)
+  } catch {
+    return abs
+  }
+}
+
+/**
+ * Inspect test-runner summary output across Node, pytest, Cargo (multi-suite),
+ * Jest, Mocha, and Go. Silent commands with no runner summary return
+ * `{ emptyTestSuite: false, allTestsSkipped: false }`.
+ */
+export function analyzeTestRunnerOutput(rawText) {
+  const text = String(rawText || '')
+  if (!text) return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null }
+  let sawSummary = false
+  let sawEmptyMarker = false
+  let totalPassed = 0
+  let totalSkipped = 0
+
+  // Node.js test runner summary (`# tests N` / `# pass N` / `# skipped N`, or spec reporter `ℹ pass N` / `ℹ skipped N`)
+  const nodePassMatches = [...text.matchAll(/^[#ℹ]\s+pass\s+(\d+)\s*$/gm)]
+  const nodeSkipMatches = [...text.matchAll(/^[#ℹ]\s+skipped\s+(\d+)\s*$/gm)]
+  if (nodePassMatches.length > 0 || nodeSkipMatches.length > 0) {
+    sawSummary = true
+    for (const m of nodePassMatches) totalPassed += Number(m[1])
+    for (const m of nodeSkipMatches) totalSkipped += Number(m[1])
+  }
+
+  // Cargo test runner (aggregate ALL `test result:` blocks so empty doc-tests do not negate passing unit tests)
+  const cargoMatches = [...text.matchAll(/test result:\s*(?:ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored/gi)]
+  if (cargoMatches.length > 0) {
+    sawSummary = true
+    for (const m of cargoMatches) {
+      totalPassed += Number(m[1])
+      totalSkipped += Number(m[3])
+    }
+    if (totalPassed === 0 && totalSkipped === 0) sawEmptyMarker = true
+  }
+
+  // Jest summary (`Tests: [X skipped,] [Y passed,] Z total`)
+  const jestMatches = [...text.matchAll(/^\s*Tests:\s*(.+)$/gm)]
+  for (const m of jestMatches) {
+    const line = m[1]
+    sawSummary = true
+    const p = /(\d+)\s+passed\b/i.exec(line)
+    const sk = /(\d+)\s+skipped\b/i.exec(line)
+    const tot = /(\d+)\s+total\b/i.exec(line)
+    if (p) totalPassed += Number(p[1])
+    if (sk) totalSkipped += Number(sk[1])
+    if (!p && !sk && tot && Number(tot[1]) === 0) sawEmptyMarker = true
+  }
+
+  // Mocha summary (`N passing` / `M pending`)
+  const mochaPass = [...text.matchAll(/^\s*(\d+)\s+passing\b/gm)]
+  const mochaPend = [...text.matchAll(/^\s*(\d+)\s+pending\b/gm)]
+  if (mochaPass.length > 0 || mochaPend.length > 0) {
+    sawSummary = true
+    for (const m of mochaPass) totalPassed += Number(m[1])
+    for (const m of mochaPend) totalSkipped += Number(m[1])
+    if (totalPassed === 0 && totalSkipped === 0) sawEmptyMarker = true
+  }
+
+  // pytest summary (`N passed`, `N skipped`, `collected 0 items`, `no tests ran`)
+  const pytestPassed = [...text.matchAll(/\b(\d+)\s+passed\b/gi)]
+  const pytestSkipped = [...text.matchAll(/\b(\d+)\s+skipped\b/gi)]
+  // Avoid double-counting Cargo/Jest/Node lines when no pytest-style summary is present
+  if (!sawSummary && (pytestPassed.length > 0 || pytestSkipped.length > 0)) {
+    sawSummary = true
+    for (const m of pytestPassed) totalPassed += Number(m[1])
+    for (const m of pytestSkipped) totalSkipped += Number(m[1])
+  }
+
+  // Go test summary (`ok  pkg  0.01s` / `ok  pkg  (cached)` vs `?   pkg [no test files]`)
+  // Require Go timing or `(cached)` marker so Node TAP lines like `ok 1 - v # SKIP` never match.
+  const goOk = [...text.matchAll(/^ok\s+\S+\s+(?:[\d.]+m?s|\(cached\))/gm)]
+  const goNoTests = [...text.matchAll(/\[no test files\]/gi)]
+  if (goOk.length > 0 || goNoTests.length > 0) {
+    sawSummary = true
+    if (goOk.length > 0) totalPassed += goOk.length
+    else sawEmptyMarker = true
+  }
+
+  if (/\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(text)) {
+    sawEmptyMarker = true
+  }
+
+  if (sawSummary) {
+    if (totalPassed === 0 && totalSkipped > 0) {
+      return { emptyTestSuite: false, allTestsSkipped: true, totalPassed, totalSkipped }
+    }
+    if (totalPassed === 0 && totalSkipped === 0 && sawEmptyMarker) {
+      return { emptyTestSuite: true, allTestsSkipped: false, totalPassed, totalSkipped }
+    }
+    return { emptyTestSuite: false, allTestsSkipped: false, totalPassed, totalSkipped }
+  }
+  if (sawEmptyMarker) {
+    return { emptyTestSuite: true, allTestsSkipped: false, totalPassed: 0, totalSkipped: 0 }
+  }
+  return { emptyTestSuite: false, allTestsSkipped: false, totalPassed: null, totalSkipped: null }
+}
+
+/**
+ * Produce a concise, honest scope note describing the relationship between
+ * declared items, executed checks, and repo-wide regression.
+ */
+export function buildEvidenceScopeNote(contract, tracker) {
+  if (!contract || !tracker) return ''
+  const totalItems = tracker.items?.size || (Array.isArray(contract.items) ? contract.items.length : 0)
+  if (totalItems === 0) return ''
+  const checks = [...(tracker.checks?.values?.() || [])]
+  const passedChecks = checks.filter((c) => c.status === EVIDENCE_STATUS.PASSED)
+  const reg = tracker.regression || null
+  const itemPart = totalItems === 1
+    ? `1 declared item`
+    : `${totalItems} declared items`
+  const checkPart = passedChecks.length === 1
+    ? `${itemPart} share 1 passed check`
+    : `${itemPart} across ${passedChecks.length}/${checks.length} passed check(s)`
+  const regPart = !reg
+    ? 'no repo-wide regression configured'
+    : (reg.status === EVIDENCE_STATUS.PASSED ? 'repo-wide regression passed' : `repo-wide regression ${reg.status || 'missing'}`)
+  return `${checkPart}; requirement coverage not independently confirmed; ${regPart}.`
+}
 export function isSensitivePath(relPath) {
   const name = basename(String(relPath || ''))
   if (!name) return false
@@ -54,6 +181,7 @@ export async function computeSafeInputDigests(workspaceRoot, relPaths = []) {
     if (!fp) continue
     if (isSensitivePath(fp)) {
       skippedSecrets.push(fp)
+      unconfirmedReasons.push(`sensitive_untracked:${fp}`)
       continue
     }
     const abs = resolve(realRoot, fp)
@@ -156,10 +284,11 @@ export function assessCheckOutputHealth(result) {
   const outStdout = typeof out.stdout === 'string' ? out.stdout : (typeof out.stdout?.text === 'string' ? out.stdout.text : '')
   const outStderr = typeof out.stderr === 'string' ? out.stderr : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
   const text = `${outStdout}\n${outStderr}\n${String(result?.stdout || result?.message?.content?.[0]?.text || '')}`
-  if (/\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(text)) {
+  const runnerStats = analyzeTestRunnerOutput(text)
+  if (runnerStats.emptyTestSuite) {
     return { trusted: false, envBlocked: false, execCategory: 'empty_test_suite', exitCode: null, reason: 'empty_test_suite' }
   }
-  if (/^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(text)) {
+  if (runnerStats.allTestsSkipped) {
     return { trusted: false, envBlocked: false, execCategory: 'all_tests_skipped', exitCode: null, reason: 'all_tests_skipped' }
   }
   return {
@@ -258,6 +387,7 @@ export class EvidenceTracker {
       ? {
           id: '__repo_regression__',
           command: contract.verifyCommand,
+          cwd: '.',
           requiredSubcommands: extractVerifySubcommands(contract.verifyCommand),
           matchedSubcommands: [],
           subcommandDigests: {},
@@ -292,7 +422,7 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, inputDigests = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, startInputDigests = null, inputDigests = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
     if (Number(currentWorkRev) > this.observedWorkRev) this.observedWorkRev = Number(currentWorkRev)
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
@@ -309,7 +439,7 @@ export class EvidenceTracker {
       return { ignored: true, reason: 'immutable_before_baseline' }
     }
 
-    if (target.cwd) {
+    if (target.cwd && (workspaceRoot || cwd)) {
       if (!cwd) {
         if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
           return { ignored: true, reason: 'missing_cwd_ignored_for_passed' }
@@ -318,8 +448,8 @@ export class EvidenceTracker {
         target.reason = 'missing_cwd'
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'missing_cwd' }
       }
-      const expectedCwd = resolve(workspaceRoot || '.', target.cwd)
-      if (resolve(cwd) !== expectedCwd) {
+      const expectedCwd = canonicalizePath(target.cwd, workspaceRoot || '.')
+      if (canonicalizePath(cwd) !== expectedCwd) {
         if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
           return { ignored: true, reason: 'cwd_mismatch_ignored_for_passed' }
         }
@@ -378,6 +508,20 @@ export class EvidenceTracker {
       target.execCategory = 'piped_display'
       target.envBlocked = false
       return { ignored: false, checkId: pending.checkId, status: target.status, execCategory: target.execCategory, envBlocked: false }
+    }
+
+    if (startInputDigests && inputDigests && target.when !== 'before' && !digestsEqual(startInputDigests, inputDigests)) {
+      revokeSubcommands(target, matchedSubs)
+      this.userEditConflict = true
+      target.status = EVIDENCE_STATUS.STALE
+      target.reason = 'input_modified_during_check'
+      return {
+        ignored: false,
+        checkId: pending.checkId,
+        status: target.status,
+        reason: target.reason,
+        inputDrift: true,
+      }
     }
 
     const health = assessCheckOutputHealth(result)

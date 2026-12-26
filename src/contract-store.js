@@ -95,6 +95,7 @@ export class ContractStore {
       items: Array.isArray(record.items) ? record.items : [],
       checks: Array.isArray(record.checks) ? record.checks : [],
       ...(record.artifactVerdict ? { artifactVerdict: record.artifactVerdict } : {}),
+      ...(typeof record.scopeNote === 'string' && record.scopeNote ? { scopeNote: record.scopeNote } : {}),
       latestReview: record.latestReview !== undefined
         ? (record.latestReview || null)
         : (existing && existing.taskId === record.taskId && (existing.generation || 1) === (record.generation || 1) ? (existing.latestReview ?? null) : null),

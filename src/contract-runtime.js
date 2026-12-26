@@ -16,7 +16,7 @@ import {
   validateContractSubmit,
 } from './contract.js'
 import { decide, DEFAULT_CONTRACT_QUOTAS, evaluateContractRisks, evaluateContractSpin } from './decision.js'
-import { computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
+import { buildEvidenceScopeNote, computeSafeInputDigests, digestsEqual, EVIDENCE_STATUS, EvidenceTracker, isSensitivePath } from './evidence.js'
 import { captureReviewFiles, readReviewDigests, reviewFilesReworked, sameReviewFiles } from './review-files.js'
 import { analyzePlanCoverage, detectTouchedTestFiles } from './policy.js'
 import { parseUsdToPico } from './pricing.js'
@@ -850,9 +850,13 @@ export class ContractRuntime {
       const callWorkdir = typeof (parsedArgs?.workdir || parsedArgs?.cwd || parsedArgs?.workingDirectory) === 'string'
         ? String(parsedArgs.workdir || parsedArgs.cwd || parsedArgs.workingDirectory).trim()
         : ''
+      const canonicalDir = (p, base = '') => {
+        const abs = base ? resolve(base, p) : resolve(p)
+        try { return realpathSync(abs) } catch { return abs }
+      }
       const effectiveCallWorkdir = callWorkdir
-        ? resolve(rt.workspaceRoot || '.', callWorkdir)
-        : (rt.workspaceRoot ? resolve(rt.workspaceRoot) : null)
+        ? canonicalDir(callWorkdir, rt.workspaceRoot || '.')
+        : (rt.workspaceRoot ? canonicalDir(rt.workspaceRoot) : null)
       const matched = []
       let pipedDisplay = false
       const beforePending = tracker.hasPendingBeforeChecks()
@@ -860,10 +864,9 @@ export class ContractRuntime {
         if (!chk.command) continue
         if (chk.when === 'before' && chk.status === EVIDENCE_STATUS.PASSED) continue
         if (chk.when === 'after' && beforePending) continue
-        if (chk.cwd && callWorkdir) {
-          const expectedDir = resolve(rt.workspaceRoot || '.', chk.cwd)
-          const actualDir = resolve(rt.workspaceRoot || '.', callWorkdir)
-          if (actualDir !== expectedDir) continue
+        if (callWorkdir) {
+          const expectedDir = canonicalDir(chk.cwd || '.', rt.workspaceRoot || '.')
+          if (!effectiveCallWorkdir || effectiveCallWorkdir !== expectedDir) continue
         }
         const vm = matchVerifyCommand(cmd, chk.command, extractVerifySubcommands(chk.command))
         if (vm.matched) {
@@ -880,26 +883,35 @@ export class ContractRuntime {
         }
       }
       if (tracker.regression?.command && !beforePending) {
-        const vm = matchVerifyCommand(cmd, tracker.regression.command, extractVerifySubcommands(tracker.regression.command))
-        if (vm.matched) {
-          matched.push({ checkId: '__repo_regression__', matchedSubs: vm.matchedSubs || [] })
-          if (vm.pipedDisplay) pipedDisplay = true
-          tracker.recordCallStart({
-            sessionId,
-            generation: rt.contract.generation,
-            wave: rt.contractWave || 0,
-            callId,
-            checkId: '__repo_regression__',
-            workRev: rt.contract.workRev,
-          })
+        const expectedRoot = rt.workspaceRoot ? canonicalDir(rt.workspaceRoot) : null
+        const regDirOk = !expectedRoot || (Boolean(effectiveCallWorkdir) && effectiveCallWorkdir === expectedRoot)
+        if (regDirOk) {
+          const vm = matchVerifyCommand(cmd, tracker.regression.command, extractVerifySubcommands(tracker.regression.command))
+          if (vm.matched) {
+            matched.push({ checkId: '__repo_regression__', matchedSubs: vm.matchedSubs || [] })
+            if (vm.pipedDisplay) pipedDisplay = true
+            tracker.recordCallStart({
+              sessionId,
+              generation: rt.contract.generation,
+              wave: rt.contractWave || 0,
+              callId,
+              checkId: '__repo_regression__',
+              workRev: rt.contract.workRev,
+            })
+          }
         }
       }
       if (matched.length > 0) {
         if (!rt.contractLongCheckStartedAt) rt.contractLongCheckStartedAt = Date.now()
+        const startInputDigests = rt.workspaceRoot && (rt.contract.writeTargets || []).length > 0
+          ? this.syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets, rt.contract)
+          : null
         rt.contractCheckCallMap.set(callId, {
           matched,
           pipedDisplay,
           effectiveCallWorkdir,
+          explicitCallWorkdir: Boolean(callWorkdir),
+          startInputDigests,
           workRev: rt.contract.workRev,
           wave: rt.contractWave || 0,
           taskId: rt.contract.taskId,
@@ -1030,10 +1042,18 @@ export class ContractRuntime {
       || event?.data?.result?.error
       || `${structured?.stdout || ''}\n${structured?.stderr || ''}\n${structured?.contentText || ''}`,
     )
+    const isAssertionStatusText = Boolean(
+      mapped
+      && typeof structured?.exitCode === 'number'
+      && !event?.data?.error
+      && !hasExplicitCheckEnvBlock
+      && /\b(?:assertionerror|assert(?:\.\w+)?|expected\b[^\n]{0,80}\b(?:got|received|actual))\b/i.test(rawMsg)
+      && !/\b(?:missing credentials|unauthorized|api[_ ]?key)\b/i.test(rawMsg),
+    )
     if (isErr || repairCode) {
-      if (/\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
+      if (!isAssertionStatusText && /\b(?:401|403|unauthorized|missing credentials|api[_ ]?key)\b/i.test(rawMsg)) {
         rt.contractMissingCreds = true
-      } else if (!hasExplicitCheckEnvBlock && /\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
+      } else if (!hasExplicitCheckEnvBlock && !isAssertionStatusText && /\b(?:permission denied|eperm|eacces|approval denied|sandbox denied)\b/i.test(rawMsg)) {
         rt.contractPermissionDenied = true
       } else if (/\b(?:429|rate limit|etimedout|econnreset|503)\b/i.test(rawMsg)) {
         rt.contractTransientInfraError = true
@@ -1103,6 +1123,16 @@ export class ContractRuntime {
     const currentTargetDigests = rt.workspaceRoot && (rt.contract.writeTargets || []).length > 0
       ? this.syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets, rt.contract)
       : null
+    const canonResultCwd = (p) => {
+      if (!p) return null
+      const abs = resolve(rt.workspaceRoot || '.', p)
+      try { return realpathSync(abs) } catch { return abs }
+    }
+    const callCwd = canonResultCwd(mapped.effectiveCallWorkdir)
+    const structCwd = canonResultCwd(structured?.cwd)
+    const resolvedResultCwd = (mapped.explicitCallWorkdir && callCwd && structCwd && callCwd !== structCwd)
+      ? null
+      : (structCwd || callCwd || null)
     const passedCheckIds = []
     for (const entry of (mapped.matched || [])) {
       const targetBefore = entry.checkId === '__repo_regression__' ? tracker.regression : tracker.checks.get(entry.checkId)
@@ -1124,8 +1154,9 @@ export class ContractRuntime {
         repairCode,
         artifactDigest,
         outputDigest,
+        startInputDigests: mapped.startInputDigests || null,
         inputDigests: currentTargetDigests,
-        cwd: structured?.cwd || mapped.effectiveCallWorkdir || null,
+        cwd: resolvedResultCwd,
         workspaceRoot: rt.workspaceRoot || '',
       })
       if (res?.inputDrift) {
@@ -1202,7 +1233,7 @@ export class ContractRuntime {
       rt.contractLongCheckStartedAt = null
     }
     if (passedCheckIds.length > 0 && rt.workspaceRoot) {
-      const snapDigests = currentTargetDigests || this.syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [], rt.contract)
+      const snapDigests = mapped.startInputDigests || currentTargetDigests || this.syncReadDigests(rt.workspaceRoot, rt.contract.writeTargets || [], rt.contract)
       rt.contractLastVerifiedDigests = snapDigests
       for (const cid of passedCheckIds) {
         rt.contractCheckVerifiedDigests?.set(cid, snapDigests)
@@ -1223,6 +1254,7 @@ export class ContractRuntime {
       contractRev: rt.contract.contractRev,
       workRev: rt.contract.workRev,
     })
+    const scopeNote = buildEvidenceScopeNote(rt.contract, rt.contractTracker)
     return {
       taskId: rt.contract.taskId,
       generation: rt.contract.generation,
@@ -1232,6 +1264,7 @@ export class ContractRuntime {
       workStatus: extra.workStatus || 'running',
       verificationStatus: extra.verificationStatus || 'partial',
       artifactVerdict: extra.artifactVerdict,
+      ...(scopeNote ? { scopeNote } : {}),
       items: summary.itemStates,
       checks: [...rt.contractTracker.checks.values()].map((c) => ({
         id: c.id, status: c.status, when: c.when, command: c.command, inFlight: summary.inFlightCount,
@@ -1271,7 +1304,7 @@ export class ContractRuntime {
       ...(tracker.regression?.status === EVIDENCE_STATUS.PASSED ? [tracker.regression] : []),
     ]
     const hasPerCheckDigests = passedChecksForDigest.some((c) => rt.contractCheckVerifiedDigests?.has(c.id))
-    if (!rt.contractCancelled && rt.workspaceRoot && (hasPerCheckDigests || rt.contractLastVerifiedDigests) && (contract.writeTargets || []).length > 0) {
+    if (!rt.contractCancelled && rt.workspaceRoot && (passedChecksForDigest.length > 0 || hasPerCheckDigests || rt.contractLastVerifiedDigests) && (contract.writeTargets || []).length > 0) {
       const current = await checkInputDigests(rt.workspaceRoot, contract)
       if (stopped()) return false
       if (signal?.aborted) {

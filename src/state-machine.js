@@ -5,7 +5,7 @@ import { ArtifactIsolationManager, detectRequestedArtifacts } from './artifact-i
 import { formatRoute, toModelSelection, validateRouteAvailable } from './catalog.js'
 import { CONTRACT_TOOL } from './contract.js'
 import { ContractRuntime, createContractRuntimeFields, resetContractRuntimeFields } from './contract-runtime.js'
-import { EVIDENCE_STATUS } from './evidence.js'
+import { analyzeTestRunnerOutput, buildEvidenceScopeNote, EVIDENCE_STATUS } from './evidence.js'
 import { estimateSwitchColdCost, getLongContextTierThreshold } from './pricing.js'
 import {
   analyzePlanCoverage,
@@ -1036,6 +1036,9 @@ export class OrchestratorController {
           totalItems: (ledger.items || []).length,
           pendingActionId: ledger.pendingActionId || null,
           pendingUnblockReasons: (ledger.riskIds || []),
+          ...(rt?.contract && rt?.contractTracker
+            ? { scopeNote: buildEvidenceScopeNote(rt.contract, rt.contractTracker) }
+            : (ledger.scopeNote ? { scopeNote: ledger.scopeNote } : {})),
         }
       : null
     return {
@@ -1825,8 +1828,9 @@ export class OrchestratorController {
       ? out.stderr
       : (typeof out.stderr?.text === 'string' ? out.stderr.text : '')
     const fullText = `${stdoutText}\n${stderrText}`
-    const emptyTestSuite = /\b(?:0\s+tests?\s+run|no\s+tests?\s+ran|collected\s+0\s+items|0\s+passed\b.*\b0\s+failed\b)/i.test(fullText)
-    const allTestsSkipped = /^\s*0\s+passed\s*,\s*\d+\s+skipped/im.test(fullText)
+    const runnerStats = analyzeTestRunnerOutput(fullText)
+    const emptyTestSuite = runnerStats.emptyTestSuite
+    const allTestsSkipped = runnerStats.allTestsSkipped
     const outputDigest = stdoutText ? createHash('sha256').update(stdoutText).digest('hex') : null
     const execCategory = sandboxDenied
       ? 'sandbox_denied'
@@ -1978,6 +1982,12 @@ export class OrchestratorController {
         }
         if (MUTATING_TOOLS.has(name) || (SHELL_TOOLS.has(name) && typeof cmd === 'string' && detectMutatingShellCommand(cmd, { shell: name }).mutating)) {
           rt.executorWriteCallsInTurn = (rt.executorWriteCallsInTurn || 0) + 1
+          if (rt.verifyEvidence?.command && (rt.verifyEvidence.status === 'passed' || rt.verifyEvidence.status === 'observed-pending')) {
+            rt.verifyEvidence.status = 'stale'
+            rt.verifyEvidence.matchedSubcommands = []
+            rt.verifyEvidence.callId = null
+            rt.verifyPendingCalls.clear()
+          }
         }
         this._trackContractToolCall(sessionId, rt, callId, name, rawArgs)
         if (callId && SHELL_TOOLS.has(name) && typeof cmd === 'string' && rt.verifyEvidence?.command) {
@@ -2144,7 +2154,7 @@ export class OrchestratorController {
           }
         } else {
           if (!Array.isArray(ev.matchedSubcommands)) ev.matchedSubcommands = []
-          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null && !structured.emptyTestSuite && !structured.allTestsSkipped && !structured.truncated
           if (!cleanExitZero) {
             const unconfirmedSet = new Set(subs)
             ev.matchedSubcommands = ev.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))
@@ -2177,7 +2187,7 @@ export class OrchestratorController {
         } else if (outcomeUnknown) ev.status = 'unconfirmed'
         else if (isErr) ev.status = 'failed'
         else {
-          const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+          const cleanExitZero = structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null && !structured.emptyTestSuite && !structured.allTestsSkipped && !structured.truncated
           ev.status = cleanExitZero ? 'passed' : 'unconfirmed'
           if (ev.status === 'passed') {
             this._recordObservation(sessionId, effective, {
@@ -2365,6 +2375,7 @@ export class OrchestratorController {
         rt.verifyEvidence?.command
         && (rt.verifyEvidence.status === 'not-observed'
           || rt.verifyEvidence.status === 'failed'
+          || rt.verifyEvidence.status === 'stale'
           || rt.verifyEvidence.status === 'unknown'
           || rt.verifyEvidence.status === 'observed-pending'),
       )
@@ -2441,7 +2452,7 @@ export class OrchestratorController {
       return
     }
     state.completedTurns = (state.completedTurns || 0) + 1
-    const verifyClean = rt.verifyEvidence?.status !== 'failed' && !rt.verifyNotStartedInTurn
+    const verifyClean = rt.verifyEvidence?.status !== 'failed' && rt.verifyEvidence?.status !== 'stale' && !rt.verifyNotStartedInTurn
     const contractCleanFirstPass = !isContractTurn || !rt.hadContractLocalFixInTurn
     const cleanFirstPass = !rt.hadHandbackInTurn
       && !rt.hadAutoFailoverInTurn

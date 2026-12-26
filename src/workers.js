@@ -421,7 +421,7 @@ export class IsolatedWorkerRegistry {
           const failedSet = new Set(subs)
           w.matchedSubcommands = w.matchedSubcommands.filter((s) => !failedSet.has(s))
         } else {
-          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null
+          const cleanExitZero = !pipedDisplay && structured && typeof structured.exitCode === 'number' && structured.exitCode === 0 && !structured.timedOut && !structured.aborted && structured.signal == null && !structured.emptyTestSuite && !structured.allTestsSkipped && !structured.truncated
           if (!cleanExitZero) {
             const unconfirmedSet = new Set(subs)
             w.matchedSubcommands = w.matchedSubcommands.filter((s) => !unconfirmedSet.has(s))

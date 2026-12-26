@@ -93,6 +93,7 @@ function renderStatus(controller, snap, progress, ownerHostQuota = null) {
   ]
   const progressText = progressLine(progress, Boolean(s?.contract))
   if (progressText) lines.push(progressText)
+  if (s?.contract?.scopeNote) lines.push(`- Verification scope: ${s.contract.scopeNote}`)
   if (caps) lines.push(`- Host capabilities: compaction=${caps.compaction ? 'ready' : 'unavailable'}, isolatedWorkers=${caps.subagents && caps.spawnProvider ? 'ready' : 'unavailable'}`)
   if (s?.lastBilledInput > 0) {
     const ch = s.contextHealth
