@@ -2,6 +2,12 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.2.0-alpha.2 (2026-12-26)
+
+- Unified live `recordSessionEvent` deduplication and conflict detection with folded/archived WAL signatures (`rec.foldedWalKeys` / `rec.foldedWalSignatures` and `archivedLedgers[sid]`), preventing double counting and silent payload drift after overflow folding.
+- Resolved outer parent/child session ownership (`run.sessionId` / `childSessions[].sessionId` / `parentSessionId`) in `benchmark-accounting.js` `stepContentSignature`, and removed `ts` from the payload signature to avoid 1ms timestamp-only false conflicts (aligned with `telemetry-ledger.js`).
+- Added regression tests covering both Alpha.1 id-control counterexamples in `tests/v12-stable-event-id.test.mjs` (389/389 pass).
+
 ## 1.2.0-alpha.1 (2026-12-26)
 
 - Added minimal stable event identity support across `telemetry`, `telemetry-ledger` WAL/archive folding, and `benchmark-accounting` (`eventId` / native `seq`, optional `requestId` / `retryOfRequestId` / `attemptIndex` / `providerRequestId` / `providerBillingId`), avoiding timestamp-only dedup collisions while flagging same-ID payload conflicts as incomplete (`walConflicts` / `cumulativeIncomplete` / `event_conflict`).
