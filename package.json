@@ -1,6 +1,6 @@
 {
   "name": "dsh-orchestrator",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "type": "module",
   "description": "Assign models to planning, execution and review in DeepSeek Harness. Track verification evidence, model usage and estimated costs per session.",
   "license": "MIT",

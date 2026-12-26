@@ -2,6 +2,33 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.1.5 (2026-12-26)
+
+状态机阶段写入收口重构与 Worker 生命周期修复补丁。按独立复核清单完成 `R1`–`R5`、`W1`–`W12`、`F1`–`F10` 收口（`contractMode` 仍默认 `off`；不改变现有默认模型角色、12 RPC 合同与 `v1.1.4` 其余已知条目）：
+
+- **阶段写入收口与模块抽离（`src/session-transitions.js`、`src/worker-lifecycle.js`、`src/turn-lifecycle.js`）**：
+  - 将普通会话全部 `.phase =` 写入集中到 `commitPhaseTransition` / `applySessionModePhase` / `finishOrdinaryTurn`（静态扫描门禁保证除 `session-transitions.js`、`storage.js`、`strict-turn.js` 外零直接写入）。
+  - 抽离 `worker-lifecycle.js`（波次结算、中断受理分离、冷启动恢复）与 `turn-lifecycle.js`（空闲压缩、价格悬崖压缩、终审派发）。`src/state-machine.js` 从 `3,884` 降至 `~3,610` 行。
+- **Worker 归属、波次隔离与停止语义（`R3`–`R5`、`W1`–`W5`、`W8`–`W9`、`F4`–`F6`）**：
+  - 派发前捕获归属快照；过期激活仍以原 `originTurnSeq` 注册并锁住冲突文件，但不覆盖新轮计划/交接/批次；封闭输出 schema 显式声明可选 `superseded: boolean` 与 render 提示。
+  - 引入控制器级单调 `#sessionTurnSeq`，防止 `off/on` 重建 runtime 后旧 Worker 污染新任务；波次结算严格校验 `instanceGen`/`wave`/`runId` 并仅累加本波 `waveToolErrors`。
+  - 中断受理仅标 `stopRequested`（重复调用去重，批停失败/拒绝保留 `running` 与步数上限保护）；在途 `sendMessage` 过期但已受理时保留新旧目标并集并标 `unconfirmed`（`clearRuntime` 不抹在途恢复）；命令 `status`/`stop-worker` 与侧栏 EN/ZH 徽章统一区分 `stopRequested`/`unconfirmed`。
+- **冷恢复未确认占用与精准释放（`W6a`/`W6b`、`F1`–`F3`）**：持久化对称保留 `status` 与 `wave`；冷恢复未知状态重建为未结算 `unconfirmed`（同步阻塞 `self`/`inline`/`isolated`/`resume`/契约冲突写入）；收到匹配 `subagent/end` 后同步清除内存与 `unconfirmedColdRestartWorkers` 并落盘，支持多 Worker 独立释放；冷恢复对相同 `pendingActionId` 去重历史。
+- **Reviewer 返工、权限同步、压缩与验证一致性（`R1`–`R2`、`W7`、`W10`–`W12`、`F7`–`F10`）**：
+  - `inline` 与 `self` 正常停轮在同一调用栈内恢复普通模式工具限制；`self → resume` 立即重新同步工具目录。
+  - 专用 Reviewer 发起返工（新建或恢复）返回 `planning` 时先切换 Planner 模型再更新阶段/审查标记/工具目录（选模失败不放开 `self`）；契约审查 `steer` 失败退回时同步切回 Planner 并隐藏写工具。
+  - 排队压缩与立即 CLI `slim` 在选模、压缩与回写前均校验作业有效性，避免覆盖并发 RPC 切换的新路由。
+  - 混合验证中，后发 Worker 失败不再被先前 `inline passed` 短路计为 `verifiedTurns`；契约 `validateSubmitContext` 在审批后重验活跃 Worker 与 `unconfirmedColdRestartWorkers`。
+- **发布边界**：本版为状态机重构与 Worker 生命周期修复补丁；`v1.1.4` 复核中单列的非本轮条目（预算展示与准入口径、跨版本账目、Owner 额度恢复扩展、分目录验证、`429` 后备用路由审批对齐）与真实付费模型基准评测仍留待后续版本与 `v1.2.0`。
+
+State-machine phase-write consolidation and Worker lifecycle fix patch resolving `R1`–`R5`, `W1`–`W12`, and `F1`–`F10` (`contractMode` remains default `off`; 12 RPC contract unchanged):
+
+- **Phase & lifecycle extraction (`src/session-transitions.js`, `src/worker-lifecycle.js`, `src/turn-lifecycle.js`)**: Centralizes all ordinary session `.phase` writes behind `commitPhaseTransition` / `applySessionModePhase` / `finishOrdinaryTurn` (guarded by a static scan test).
+- **Worker ownership, wave isolation, and stop quiescence (`R3`–`R5`, `W1`–`W5`, `W8`–`W9`, `F4`–`F6`)**: Adds monotonic `#sessionTurnSeq`, immutable `instanceGen`/`wave`/`runId` settlement guards, `waveToolErrors` delta accumulation, closed-schema `superseded: boolean` output, deduplicated `stopRequested`/`unconfirmed` states (blocking conflicts until terminal confirmation), union target preservation for stale accepted `sendMessage` resumes, and EN/ZH sidepane + CLI status wording.
+- **Cold-restart occupancy & release (`W6a`/`W6b`, `F1`–`F3`)**: Restores unknown persisted workers as unsettled `unconfirmed` records across restarts, blocks conflicting `self`/`inline`/`isolated`/`resume`/contract dispatches, and clears both memory and `unconfirmedColdRestartWorkers` independently upon matching `subagent/end`.
+- **Reviewer rework, tool sync, compaction & verification (`R1`–`R2`, `W7`, `W10`–`W12`, `F7`–`F10`)**: Immediately restores ordinary tool restrictions on `inline`/`self` finish and `self → resume`; switches back to Planner before leaving `reviewing` on worker rework (and on failed contract review steer); validates job identity before model restore/compaction in both queued and immediate `slim`; prevents earlier `inline passed` from masking a subsequent Worker failure in `verifiedTurns`; re-checks active/unconfirmed Workers after contract approval.
+- **Release scope**: Scoped to the transition/Worker refactor and review fixes; remaining `v1.1.4` backlog items and live paid benchmark ROI runs remain deferred to subsequent releases and `v1.2.0`.
+
 ## 1.1.4 (2026-12-26)
 
 收口 `v1.1.3` 独立复核清单（R1–R7 + Scope Note）与三项结构性短板：核心状态机/契约/遥测模块拆分、P2/P3（`F-14` 不可读账本保全与 Owner 可审计恢复、`F-16` 桌面 UI 键盘无障碍与中英文告警），以及为 `v1.2.0` 真实编排收益评测准备的离线任务级记账校准（`contractMode` 仍默认 `off`；未新增模型角色或默认复核轮次）：
