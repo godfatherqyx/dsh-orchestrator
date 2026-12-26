@@ -32,9 +32,15 @@ import {
 import { extractModifiedFilePaths, normalizeFilePath } from './workers.js'
 import { checkDispatch, checkPlanDrift, CommandChangeDenied, needsCheckBinding, prepareCheckPlan, requiresLiteralCommand } from './check-plan.js'
 
-const REVIEW_QUESTION_ID = 'orchestrator-plan-review'
-const APPROVE_LABEL = 'Approve'
-const KEEP_PLANNING_LABEL = 'Keep planning'
+import {
+  CONTRACT_APPROVAL_QUESTION_ID,
+  CONTRACT_APPROVE_LABEL,
+  CONTRACT_KEEP_PLANNING_LABEL,
+  buildContractApprovalQuestion,
+  clearApprovalInvalidForNewAttempt,
+  resolveActiveContractRoute,
+  shouldAllowRevisedPlanSubmission,
+} from './contract-approval.js'
 import {
   adviseContractArtifactIsolation,
   detectRequestedArtifacts,
@@ -2177,21 +2183,12 @@ export class ContractRuntime {
     if (typeof userQuestions?.ask !== 'function') return 'Plan approval is enabled but no user-question provider is available.'
     try {
       const answer = await userQuestions.ask({
-        questions: [{
-          id: REVIEW_QUESTION_ID,
-          header: 'Orchestrator Contract Approval',
-          question: `Approve ${scopeOnly ? 'scope only for ' : ''}${owner} (${formatRoute(route)}) for ${contract.summary}?`,
-          detail: `Targets: ${contract.writeTargets.join(', ') || '(none)'}\nChecks: ${contract.checks.map(c => `${c.id}(${c.when}${c.cwd ? `, cwd: ${c.cwd}` : ''})${c.command ? `: ${c.command}` : ''}`).join(' | ')}${planText}`,
-          options: [
-            { label: APPROVE_LABEL, description: scopeOnly ? 'Approve scope only; no shell permission.' : `Approve ${owner} execution.` },
-            { label: KEEP_PLANNING_LABEL, description: 'Stay in Planning and revise.' },
-          ],
-        }],
+        questions: [buildContractApprovalQuestion(contract, owner, route, planText, scopeOnly)],
         agent: exec.agent, signal: exec.signal,
       })
-      const items = (answer?.answers || []).filter(a => a.id === REVIEW_QUESTION_ID)
+      const items = (answer?.answers || []).filter(a => a.id === CONTRACT_APPROVAL_QUESTION_ID)
       const item = items.length === 1 ? items[0] : undefined
-      if (item?.selected?.length !== 1 || item.selected[0] !== APPROVE_LABEL || item.custom !== undefined) {
+      if (item?.selected?.length !== 1 || item.selected[0] !== CONTRACT_APPROVE_LABEL || item.custom !== undefined) {
         return 'User chose to keep planning.'
       }
       return null
@@ -2230,17 +2227,17 @@ export class ContractRuntime {
     const fail = error => ({ ok: false, action: 'bind', error })
     const expired = 'Final plan invalidated; no execution authorized. Stop and report the blocked check.'
     const turn = rt.userTurnSeq, configGen = rt.configGen || 0
-    const route = owner === 'self' ? effective.planner : effective.executor
+    const route = resolveActiveContractRoute(owner, effective, rt)
     const active = () => {
       const current = this.store.getEffective(sessionId)
       return !exec.signal?.aborted && this.runtime.get(sessionId) === rt && rt.checkPlanGate === gate &&
         rt.contract === previous && previous.workRev === workRev &&
-        !rt.contractWriteLocked && !rt.contractApprovalInvalid && !rt.contractCancelled && !rt.checkDispatch &&
+        !rt.contractWriteLocked && !rt.contractCancelled && !rt.checkDispatch &&
         !rt.contractTracker.pendingCalls.size && !rt.contractPendingActionId && rt.userTurnSeq === turn &&
         (rt.configGen || 0) === configGen && this.isContractExecutionActive(sessionId) && this.controller.isReady(current) &&
         current.contractMode === 'on' && isContractExecutionModeSupported(current.executionMode) &&
         Boolean(current.requireUserApproval) === Boolean(effective.requireUserApproval) &&
-        formatRoute(owner === 'self' ? current.planner : current.executor) === formatRoute(route) &&
+        formatRoute(resolveActiveContractRoute(owner, current, rt)) === formatRoute(route) &&
         validateRouteAvailable(this.llm, route).ok && this.#hasCheckShell(exec.agent, owner, true)
     }
     if (!active() || !gate?.scopeOnly || !this.contracts || !artifactBaseline?.ok || this.contracts.isReadOnlyProtected(sessionId)) return fail(expired)
@@ -2390,7 +2387,7 @@ export class ContractRuntime {
       const bindConfigGen = rt.configGen || 0
       const bindExecMode = effective.executionMode || 'auto'
       const bindReqApproval = Boolean(effective.requireUserApproval)
-      const bindRoute = scope.owner === 'self' ? effective.planner : effective.executor
+      const bindRoute = resolveActiveContractRoute(scope.owner, effective, rt)
       const bindRouteKey = formatRoute(bindRoute)
       const bindWorkRev = scope.workRev
       const bindAttempt = Symbol()
@@ -2402,7 +2399,7 @@ export class ContractRuntime {
       let plannedBind = { checks: res.contract.checks, plannedChecks: [], advisoryText: '' }
       const bindContextValid = () => {
         const curEff = this.store.getEffective(sessionId)
-        const curRoute = scope.owner === 'self' ? curEff.planner : curEff.executor
+        const curRoute = resolveActiveContractRoute(scope.owner, curEff, rt)
         return !exec.signal?.aborted && !rt.contractCancelled && this.runtime.get(sessionId) === rt
           && rt.contract === scope && scope.workRev === bindWorkRev
           && (rt.userTurnSeq || 0) === bindTurnSeq && (rt.configGen || 0) === bindConfigGen
@@ -2974,7 +2971,7 @@ export class ContractRuntime {
       contractRev: val.contract.contractRev,
     })
     if (!shellReady()) return { ok: false, action, error: SHELL_UNAVAILABLE }
-    const targetRoute = owner === 'self' ? effective.planner : effective.executor
+    const targetRoute = resolveActiveContractRoute(owner, effective, rt)
     const avail = validateRouteAvailable(this.llm, targetRoute)
     if (!avail.ok) {
       return { ok: false, action: 'submit', error: `Cannot assign ${owner} (${avail.error}).` }
@@ -3051,7 +3048,12 @@ export class ContractRuntime {
       }
     }
     if (rt.checkPlanGate && !executionPlan && !awaitingCheckPlan && !(plannedRunnerChecks?.plannedChecks?.length > 0)) {
-      return { ok: false, action: 'submit', error: 'A confirmed test plan is required. Do not substitute an unplanned command.' }
+      const canResubmitForApproval = effective.requireUserApproval && shouldAllowRevisedPlanSubmission(rt, {
+        hasCandidateChecks: Array.isArray(val.contract.checks) && val.contract.checks.length > 0,
+      })
+      if (!canResubmitForApproval) {
+        return { ok: false, action: 'submit', error: 'A confirmed test plan is required. Do not substitute an unplanned command.' }
+      }
     }
     const scopeOnly = '\nScope only. No shell permission until the final test plan is bound and confirmed.'
     const preIsolationText = plannedRunnerChecks?.advisoryText || ''
@@ -3313,7 +3315,7 @@ export class ContractRuntime {
     if (executionPlan) rt.checkPlanGate = { plan: executionPlan }
     else if (awaitingCheckPlan) rt.checkPlanGate = { scopeOnly: true }
     else if (submitToken.gate && rt.checkPlanGate === submitToken.gate) rt.checkPlanGate = null
-    if (executionPlan || awaitingCheckPlan) rt.contractApprovalInvalid = false
+    clearApprovalInvalidForNewAttempt(rt)
     rt.checkDispatch = null
     rt.contractTracker = tracker
     rt.contractWave = 0

@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { defaultStorageDir } from './storage.js'
@@ -33,10 +33,14 @@ export class HostQuotaStore {
   constructor(options = {}) {
     const dir = options.storageDir || defaultStorageDir()
     this.filePath = options.filePath || join(dir, 'host-quota.json')
+    this.faultFilePath = `${this.filePath}.fault.json`
+    this.auditFilePath = `${this.filePath}.audit.jsonl`
     this.logger = options.logger || null
     this._writeQueue = Promise.resolve()
     this.corrupt = false
     this.corruptBackupPath = null
+    this.readFault = false
+    this.protectDiskLedger = false
     this.writeFault = false
     this.writeFaultReason = null
     this.writeFailures = 0
@@ -48,6 +52,8 @@ export class HostQuotaStore {
     return {
       corrupt: this.corrupt,
       corruptBackupPath: this.corruptBackupPath,
+      readFault: this.readFault,
+      protectDiskLedger: this.protectDiskLedger,
       writeFault: this.writeFault,
       writeFaultReason: this.writeFaultReason,
       writeFailures: this.writeFailures,
@@ -55,13 +61,109 @@ export class HostQuotaStore {
     }
   }
 
+  _extractUsedFloor(raw) {
+    if (typeof raw !== 'string') return 0
+    const m = /"used"\s*:\s*(\d+)/.exec(raw)
+    if (!m) return 0
+    const n = Number(m[1])
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0
+  }
+
+  _readSidecarFaultSync() {
+    try {
+      const raw = readFileSync(this.faultFilePath, 'utf8')
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') return null
+      return parsed
+    } catch {
+      return null
+    }
+  }
+
+  saveSidecarFaultSync({ blocked = 0, reason = 'READ_FAILED', usedFloor = 0 } = {}) {
+    const dir = dirname(this.faultFilePath)
+    const tmpPath = `${this.faultFilePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    try {
+      mkdirSync(dir, { recursive: true })
+      const prev = this._readSidecarFaultSync()
+      const payload = JSON.stringify({
+        schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
+        readFault: true,
+        reason: typeof reason === 'string' && reason ? reason : (prev?.reason || 'READ_FAILED'),
+        usedFloor: Math.max(
+          Number.isSafeInteger(usedFloor) && usedFloor >= 0 ? usedFloor : 0,
+          Number.isSafeInteger(prev?.usedFloor) && prev.usedFloor >= 0 ? prev.usedFloor : 0,
+        ),
+        blocked: Math.max(
+          Number.isSafeInteger(blocked) && blocked >= 0 ? blocked : 0,
+          Number.isSafeInteger(prev?.blocked) && prev.blocked >= 0 ? prev.blocked : 0,
+        ),
+        updatedAt: Date.now(),
+      }, null, 2)
+      writeFileSync(tmpPath, payload, 'utf8')
+      renameSync(tmpPath, this.faultFilePath)
+    } catch {
+      try { unlinkSync(tmpPath) } catch { /* ignore */ }
+    }
+  }
+
   async load() {
     this.corrupt = false
     this.corruptBackupPath = null
+    this.readFault = false
+    this.protectDiskLedger = false
     this.writeFault = false
     this.writeFaultReason = null
+    const sidecar = this._readSidecarFaultSync()
+    const sidecarBlocked = Number.isSafeInteger(sidecar?.blocked) && sidecar.blocked >= 0 ? sidecar.blocked : 0
+    let raw
     try {
-      const raw = await readFile(this.filePath, 'utf8')
+      raw = await readFile(this.filePath, 'utf8')
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        if (sidecar && sidecar.readFault) {
+          this.readFault = true
+          this.writeFault = true
+          this.protectDiskLedger = true
+          this.writeFaultReason = typeof sidecar.reason === 'string' ? sidecar.reason : 'READ_FAILED'
+          this.lastWriteError = 'quota_ledger_unreadable'
+          return {
+            corrupt: false,
+            corruptBackupPath: null,
+            readFault: true,
+            protectDiskLedger: true,
+            writeFault: true,
+            writeFaultReason: this.writeFaultReason,
+            used: Number.isSafeInteger(sidecar.usedFloor) && sidecar.usedFloor >= 0 ? sidecar.usedFloor : 0,
+            blocked: sidecarBlocked,
+            events: [],
+          }
+        }
+        this._lastTrustedIdentity = { missing: true, used: 0, dev: null, ino: null }
+        return { corrupt: false, corruptBackupPath: null, readFault: false, protectDiskLedger: false, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
+      }
+      // Unreadable file (e.g. EACCES, EPERM, EBUSY, EIO): fail closed WITHOUT touching/overwriting filePath.
+      this.readFault = true
+      this.writeFault = true
+      this.protectDiskLedger = true
+      this.writeFaultReason = (typeof err?.code === 'string' && /^[A-Z_]+$/.test(err.code)) ? err.code : 'READ_FAILED'
+      this.lastWriteError = 'quota_ledger_unreadable'
+      this.saveSidecarFaultSync({ blocked: sidecarBlocked, reason: this.writeFaultReason })
+      this.logger?.warn?.('[dsh-orchestrator] host quota ledger is unreadable; failing closed without overwriting original file')
+      return {
+        corrupt: false,
+        corruptBackupPath: null,
+        readFault: true,
+        protectDiskLedger: true,
+        writeFault: true,
+        writeFaultReason: this.writeFaultReason,
+        used: 0,
+        blocked: sidecarBlocked,
+        events: [],
+      }
+    }
+
+    try {
       const parsed = JSON.parse(raw)
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('Invalid host quota ledger root')
@@ -70,13 +172,16 @@ export class HostQuotaStore {
         this.corrupt = true
         this.corruptBackupPath = typeof parsed.corruptBackupPath === 'string' ? parsed.corruptBackupPath : null
         this.lastWriteError = 'corrupt_quota_ledger'
+        const recoveredFloor = Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0
         this.logger?.warn?.('[dsh-orchestrator] host quota ledger remains corrupt-locked; failing closed')
         return {
           corrupt: true,
           corruptBackupPath: this.corruptBackupPath,
+          readFault: false,
+          protectDiskLedger: false,
           writeFault: false,
           writeFaultReason: null,
-          used: 0,
+          used: recoveredFloor,
           blocked: Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0,
           events: [],
         }
@@ -95,39 +200,59 @@ export class HostQuotaStore {
       return {
         corrupt: false,
         corruptBackupPath: null,
+        readFault: false,
+        protectDiskLedger: false,
         writeFault: this.writeFault,
         writeFaultReason: this.writeFaultReason,
         used: parsed.used,
         blocked: parsed.blocked,
         events: sanitizeEvents(parsed.events),
       }
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        this._lastTrustedIdentity = { missing: true, used: 0, dev: null, ino: null }
-        return { corrupt: false, corruptBackupPath: null, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
-      }
+    } catch {
       this.corrupt = true
       this.lastWriteError = 'corrupt_quota_ledger'
+      const recoveredUsedFloor = this._extractUsedFloor(raw)
       const backup = `${this.filePath}.corrupt-${Date.now()}`
+      let backupVerified = false
       try {
         await copyFile(this.filePath, backup)
-        this.corruptBackupPath = backup
+        const st = lstatSync(backup)
+        if (st.isFile()) {
+          this.corruptBackupPath = backup
+          backupVerified = true
+        }
       } catch {
-        // Keep fail-closed corrupt flag even if backup copy fails.
+        // Backup failed: protect the original file from being overwritten!
+        this.protectDiskLedger = true
+        this.saveSidecarFaultSync({ blocked: sidecarBlocked, reason: 'BACKUP_FAILED', usedFloor: recoveredUsedFloor })
       }
-      try {
-        this._atomicWriteSync(JSON.stringify({
-          schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
-          corruptLocked: true,
-          corruptBackupPath: this.corruptBackupPath,
-          blocked: 0,
-          lockedAt: Date.now(),
-        }, null, 2))
-      } catch {
-        // Original corrupt file remains untouched at filePath because copyFile was used.
+      if (backupVerified) {
+        try {
+          this._atomicWriteSync(JSON.stringify({
+            schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
+            corruptLocked: true,
+            corruptBackupPath: this.corruptBackupPath,
+            recoveredUsedFloor,
+            blocked: 0,
+            lockedAt: Date.now(),
+          }, null, 2))
+        } catch {
+          // Original corrupt file remains untouched at filePath because copyFile was used.
+          this.protectDiskLedger = true
+        }
       }
       this.logger?.warn?.('[dsh-orchestrator] host quota ledger is corrupt; failing closed')
-      return { corrupt: true, corruptBackupPath: this.corruptBackupPath, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
+      return {
+        corrupt: true,
+        corruptBackupPath: this.corruptBackupPath,
+        readFault: false,
+        protectDiskLedger: this.protectDiskLedger,
+        writeFault: false,
+        writeFaultReason: null,
+        used: recoveredUsedFloor,
+        blocked: sidecarBlocked,
+        events: [],
+      }
     }
   }
 
@@ -195,6 +320,10 @@ export class HostQuotaStore {
 
   /** Synchronously persist quota state before upstream dispatch (crash-safe). */
   saveSync({ used, blocked, events, writeFault = false, writeFaultReason = null }) {
+    if (this.protectDiskLedger) {
+      this.saveSidecarFaultSync({ blocked, reason: writeFaultReason || this.writeFaultReason || 'PROTECTED', usedFloor: used })
+      return
+    }
     const safeBlocked = Number.isSafeInteger(blocked) && blocked >= 0 ? blocked : 0
     if (writeFault) {
       this.writeFault = true
@@ -208,6 +337,7 @@ export class HostQuotaStore {
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
           corruptLocked: true,
           corruptBackupPath: this.corruptBackupPath,
+          recoveredUsedFloor: Number.isSafeInteger(used) && used >= 0 ? used : 0,
           blocked: safeBlocked,
           updatedAt: Date.now(),
         }, null, 2)
@@ -280,6 +410,140 @@ export class HostQuotaStore {
       updatedAt: Date.now(),
     }, null, 2)
     await this._atomicWrite(payload)
+  }
+
+  /**
+   * Owner-only auditable recovery for a locked quota ledger.
+   * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
+   * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
+   */
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, floorUsed = 0, limit = null } = {}) {
+    const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
+    if (cleanReason.length < 3) {
+      return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
+    }
+    let diskRaw = null
+    let diskUsed = 0
+    let diskBlocked = 0
+    let needsBackup = false
+    try {
+      diskRaw = await readFile(this.filePath, 'utf8')
+      try {
+        const parsed = JSON.parse(diskRaw)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          if (parsed.corruptLocked === true) {
+            diskUsed = Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0
+            diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
+          } else {
+            diskUsed = Number.isSafeInteger(parsed.used) && parsed.used >= 0 ? parsed.used : this._extractUsedFloor(diskRaw)
+            diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
+          }
+          if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION || (parsed.corruptLocked !== true && (!Number.isSafeInteger(parsed.used) || !Array.isArray(parsed.events)))) {
+            needsBackup = true
+          }
+        } else {
+          diskUsed = this._extractUsedFloor(diskRaw)
+          needsBackup = true
+        }
+      } catch {
+        diskUsed = this._extractUsedFloor(diskRaw)
+        needsBackup = true
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') {
+        return { ok: false, error: 'Original quota ledger is still unreadable on disk; restore read permissions before recovering.' }
+      }
+    }
+
+    let backupUsed = 0
+    let backupPath = this.corruptBackupPath
+    if (needsBackup) {
+      const nextBackup = `${this.filePath}.corrupt-${Date.now()}`
+      try {
+        await copyFile(this.filePath, nextBackup)
+        backupPath = nextBackup
+      } catch {
+        return { ok: false, error: 'Failed to back up original quota ledger before recovery.' }
+      }
+    }
+    if (backupPath) {
+      try {
+        const bRaw = await readFile(backupPath, 'utf8')
+        backupUsed = this._extractUsedFloor(bRaw)
+      } catch { /* ignore */ }
+    }
+
+    const sidecar = this._readSidecarFaultSync()
+    const sidecarUsed = Number.isSafeInteger(sidecar?.usedFloor) && sidecar.usedFloor >= 0 ? sidecar.usedFloor : 0
+    const sidecarBlocked = Number.isSafeInteger(sidecar?.blocked) && sidecar.blocked >= 0 ? sidecar.blocked : 0
+    const preservedUsed = Math.max(
+      0,
+      Number.isSafeInteger(inMemoryUsed) && inMemoryUsed >= 0 ? inMemoryUsed : 0,
+      Number.isSafeInteger(floorUsed) && floorUsed >= 0 ? floorUsed : 0,
+      diskUsed,
+      backupUsed,
+      sidecarUsed,
+    )
+    const preservedBlocked = Math.max(
+      0,
+      Number.isSafeInteger(inMemoryBlocked) && inMemoryBlocked >= 0 ? inMemoryBlocked : 0,
+      diskBlocked,
+      sidecarBlocked,
+    )
+
+    // Synthesize a consistent tail matching client-src/03-store.js invariants.
+    const synthEvents = []
+    if (Number.isSafeInteger(limit) && limit >= 1) {
+      const totalEv = Math.min(20, preservedUsed + preservedBlocked)
+      const tailBlocked = Math.min(preservedBlocked, totalEv)
+      const tailAdmitted = totalEv - tailBlocked
+      const baseUsed = Math.max(0, preservedUsed - tailAdmitted)
+      const baseBlocked = Math.max(0, preservedBlocked - tailBlocked)
+      for (let i = 1; i <= tailAdmitted; i += 1) {
+        const u = baseUsed + i
+        synthEvents.push({ code: 'ADMITTED', used: u, remaining: Math.max(0, limit - u), blocked: baseBlocked })
+      }
+      for (let i = 1; i <= tailBlocked; i += 1) {
+        synthEvents.push({ code: 'LIMIT_REJECTED', used: preservedUsed, remaining: 0, blocked: baseBlocked + i })
+      }
+    }
+
+    const prevCorrupt = this.corrupt
+    const prevWriteFault = this.writeFault
+    const prevReadFault = this.readFault
+    const payload = JSON.stringify({
+      schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
+      used: preservedUsed,
+      blocked: preservedBlocked,
+      events: synthEvents,
+      updatedAt: Date.now(),
+    }, null, 2)
+    await this._atomicWrite(payload)
+    this.corrupt = false
+    this.corruptBackupPath = null
+    this.readFault = false
+    this.protectDiskLedger = false
+    this.writeFault = false
+    this.writeFaultReason = null
+    this.lastWriteError = null
+    this._recordTrustedIdentity(preservedUsed)
+    await unlink(this.faultFilePath).catch(() => {})
+    const auditRecord = {
+      ts: Date.now(),
+      action: 'owner_quota_recover',
+      preservedUsed,
+      preservedBlocked,
+      prevCorrupt,
+      prevWriteFault,
+      prevReadFault,
+      backupPath: backupPath || null,
+      reason: cleanReason,
+    }
+    try {
+      await mkdir(dirname(this.auditFilePath), { recursive: true })
+      await appendFile(this.auditFilePath, `${JSON.stringify(auditRecord)}\n`, 'utf8')
+    } catch { /* audit best-effort */ }
+    return { ok: true, used: preservedUsed, blocked: preservedBlocked, audit: auditRecord }
   }
 
   async flush() {

@@ -459,12 +459,13 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   let used = initialUsed
   let blocked = initialBlocked
   let corruptLocked = Boolean(enabled && quotaPersistence?.corrupt)
+  let readFaultLocked = Boolean(enabled && quotaPersistence?.readFault)
   let writeFault = Boolean(enabled && quotaPersistence?.writeFault)
   let writeFaultReason = enabled && typeof quotaPersistence?.writeFaultReason === 'string' ? quotaPersistence.writeFaultReason : null
   let uncommittedFault = false
-  let protectDiskLedger = false
+  let protectDiskLedger = Boolean(enabled && quotaPersistence?.protectDiskLedger)
   let live = true
-  const currentRemaining = () => (corruptLocked || writeFault) ? 0 : Math.max(0, limit - used)
+  const currentRemaining = () => (corruptLocked || readFaultLocked || writeFault) ? 0 : Math.max(0, limit - used)
   const events = enabled && quotaPersistence && Array.isArray(quotaPersistence.events)
     ? quotaPersistence.events
         .filter((e) => e && (e.code === 'ADMITTED' || e.code === 'LIMIT_REJECTED') && Number.isSafeInteger(e.used) && e.used >= 0 && Number.isSafeInteger(e.blocked) && e.blocked >= 0)
@@ -501,10 +502,14 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     return Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
   }
   function admit(_options, next) {
-    if (corruptLocked) {
+    if (corruptLocked || readFaultLocked) {
       blocked++
       record('LIMIT_REJECTED', 0)
-      persistCurrent(false)
+      if (protectDiskLedger) {
+        quotaPersistence?.onSidecarFaultUpdate?.({ blocked, reason: writeFaultReason || 'READ_FAILED', usedFloor: used })
+      } else {
+        persistCurrent(false)
+      }
       throw limitError()
     }
     if (writeFault) {
@@ -518,6 +523,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         blocked++
         record('LIMIT_REJECTED', 0)
         if (!protectDiskLedger) persistCurrent(false)
+        else quotaPersistence?.onSidecarFaultUpdate?.({ blocked, reason: writeFaultReason || 'PROTECTED', usedFloor: used })
         throw limitError()
       }
       writeFault = false
@@ -575,6 +581,29 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     },
     readHostLlmStreamEvents() {
       if (live) return events.map(event => ({ ...event }))
+    },
+    async recoverHostQuota({ reason, floorUsed = 0 } = {}) {
+      if (!enabled) return { ok: false, error: 'Host attempt limit is not enabled.' }
+      if (typeof quotaPersistence?.recoverLock !== 'function') {
+        return { ok: false, error: 'Persistent quota recovery is not enabled.' }
+      }
+      const res = await quotaPersistence.recoverLock({
+        reason,
+        inMemoryUsed: used,
+        inMemoryBlocked: blocked,
+        floorUsed,
+        limit,
+      })
+      if (!res?.ok) return res
+      used = res.used
+      blocked = res.blocked
+      corruptLocked = false
+      readFaultLocked = false
+      writeFault = false
+      writeFaultReason = null
+      uncommittedFault = false
+      protectDiskLedger = false
+      return res
     },
     flush() {
       return quotaPersistence?.flush?.() ?? Promise.resolve()

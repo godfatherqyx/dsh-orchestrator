@@ -43,6 +43,7 @@ Send these in **DSH chat** with the `/orchestrator` prefix, e.g. `/orchestrator 
 | `approve <on\|off>` | 交接前请求用户确认方案。Ask for plan approval before handoff. |
 | `guard-stop <on\|off>` · `hide-plan-tools <on\|off>` | 常规模式下按轮中止违规操作，或在规划与终审时隐藏禁用工具。Stop a guarded turn or hide disallowed planning/review tools. |
 | `contract <off\|record\|on>` · `contract reconcile` | 选择契约模式或只读预览未决动作。Set contract mode or preview unresolved actions. |
+| `quota [status\|recover --confirm [--used N] <reason>]` | 仅宿主 Owner：查看或按审计原因恢复锁定的宿主请求额度账本（保留历史已用次数）。Host owner only: inspect or recover a locked host quota ledger while preserving historical usage. |
 | `compact <threshold\|off>` · `slim` | 设置压缩阈值（如 `120k`）或请求宿主压缩，可能排队。Set a pre-return threshold or request compaction; host support is required and requests may queue. |
 | `brief` | 生成新会话可用的交接摘要。Generate a handoff brief for a fresh session. |
 | `budget <usd\|off> [plannerSteps]` | 设置会话预算提醒。Set soft USD and optional Planner-step budgets. |

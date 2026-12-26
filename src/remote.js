@@ -34,6 +34,7 @@ export function createOrchestratorRemote({
   syncAgentModelForPhase = () => false,
   canAccessSession = () => true,
   isOwnerCaller = () => false,
+  recoverHostQuota = null,
 } = {}, shared = { mutationQueues: new Map() }) {
   const { mutationQueues } = shared
 
@@ -650,6 +651,24 @@ export function createOrchestratorRemote({
 
   function updateGlobal(patch) {
     return enqueueMutation('__global__', async () => {
+      if (patch && typeof patch === 'object' && patch.recoverHostQuota && typeof patch.recoverHostQuota === 'object') {
+        if (!isOwnerCaller()) {
+          return { ok: false, error: 'Forbidden: only the host owner can recover a locked host quota ledger.' }
+        }
+        const req = patch.recoverHostQuota
+        if (req.confirm !== true) {
+          return { ok: false, error: 'Quota recovery requires explicit confirm: true.' }
+        }
+        if (typeof recoverHostQuota !== 'function') {
+          return { ok: false, error: 'Host quota recovery is unavailable.' }
+        }
+        const res = await recoverHostQuota({
+          reason: req.reason,
+          floorUsed: Number.isSafeInteger(req.floorUsed) && req.floorUsed >= 0 ? req.floorUsed : 0,
+        })
+        if (!res?.ok) return { ok: false, error: res?.error || 'Quota recovery failed.' }
+        return { ok: true, global: store.getGlobal(), quotaRecovered: res }
+      }
       const checked = await validateRoutePatch(patch, store.getGlobal())
       if (!checked.ok) return { ok: false, error: checked.error }
       const effectivePatch = checked.normalized ? patch && typeof patch === 'object' ? { ...patch, ...checked.normalized } : patch : patch

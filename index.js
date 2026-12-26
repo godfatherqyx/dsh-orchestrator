@@ -135,6 +135,7 @@ export default class OrchestratorService extends Service {
       llm: ctx.llm,
       readHostLlmStreamAttempts: () => this.#hostStreams?.readHostLlmStreamAttempts(),
       readHostLlmStreamEvents: () => this.#hostStreams?.readHostLlmStreamEvents(),
+      recoverHostQuota: (opts) => this.#hostStreams?.recoverHostQuota(opts),
       getAgents: () => (typeof ctx.agents.list === 'function' ? ctx.agents.list() : []),
       getAgent: (id) => (typeof ctx.agents.get === 'function' ? ctx.agents.get(id) : undefined),
       syncAgentModelForPhase: (agent) => this.controller.syncAgentModelForPhase(agent),
@@ -165,10 +166,14 @@ export default class OrchestratorService extends Service {
       quotaPersistence = {
         ...initialQuota,
         onUpdate: (snapshot) => { this.quotaStore.saveSync(snapshot) },
+        onSidecarFaultUpdate: (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) },
         verifyPersisted: (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed),
+        recoverLock: (opts) => this.quotaStore.recoverLock(opts),
         onRecover: () => {
           this.quotaStore.writeFault = false
           this.quotaStore.writeFaultReason = null
+          this.quotaStore.readFault = false
+          this.quotaStore.protectDiskLedger = false
         },
         flush: () => this.quotaStore.flush(),
       }

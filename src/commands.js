@@ -143,6 +143,7 @@ function renderHelp() {
     '  guard-stop <on|off>                Abort active turn immediately when a guard blocks a tool',
     '  hide-plan-tools <on|off>           Hide disallowed mutating/CUA tools during Plan/Review',
     '  contract <off|record|on|reconcile> Set contractMode (off/record/on) or reconcile a stalled pending action',
+    '  quota [status|recover --confirm [--used N] <reason>] Inspect or recover locked host quota (owner only)',
     '  handback                           Return control to Planner now',
     '  reset                              Clear session overrides back to global defaults',
   ].join('\n')
@@ -204,7 +205,7 @@ function renderUsage(sessionTel, overrides, runtimeCostsByKey = {}) {
 }
 
 /** Execute `/orchestrator ...` slash command and return `{ kind, text }`. */
-export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession: statusAccess, runtimeCostsByKey = null, ownerHostQuota = null }) {
+export async function handleOrchestratorCommand({ agent, rawInput, controller, store, llm, telemetry, canAccessSession: statusAccess, runtimeCostsByKey = null, ownerHostQuota = null, recoverHostQuota = null }) {
   const canAccessSession = statusAccess === undefined ? () => true : statusAccess
   const sessionId = agent?.id
   if (!sessionId) {
@@ -232,6 +233,56 @@ export async function handleOrchestratorCommand({ agent, rawInput, controller, s
     return text === null
       ? { kind: 'error', text: 'Session status unavailable.' }
       : { kind: 'success', text }
+  }
+
+  if (sub === 'quota') {
+    if (!ownerHostQuota) {
+      return { kind: 'error', text: 'Forbidden: only the host owner can inspect or recover the host quota ledger.' }
+    }
+    const action = (tokens[1] || 'status').toLowerCase()
+    if (action === 'status') {
+      if (!ownerHostQuota.enabled) {
+        return { kind: 'success', text: 'Host stream attempt limit is disabled.' }
+      }
+      const locked = ownerHostQuota.remaining === 0 && ownerHostQuota.used < ownerHostQuota.limit
+      return {
+        kind: 'success',
+        text: `Host stream quota (owner): ${ownerHostQuota.used}/${ownerHostQuota.limit} used (${ownerHostQuota.remaining} remaining, ${ownerHostQuota.blocked} blocked${locked ? ', locked' : ''}).`,
+      }
+    }
+    if (action === 'recover') {
+      const rest = tokens.slice(2)
+      const confirmed = rest.includes('--confirm')
+      if (!confirmed) {
+        return { kind: 'error', text: 'Usage: /orchestrator quota recover --confirm [--used N] <reason>' }
+      }
+      let floorUsed = 0
+      const reasonParts = []
+      for (let i = 0; i < rest.length; i += 1) {
+        if (rest[i] === '--confirm') continue
+        if (rest[i] === '--used' && rest[i + 1] !== undefined) {
+          const parsed = Number(rest[i + 1])
+          if (!Number.isSafeInteger(parsed) || parsed < 0) {
+            return { kind: 'error', text: '--used must be a non-negative integer.' }
+          }
+          floorUsed = parsed
+          i += 1
+          continue
+        }
+        reasonParts.push(rest[i])
+      }
+      const reason = reasonParts.join(' ').trim()
+      if (reason.length < 3) {
+        return { kind: 'error', text: 'Recovery reason is required (at least 3 characters).' }
+      }
+      if (typeof recoverHostQuota !== 'function') {
+        return { kind: 'error', text: 'Host quota recovery is unavailable in this session.' }
+      }
+      const res = await recoverHostQuota({ reason, floorUsed })
+      if (!res?.ok) return { kind: 'error', text: res?.error || 'Quota recovery failed.' }
+      return { kind: 'success', text: `Host quota lock recovered (preserved used=${res.used}, blocked=${res.blocked}).` }
+    }
+    return { kind: 'error', text: 'Usage: /orchestrator quota [status | recover --confirm [--used N] <reason>]' }
   }
 
   if (sub === 'on') {
