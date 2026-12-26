@@ -503,9 +503,10 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     const code = 'ORCHESTRATOR_REQUEST_LIMIT'
     return Object.assign(new Error(`${code}: host model attempt limit reached.`), { code })
   }
-  let recovering = false
+  let recoverDepth = 0
+  let recoverQueue = Promise.resolve()
   function admit(_options, next) {
-    if (recovering) {
+    if (recoverDepth > 0) {
       blocked++
       record('LIMIT_REJECTED', 0)
       throw limitError()
@@ -590,38 +591,61 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     readHostLlmStreamEvents() {
       if (live) return events.map(event => ({ ...event }))
     },
-    async recoverHostQuota({ reason, floorUsed = 0 } = {}) {
-      if (!enabled) return { ok: false, error: 'Host attempt limit is not enabled.' }
+    recoverHostQuota({ reason, floorUsed = 0 } = {}) {
+      if (!enabled) return Promise.resolve({ ok: false, error: 'Host attempt limit is not enabled.' })
       if (typeof quotaPersistence?.recoverLock !== 'function') {
-        return { ok: false, error: 'Persistent quota recovery is not enabled.' }
+        return Promise.resolve({ ok: false, error: 'Persistent quota recovery is not enabled.' })
       }
-      recovering = true
-      let res
-      try {
-        res = await quotaPersistence.recoverLock({
-          reason,
-          inMemoryUsed: used,
-          inMemoryBlocked: blocked,
-          floorUsed,
-          limit,
-        })
-      } finally {
-        recovering = false
+      const run = async () => {
+        const startBlocked = blocked
+        const startUsed = used
+        recoverDepth += 1
+        let res
+        try {
+          res = await quotaPersistence.recoverLock({
+            reason,
+            inMemoryUsed: startUsed,
+            inMemoryBlocked: startBlocked,
+            floorUsed,
+            limit,
+          })
+        } finally {
+          recoverDepth = Math.max(0, recoverDepth - 1)
+        }
+        if (!res?.ok) return res
+        const deltaBlocked = Math.max(0, blocked - startBlocked)
+        const nextUsed = Math.max(used, res.used)
+        const baseBlocked = Math.max(startBlocked, res.blocked)
+        const nextBlocked = Math.max(blocked, baseBlocked + deltaBlocked)
+        used = nextUsed
+        blocked = nextBlocked
+        if (Array.isArray(res.events)) {
+          events.length = 0
+          for (const ev of res.events) events.push({ ...ev })
+        }
+        for (let i = 1; i <= deltaBlocked; i += 1) {
+          if (events.length === 20) events.shift()
+          events.push({ code: 'LIMIT_REJECTED', used: nextUsed, remaining: 0, blocked: baseBlocked + i })
+        }
+        corruptLocked = false
+        readFaultLocked = false
+        writeFault = false
+        writeFaultReason = null
+        uncommittedFault = false
+        protectDiskLedger = false
+        if (deltaBlocked > 0 || nextUsed > res.used || nextBlocked > res.blocked) {
+          persistCurrent(false)
+        }
+        return {
+          ...res,
+          used: nextUsed,
+          blocked: nextBlocked,
+          events: events.map((e) => ({ ...e })),
+        }
       }
-      if (!res?.ok) return res
-      used = Math.max(used, res.used)
-      blocked = Math.max(blocked, res.blocked)
-      if (Array.isArray(res.events)) {
-        events.length = 0
-        for (const ev of res.events) events.push({ ...ev })
-      }
-      corruptLocked = false
-      readFaultLocked = false
-      writeFault = false
-      writeFaultReason = null
-      uncommittedFault = false
-      protectDiskLedger = false
-      return res
+      const next = recoverQueue.then(run, run)
+      recoverQueue = next.then(() => {}, () => {})
+      return next
     },
     flush() {
       return quotaPersistence?.flush?.() ?? Promise.resolve()

@@ -40,6 +40,7 @@ test('benchmark accounting: 1 row per pre-assigned task, dedup parent+child+retr
         delivered: true,
         externalAccepted: true,
         internalVerified: true,
+        initialDirectPassed: false,
         hadFailureThenRetried: true,
         steps: [step('s2-parent', 'frontier', 10000, 'planner'), step('s2-dup', 'cheap', 50000)],
         childSessions: [
@@ -59,6 +60,11 @@ test('benchmark accounting: 1 row per pre-assigned task, dedup parent+child+retr
         externalAccepted: false,
         internalVerified: true,
         steps: [step('s4', 'cheap', 100000)],
+      },
+      {
+        taskId: 't5-unstarted',
+        started: false,
+        unstartedReason: 'budget_exhausted',
       },
       {
         taskId: 't6-regressed',

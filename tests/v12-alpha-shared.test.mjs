@@ -1,0 +1,108 @@
+// Shared v1.2 Alpha accounting contract tests (19 golden cases + B7-extra negative control).
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { compareStrategyCohorts, evaluateTaskCohort } from '../src/benchmark-accounting.js'
+
+const raw = await readFile(new URL('./fixtures/benchmark-v12-golden.json', import.meta.url))
+assert.equal(
+  createHash('sha256').update(raw).digest('hex'),
+  'fee859e24bee57c19f69d3d2ee205015400ccc1bb81d8f58650780cfac144bfa',
+)
+const { price, cases } = JSON.parse(raw)
+assert.equal(cases.length, 19)
+
+const usdToMicro = (x) => (x == null ? x : Math.round(x * 1e6))
+
+function adaptRun(row) {
+  const { events, ...fields } = row
+  const children = new Map()
+  const steps = []
+  let sessionId
+  for (const e of events) {
+    const s = { ...e, id: e.eventId }
+    if (e.parentSessionId == null) {
+      steps.push(s)
+      sessionId = e.sessionId
+      continue
+    }
+    if (!children.has(e.sessionId)) children.set(e.sessionId, [])
+    children.get(e.sessionId).push(s)
+  }
+  const stopped = row.state === 'unstarted_budget'
+  return {
+    ...fields,
+    sessionId,
+    steps,
+    started: !stopped,
+    ...(stopped ? { unstartedReason: 'budget_exhausted' } : {}),
+    initialDirectPassed: row.initialExternalAccepted,
+    usedReview: row.reviewed,
+    hadFailureThenRetried: steps.some((s, i) => s.isAttempt && steps.slice(i + 1).some((t) => !t.isAttempt && s.turn === t.turn && s.step === t.step)),
+    childSessions: Array.from(children, ([sid, childSteps]) => ({ sessionId: sid, steps: childSteps })),
+  }
+}
+
+function runTrial(input, order) {
+  const groups = order.map((strategy) => {
+    const { rows, ...g } = input[strategy]
+    return evaluateTaskCohort({
+      ...g,
+      strategy,
+      preassignedTasks: g.tasks,
+      budgetCapUsd: g.batchCapMicroUsd / 1e6,
+      pricingOverrides: price,
+      runs: rows.map(adaptRun),
+    })
+  })
+  const { winner, reason } = compareStrategyCohorts(groups)
+  const out = { descriptiveLeader: winner, reason }
+  if (reason === 'mismatched_tasks') out.reason = 'incomparable'
+  if (reason === 'unpriced_steps_present') {
+    const labels = new Set(groups.flatMap((g) => g.unpricedModels))
+    const n = groups.reduce((v, g) => v + g.missingUsageCount, 0)
+    if (n > 0 && labels.size === 1 && labels.has('missing_usage')) out.reason = 'missing_usage'
+    if (n === 0 && labels.size && !labels.has('missing_usage')) out.reason = 'unpriced'
+  }
+  for (const g of groups) {
+    out[g.strategy] = {
+      knownMicroUsd: usdToMicro(g.knownSpendFloorUsd),
+      spendMicroUsd: usdToMicro(g.totalSpendUsd),
+      costPerDeliveryMicroUsd: usdToMicro(g.costPerVerifiedDelivery),
+      uniqueEvents: g.totalStepCount,
+      acceptedDelivered: g.deliveredAcceptedCount,
+      denominator: g.preassignedCount,
+      rescued: g.rescuedCount,
+      regressed: g.regressedCount,
+      falsePass: g.falsePassCount,
+      pending: g.pendingExternalCount,
+      unstartedBudget: g.unstartedCount,
+      withinBudget: g.withinBudget,
+    }
+  }
+  return out
+}
+
+function pickSubset(obj, ref) {
+  return Object.fromEntries(
+    Object.entries(ref).map(([k, v]) => [k, v && typeof v === 'object' ? pickSubset(obj[k], v) : obj[k]]),
+  )
+}
+
+for (const c of cases) {
+  test(`golden ${c.id}: ${c.purpose}`, () => {
+    const forward = runTrial(c.input, ['B', 'C'])
+    const reverse = runTrial(c.input, ['C', 'B'])
+    assert.deepEqual(forward, reverse, 'order-dependent result')
+    assert.deepEqual(pickSubset(forward, c.expect), c.expect)
+  })
+}
+
+test('golden B7-extra: retry without initial external failure proof does not count as rescued', () => {
+  const input = structuredClone(cases.find((c) => c.id === 'B7').input)
+  input.C.rows[0].initialExternalAccepted = null
+  for (const order of [['B', 'C'], ['C', 'B']]) {
+    assert.equal(runTrial(input, order).C.rescued, 0)
+  }
+})

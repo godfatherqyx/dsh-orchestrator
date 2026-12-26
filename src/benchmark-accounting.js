@@ -16,14 +16,40 @@ function stepDedupKey(sessionId, step, idx) {
   return `${sessionId}|idx:${idx}`
 }
 
+function stepContentSignature(step) {
+  return JSON.stringify([
+    step?.sessionId ?? null,
+    step?.parentSessionId ?? null,
+    step?.role ?? null,
+    step?.ts ?? null,
+    step?.turn ?? null,
+    step?.step ?? null,
+    Boolean(step?.isAttempt),
+    step?.provider ?? '',
+    step?.model ?? '',
+    Number(step?.uncachedInput ?? 0),
+    Number(step?.cacheRead ?? 0),
+    Number(step?.cacheWrite ?? 0),
+    Number(step?.output ?? 0),
+    Number(step?.reasoningTokens ?? 0),
+    step?.billedInput ?? null,
+  ])
+}
+
 /**
  * Classify a single pre-assigned task row strictly from independent external acceptance
  * and delivery status. Internal verification claims only distinguish `false_pass` from
  * `blocked_error_undelivered`.
  */
 export function classifyTaskOutcome(run) {
-  if (!run || run.started === false || run.unstartedReason === 'budget_exhausted') {
+  if (!run) {
+    return 'missing_row'
+  }
+  if (run.unstartedReason === 'budget_exhausted') {
     return 'unstarted_budget_exhausted'
+  }
+  if (run.started === false) {
+    return 'missing_row'
   }
   const delivered = Boolean(run.delivered)
   const externallyAccepted = run.externalAccepted === true
@@ -34,7 +60,7 @@ export function classifyTaskOutcome(run) {
     if (run.initialDirectPassed === true) {
       return 'correct_skip_review'
     }
-    if (run.usedReview || run.hadFailureThenRetried || run.escalated) {
+    if (run.initialDirectPassed === false && (run.usedReview || run.hadFailureThenRetried || run.escalated)) {
       return 'rescued_and_delivered'
     }
     return 'correct_skip_review'
@@ -59,6 +85,9 @@ export function evaluateTaskCohort({
   preassignedTasks = [],
   runs = [],
   budgetCapUsd = null,
+  deadlineS = null,
+  judgeVersion = null,
+  pricingVersion = null,
   pricingOverrides = {},
   runtimeCosts = {},
 } = {}) {
@@ -66,8 +95,10 @@ export function evaluateTaskCohort({
     ? preassignedTasks.map((t) => (typeof t === 'string' ? t : t?.id)).filter(Boolean)
     : []
   const runsByTask = new Map()
+  let extraRowCount = 0
   for (const r of Array.isArray(runs) ? runs : []) {
     if (!r?.taskId) continue
+    if (!taskIds.includes(r.taskId)) extraRowCount += 1
     if (!runsByTask.has(r.taskId)) runsByTask.set(r.taskId, [])
     runsByTask.get(r.taskId).push(r)
   }
@@ -83,19 +114,49 @@ export function evaluateTaskCohort({
   let pendingExternalCount = 0
   let blockedUndeliveredCount = 0
   let unstartedCount = 0
+  let missingRowCount = 0
+  let duplicateRowCount = 0
+  let eventConflictCount = 0
   let missingUsageCount = 0
   let totalHumanInterventions = 0
   let totalWaitMs = 0
   const unpricedModels = new Set()
+  const eventConflicts = []
 
   for (const taskId of taskIds) {
-    const taskRuns = runsByTask.get(taskId) || [{ taskId, started: false, unstartedReason: 'budget_exhausted' }]
-    const sortedRuns = taskRuns.slice().sort((a, b) => (Number(a.attempt) || 0) - (Number(b.attempt) || 0))
+    const rawTaskRuns = runsByTask.get(taskId)
+    if (!rawTaskRuns || rawTaskRuns.length === 0) {
+      missingRowCount += 1
+      rows.push({
+        taskId,
+        outcome: 'missing_row',
+        delivered: false,
+        externalAccepted: false,
+        internalVerified: false,
+        isRegressed: false,
+        isFalsePass: false,
+        knownSpendUsd: 0,
+        hasUnpricedSteps: false,
+        stepCount: 0,
+        pricedStepCount: 0,
+        humanInterventions: 0,
+        waitMs: 0,
+      })
+      continue
+    }
+    if (rawTaskRuns.length > 1) {
+      const attemptKeys = rawTaskRuns.map((r) => (r?.attempt == null ? '__none__' : String(r.attempt)))
+      if (new Set(attemptKeys).size !== attemptKeys.length) {
+        duplicateRowCount += rawTaskRuns.length - new Set(attemptKeys).size
+      }
+    }
+    const sortedRuns = rawTaskRuns.slice().sort((a, b) => (Number(a.attempt) || 0) - (Number(b.attempt) || 0))
     const finalRun = sortedRuns[sortedRuns.length - 1]
     const outcome = classifyTaskOutcome(finalRun)
 
     // Deduplicate and merge steps across ALL attempts, parent session, child worker sessions, retries, and reviews.
-    const seen = new Set()
+    // Identical event IDs with differing billing/identity payloads are recorded as conflicts (never silently dropped).
+    const seenById = new Map()
     const uniqueSteps = []
     const stepGroups = []
     for (const r of sortedRuns) {
@@ -110,8 +171,15 @@ export function evaluateTaskCohort({
       for (let i = 0; i < group.steps.length; i += 1) {
         const st = group.steps[i]
         const dk = stepDedupKey(group.sid, st, i)
-        if (seen.has(dk)) continue
-        seen.add(dk)
+        const sig = stepContentSignature(st)
+        if (seenById.has(dk)) {
+          if (seenById.get(dk) !== sig) {
+            eventConflictCount += 1
+            eventConflicts.push(dk)
+          }
+          continue
+        }
+        seenById.set(dk, sig)
         uniqueSteps.push(st)
       }
     }
@@ -135,20 +203,23 @@ export function evaluateTaskCohort({
     totalHumanInterventions += sortedRuns.reduce((acc, r) => acc + (Number(r.humanInterventions) || 0), 0)
     totalWaitMs += sortedRuns.reduce((acc, r) => acc + (Number(r.waitMs) || 0), 0)
 
+    const isRegressed = outcome === 'regressed_by_orchestration'
+    const isFalsePass = outcome === 'false_pass'
+      || (started && finalRun.externalAccepted === false && Boolean(finalRun.internalVerified || finalRun.claimedDone))
     if (outcome === 'correct_skip_review' || outcome === 'rescued_and_delivered') {
       deliveredAcceptedCount += 1
       if (outcome === 'rescued_and_delivered') rescuedCount += 1
     } else if (outcome === 'pending_external_verification') {
       pendingExternalCount += 1
-    } else if (outcome === 'regressed_by_orchestration') {
-      regressedCount += 1
-    } else if (outcome === 'false_pass') {
-      falsePassCount += 1
     } else if (outcome === 'unstarted_budget_exhausted') {
       unstartedCount += 1
-    } else {
+    } else if (outcome === 'missing_row') {
+      missingRowCount += 1
+    } else if (!isRegressed && !isFalsePass) {
       blockedUndeliveredCount += 1
     }
+    if (isRegressed) regressedCount += 1
+    if (isFalsePass) falsePassCount += 1
 
     rows.push({
       taskId,
@@ -156,6 +227,8 @@ export function evaluateTaskCohort({
       delivered: outcome === 'correct_skip_review' || outcome === 'rescued_and_delivered',
       externalAccepted: finalRun.externalAccepted === true,
       internalVerified: Boolean(finalRun.internalVerified || finalRun.claimedDone),
+      isRegressed,
+      isFalsePass,
       knownSpendUsd: cost.totalUsd,
       hasUnpricedSteps: rowHasUnpriced,
       stepCount: uniqueSteps.length,
@@ -168,7 +241,7 @@ export function evaluateTaskCohort({
   const preassignedCount = taskIds.length
   const hasUnpricedSteps = unpricedModels.size > 0 || missingUsageCount > 0
   const deliveryRate = preassignedCount > 0 ? deliveredAcceptedCount / preassignedCount : null
-  const withinBudget = budgetCapUsd == null || (!hasUnpricedSteps && totalKnownUsd <= budgetCapUsd)
+  const withinBudget = budgetCapUsd == null || (!hasUnpricedSteps && totalKnownUsd <= budgetCapUsd + 1e-12)
 
   return {
     strategy,
@@ -181,7 +254,16 @@ export function evaluateTaskCohort({
     pendingExternalCount,
     blockedUndeliveredCount,
     unstartedCount,
+    missingRowCount,
+    duplicateRowCount,
+    extraRowCount,
+    eventConflictCount,
+    eventConflicts,
     missingUsageCount,
+    budgetCapUsd,
+    deadlineS,
+    judgeVersion,
+    pricingVersion,
     knownSpendFloorUsd: totalKnownUsd,
     totalSpendUsd: hasUnpricedSteps ? null : totalKnownUsd,
     costPerVerifiedDelivery: (!hasUnpricedSteps && deliveredAcceptedCount > 0)
@@ -214,10 +296,30 @@ export function compareStrategyCohorts(cohorts = []) {
     hasUnpricedSteps: c.hasUnpricedSteps,
     withinBudget: c.withinBudget,
   }))
+  if (list.some((c) => (c.duplicateRowCount || 0) > 0)) {
+    return { winner: null, reason: 'duplicate_row', ranking: summaryRows(list) }
+  }
+  if (list.some((c) => (c.eventConflictCount || 0) > 0)) {
+    return { winner: null, reason: 'event_conflict', ranking: summaryRows(list) }
+  }
+  if (list.some((c) => (c.missingRowCount || 0) > 0)) {
+    return { winner: null, reason: 'missing_row', ranking: summaryRows(list) }
+  }
   const taskSetKey = (c) => (Array.isArray(c.rows) ? c.rows.map((r) => r.taskId).sort().join('\0') : '')
-  const refKey = taskSetKey(list[0])
-  if (list.some((c) => taskSetKey(c) !== refKey)) {
+  const ref = list[0]
+  const refKey = taskSetKey(ref)
+  const metaMismatch = (c) => (
+    (ref.budgetCapUsd != null || c.budgetCapUsd != null) && ref.budgetCapUsd !== c.budgetCapUsd
+    || (ref.deadlineS != null || c.deadlineS != null) && ref.deadlineS !== c.deadlineS
+    || (ref.judgeVersion != null || c.judgeVersion != null) && ref.judgeVersion !== c.judgeVersion
+    || (ref.pricingVersion != null || c.pricingVersion != null) && ref.pricingVersion !== c.pricingVersion
+    || (c.extraRowCount || 0) > 0
+  )
+  if (list.some((c) => taskSetKey(c) !== refKey || metaMismatch(c))) {
     return { winner: null, reason: 'mismatched_tasks', ranking: summaryRows(list) }
+  }
+  if (list.some((c) => (c.pendingExternalCount || 0) > 0)) {
+    return { winner: null, reason: 'pending_acceptance', ranking: summaryRows(list) }
   }
   if (list.some((c) => c.hasUnpricedSteps || c.missingUsageCount > 0)) {
     return { winner: null, reason: 'unpriced_steps_present', ranking: summaryRows(list) }
@@ -237,8 +339,13 @@ export function compareStrategyCohorts(cohorts = []) {
     return { winner: null, reason: 'tie', ranking: ranked }
   }
   const top = ranked[0]
-  const reason = top.strategy === 'direct_low_cost'
-    ? 'no_orchestration_needed'
-    : 'higher_verified_delivery_or_lower_cost'
+  let reason = 'lower_cost'
+  if (top.strategy === 'direct_low_cost') {
+    reason = 'no_orchestration_needed'
+  } else if (ranked.length >= 2 && top.deliveredAcceptedCount > ranked[1].deliveredAcceptedCount) {
+    reason = 'more_deliveries'
+  } else if (ranked.length >= 2 && top.falsePassCount < ranked[1].falsePassCount) {
+    reason = 'fewer_false_passes'
+  }
   return { winner: top.strategy, reason, ranking: ranked }
 }

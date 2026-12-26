@@ -260,6 +260,10 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       } else if (pid && Object.hasOwn(data.archivedLedgers, pid)) {
         data.archivedLedgers[pid].cumulativeIncomplete = true
       }
+      if (!Array.isArray(data.archivedEvictedIds)) data.archivedEvictedIds = []
+      if (!data.archivedEvictedIds.includes(oldKey)) {
+        data.archivedEvictedIds.push(oldKey)
+      }
       delete data.archivedLedgers[oldKey]
     }
   }
@@ -286,6 +290,9 @@ export function collectCumulativeUsage(data, sessionId, { isValidSessionId, canA
 
   const rec = data?.sessions && Object.hasOwn(data.sessions, sessionId) ? data.sessions[sessionId] : null
   const arch = data?.archivedLedgers && Object.hasOwn(data.archivedLedgers, sessionId) ? data.archivedLedgers[sessionId] : null
+  if (Array.isArray(data?.archivedEvictedIds) && data.archivedEvictedIds.includes(sessionId)) {
+    incomplete = true
+  }
 
   if (rec) {
     if (rec.cumulativeIncomplete) incomplete = true

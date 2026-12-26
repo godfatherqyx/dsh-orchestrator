@@ -578,10 +578,14 @@ export class TelemetryStore {
         }
       }
       const hasArchived = Object.keys(archivedLedgers).length > 0
+      const archivedEvictedIds = Array.isArray(parsed?.archivedEvictedIds)
+        ? parsed.archivedEvictedIds.filter((s) => isValidSessionId(s))
+        : []
       this.data = {
         version: this.newerVersionDetected ? prevVersion : CURRENT_TELEMETRY_VERSION,
         sessions,
         ...(hasArchived ? { archivedLedgers } : {}),
+        ...(archivedEvictedIds.length > 0 ? { archivedEvictedIds } : {}),
         ...(parsed?.archivedEvicted ? { archivedEvicted: true } : {}),
       }
       this._prune()

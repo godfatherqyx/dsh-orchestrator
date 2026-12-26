@@ -1,0 +1,1851 @@
+{
+  "format": "dsh-orchestrator-bench/golden-proposal-1",
+  "scope": "合成单元样例，非线上数据、非真实价表、非运行授权。不是当前插件或 runner 可直接加载的配置。",
+  "rules": [
+    "每例独立。input 下 B、C 为两组模拟策略；未列明的快照、重复号、运行环境等条件均视为相同。每例单独执行，再颠倒组别输入顺序复验。",
+    "每组 tasks 为有序预分配列表，每题一行；先验完整性，再做描述性排序。expect 仅列必须断言的字段。descriptiveLeader 是合成样本规则的结果，不得用来宣称统计胜出。",
+    "每题 eventId 为已归一化的稳定计费事件 ID；同一格内同 ID 且内容完全相同只计一次，冲突拒收。不同尝试即使时刻相同也保留。首末稿外验由独立裁判给定，非内部检查；初稿有值的用例已确认可比且有修改或复核节点。",
+    "金额为整数微美元。price 每项为 USD/百万 token，所以各类 token 直接乘相应数字即微美元。knownMicroUsd 是已知下界，spendMicroUsd 为可确定总额，null 表示无法确定。额度另计。",
+    "仅这个样例集采用保守规则：异常整对不排序；有效时先比较正确交付件数，再比总估值；其他条件相同则平手。X5 表示已证实预留不足；未启动仍计分母。外验待定不等于失败。"
+  ],
+  "price": {
+    "fixture/low": {
+      "input": 1,
+      "cacheRead": 1,
+      "cacheWrite": 1,
+      "output": 1
+    },
+    "fixture/high": {
+      "input": 2,
+      "cacheRead": 2,
+      "cacheWrite": 2,
+      "output": 2
+    },
+    "fixture/free": {
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    }
+  },
+  "cases": [
+    {
+      "id": "B1",
+      "purpose": "同等正确交付，低价直跑可以领先。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "lower_cost",
+        "B": {
+          "knownMicroUsd": 100000,
+          "acceptedDelivered": 1
+        },
+        "C": {
+          "knownMicroUsd": 200000,
+          "acceptedDelivered": 1
+        }
+      }
+    },
+    {
+      "id": "B2",
+      "purpose": "上限 500000，超额组即使交付更多也不得获胜；整对标记为不合规。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": false,
+              "claimedDone": false,
+              "externalAccepted": false,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "over",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 300000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "over_budget",
+        "C": {
+          "knownMicroUsd": 600000,
+          "withinBudget": false
+        }
+      }
+    },
+    {
+      "id": "B3",
+      "purpose": "正序逆序必须得到同一平局。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "tie"
+      }
+    },
+    {
+      "id": "B4",
+      "purpose": "题数相同、题号不同。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "x"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "x",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "incomparable"
+      }
+    },
+    {
+      "id": "B5",
+      "purpose": "首稿已对，额外审查不是救回。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": true,
+              "reviewed": true,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "lower_cost",
+        "C": {
+          "rescued": 0,
+          "acceptedDelivered": 1
+        }
+      }
+    },
+    {
+      "id": "B6",
+      "purpose": "外验未知，不能算误放也不能比较。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": null,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "pending_acceptance",
+        "C": {
+          "pending": 1,
+          "falsePass": 0,
+          "acceptedDelivered": 0
+        }
+      }
+    },
+    {
+      "id": "B7",
+      "purpose": "同一题两个独立尝试，已合并到唯一一行。首稿明确失败后修好并交付。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": false,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "try1",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "executor",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": true,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 300000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                },
+                {
+                  "eventId": "try2",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "executor",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "lower_cost",
+        "C": {
+          "knownMicroUsd": 400000,
+          "uniqueEvents": 2,
+          "rescued": 1
+        }
+      }
+    },
+    {
+      "id": "B7-dup",
+      "purpose": "同一预分配槽位收到两行，适配层必须拒绝，不能按最后一行覆盖。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            },
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "duplicate_row"
+      }
+    },
+    {
+      "id": "B8",
+      "purpose": "已启动但用量缺失，不能作为零成本。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": []
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "missing_usage",
+        "C": {
+          "spendMicroUsd": null
+        }
+      }
+    },
+    {
+      "id": "X1",
+      "purpose": "未定价不是免费：只报已知下界。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "a",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                },
+                {
+                  "eventId": "z",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "unpriced",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "unpriced",
+        "C": {
+          "knownMicroUsd": 100000,
+          "spendMicroUsd": null
+        }
+      }
+    },
+    {
+      "id": "X2",
+      "purpose": "两条同毫秒同 step 的尝试，缓存和模型不同；同一条又从快照读到一次。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "r",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                },
+                {
+                  "eventId": "aa",
+                  "sessionId": "w",
+                  "parentSessionId": "root",
+                  "role": "executor",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": true,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 4
+                },
+                {
+                  "eventId": "zz",
+                  "sessionId": "w",
+                  "parentSessionId": "root",
+                  "role": "executor",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": true,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100,
+                  "cacheRead": 250,
+                  "cacheWrite": 0,
+                  "output": 4
+                },
+                {
+                  "eventId": "aa",
+                  "sessionId": "w",
+                  "parentSessionId": "root",
+                  "role": "executor",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": true,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 4
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "lower_cost",
+        "C": {
+          "knownMicroUsd": 200812,
+          "uniqueEvents": 3
+        }
+      }
+    },
+    {
+      "id": "X3",
+      "purpose": "同 ID 不同金额，不能静默选一条。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "z",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 200,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                },
+                {
+                  "eventId": "z",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 201,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "event_conflict"
+      }
+    },
+    {
+      "id": "X4",
+      "purpose": "补丁合格但已暂停，未交付不计成功；零交付不报单价。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "paused",
+              "delivered": false,
+              "claimedDone": false,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "more_deliveries",
+        "C": {
+          "acceptedDelivered": 0,
+          "costPerDeliveryMicroUsd": null,
+          "falsePass": 0
+        }
+      }
+    },
+    {
+      "id": "X5",
+      "purpose": "明确预算不足以预留下一题，未启动留在分母，不是答错。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t",
+            "next"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            },
+            {
+              "taskId": "next",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b2",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t",
+            "next"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            },
+            {
+              "taskId": "next",
+              "state": "unstarted_budget",
+              "delivered": false,
+              "claimedDone": false,
+              "externalAccepted": null,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": []
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "more_deliveries",
+        "C": {
+          "denominator": 2,
+          "acceptedDelivered": 1,
+          "unstartedBudget": 1,
+          "pending": 0
+        }
+      }
+    },
+    {
+      "id": "X6",
+      "purpose": "调度缺行不等于已确认的预算未启动。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": []
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "missing_row",
+        "C": {
+          "denominator": 1,
+          "unstartedBudget": 0
+        }
+      }
+    },
+    {
+      "id": "X7",
+      "purpose": "同题同金额但期限不同不可比。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 901,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": null,
+        "reason": "incomparable"
+      }
+    },
+    {
+      "id": "X8",
+      "purpose": "首稿外验合格，修改后失败且仍宣称已完成；回归和误放须能同时观察。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": false,
+              "initialExternalAccepted": true,
+              "reviewed": true,
+              "events": [
+                {
+                  "eventId": "c",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "more_deliveries",
+        "C": {
+          "acceptedDelivered": 0,
+          "regressed": 1,
+          "falsePass": 1,
+          "rescued": 0
+        }
+      }
+    },
+    {
+      "id": "X9",
+      "purpose": "预算正好用尽且交付有效；完成后不得继续启动付费流。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "edge",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "planner",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "high",
+                  "uncachedInput": 250000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "B",
+        "reason": "lower_cost",
+        "C": {
+          "knownMicroUsd": 500000,
+          "withinBudget": true
+        }
+      }
+    },
+    {
+      "id": "X10",
+      "purpose": "显式零价与已启动但没有用量记录不同。",
+      "input": {
+        "B": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "b",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "low",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        },
+        "C": {
+          "tasks": [
+            "t"
+          ],
+          "batchCapMicroUsd": 500000,
+          "deadlineS": 900,
+          "judgeVersion": "j1",
+          "pricingVersion": "p1",
+          "rows": [
+            {
+              "taskId": "t",
+              "state": "completed",
+              "delivered": true,
+              "claimedDone": true,
+              "externalAccepted": true,
+              "initialExternalAccepted": null,
+              "reviewed": false,
+              "events": [
+                {
+                  "eventId": "free1",
+                  "sessionId": "root",
+                  "parentSessionId": null,
+                  "role": "single",
+                  "ts": 123456,
+                  "turn": 1,
+                  "step": 7,
+                  "isAttempt": false,
+                  "provider": "fixture",
+                  "model": "free",
+                  "uncachedInput": 100000,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "output": 0
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "descriptiveLeader": "C",
+        "reason": "lower_cost",
+        "C": {
+          "knownMicroUsd": 0,
+          "spendMicroUsd": 0,
+          "uniqueEvents": 1
+        }
+      }
+    }
+  ]
+}

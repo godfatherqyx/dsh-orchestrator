@@ -133,19 +133,26 @@ export function matchVerifyCallWithCwd({
     ? (wsCanonical ? canonicalizeDir(callWorkdir, wsCanonical) : canonicalizeDir(callWorkdir))
     : wsCanonical
 
-  const baseMatch = matchVerifyCommand(cmd, planCmd, requiredSubcommands.map((k) => {
-    const idx = k.indexOf('::')
-    return idx >= 0 ? k.slice(idx + 2) : k
-  }))
+  const planSpecs = Array.isArray(requiredSpecs) && requiredSpecs.length > 0
+    ? requiredSpecs
+    : extractVerifySubcommandSpecs(planCmd)
+  const subCounts = new Map()
+  for (const ps of planSpecs) subCounts.set(ps.sub, (subCounts.get(ps.sub) || 0) + 1)
+  const planKeyByIdx = planSpecs.map((ps, idx) => {
+    if (Array.isArray(requiredSubcommands) && requiredSubcommands.length === planSpecs.length) {
+      return requiredSubcommands[idx]
+    }
+    return subCounts.get(ps.sub) > 1 ? `${ps.relDir ?? '?'}::${ps.sub}` : ps.sub
+  })
+  const plainReqSubs = Array.from(new Set(planSpecs.map((ps) => ps.sub)))
+
+  const baseMatch = matchVerifyCommand(cmd, planCmd, plainReqSubs)
   if (!baseMatch.matched) {
     return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: false, expectedCallDir }
   }
 
   // Enforce effective directory equality for every matched subcommand when workspaceRoot
   // or explicit call workdir / cd segments exist.
-  const planSpecs = Array.isArray(requiredSpecs) && requiredSpecs.length > 0
-    ? requiredSpecs
-    : extractVerifySubcommandSpecs(planCmd)
   const execSpecs = extractVerifySubcommandSpecs(cmd)
 
   // If either plan or executed command has ambiguous `cd` (e.g. shell variable / `cd -`),
@@ -155,54 +162,56 @@ export function matchVerifyCallWithCwd({
   }
 
   if (wsCanonical || explicitCallWorkdir || execSpecs.some((s) => s.relDir && s.relDir !== '.')) {
-    const planDirBySub = new Map()
-    for (const ps of planSpecs) {
-      if (!planDirBySub.has(ps.sub)) planDirBySub.set(ps.sub, [])
-      const targetDir = ps.relDir && ps.relDir !== '.'
+    const resolvePlanDir = (ps) => (
+      ps.relDir && ps.relDir !== '.'
         ? (wsCanonical ? canonicalizeDir(ps.relDir, wsCanonical) : ps.relDir)
         : (wsCanonical || '.')
-      planDirBySub.get(ps.sub).push(targetDir)
-    }
-
-    const execDirForSub = (sub) => {
-      const es = execSpecs.find((item) => item.sub === sub)
-      if (!es) {
-        return expectedCallDir || '.'
-      }
-      if (!es.relDir || es.relDir === '.') {
-        return expectedCallDir || '.'
-      }
+    )
+    const resolveExecDir = (es) => {
+      if (!es || !es.relDir || es.relDir === '.') return expectedCallDir || '.'
       const base = expectedCallDir || wsCanonical
       return base ? canonicalizeDir(es.relDir, base) : es.relDir
     }
+    const planEntries = planSpecs.map((ps, idx) => ({
+      sub: ps.sub,
+      dir: resolvePlanDir(ps),
+      key: planKeyByIdx[idx],
+    }))
 
-    // For exact match of a multi-segment command with `cd`, check each matched subcommand.
-    // Fallback to checking the first exec spec if equivalent flags caused string difference.
     const matchedDirKeys = []
-    for (const matchedSub of baseMatch.matchedSubs) {
-      const allowedDirs = planDirBySub.get(matchedSub)
-      if (!allowedDirs || allowedDirs.length === 0) continue
-      let actualDir = execDirForSub(matchedSub)
-      if (!execSpecs.some((item) => item.sub === matchedSub) && execSpecs.length === 1) {
-        actualDir = execDirForSub(execSpecs[0].sub)
+    const usedPlanIndices = new Set()
+    if (execSpecs.length > 0 && execSpecs.every((es) => planEntries.some((pe) => pe.sub === es.sub))) {
+      for (const es of execSpecs) {
+        const actualDir = resolveExecDir(es)
+        const matchIdx = planEntries.findIndex((pe, idx) => (
+          !usedPlanIndices.has(idx) && pe.sub === es.sub && Boolean(pe.dir && actualDir && pe.dir === actualDir)
+        ))
+        if (matchIdx < 0) {
+          return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: true, expectedCallDir }
+        }
+        usedPlanIndices.add(matchIdx)
+        matchedDirKeys.push(planEntries[matchIdx].key)
       }
-      const matchedDir = allowedDirs.some((allowed) => {
-        if (!allowed || !actualDir) return false
-        return allowed === actualDir
-      })
-      if (!matchedDir) {
-        return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: true, expectedCallDir }
+    } else {
+      for (const matchedSub of baseMatch.matchedSubs) {
+        const matchingExecs = execSpecs.filter((item) => item.sub === matchedSub)
+        const candidateDir = matchingExecs.length > 0
+          ? resolveExecDir(matchingExecs[0])
+          : (execSpecs.length === 1 ? resolveExecDir(execSpecs[0]) : (expectedCallDir || '.'))
+        const matchIdx = planEntries.findIndex((pe, idx) => (
+          !usedPlanIndices.has(idx) && pe.sub === matchedSub && Boolean(pe.dir && candidateDir && pe.dir === candidateDir)
+        ))
+        if (matchIdx < 0) {
+          const fallbackIdx = planEntries.findIndex((pe) => pe.sub === matchedSub && Boolean(pe.dir && candidateDir && pe.dir === candidateDir))
+          if (fallbackIdx < 0) {
+            return { matched: false, matchedSubs: [], pipedDisplay: false, cwdMismatch: true, expectedCallDir }
+          }
+          matchedDirKeys.push(planEntries[fallbackIdx].key)
+          continue
+        }
+        usedPlanIndices.add(matchIdx)
+        matchedDirKeys.push(planEntries[matchIdx].key)
       }
-      const dirScopedKey = requiredSubcommands.find((k) => {
-        const idx = k.indexOf('::')
-        if (idx < 0) return false
-        const rel = k.slice(0, idx)
-        const sub = k.slice(idx + 2)
-        if (sub !== matchedSub) return false
-        const abs = rel && rel !== '.' ? (wsCanonical ? canonicalizeDir(rel, wsCanonical) : rel) : (wsCanonical || '.')
-        return abs === actualDir
-      })
-      matchedDirKeys.push(dirScopedKey || matchedSub)
     }
     return {
       matched: true,

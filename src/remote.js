@@ -48,13 +48,18 @@ export function createOrchestratorRemote({
     if (!force && shared.catalogInflight) {
       return shared.catalogInflight
     }
+    const seq = (shared.catalogSeq || 0) + 1
+    shared.catalogSeq = seq
     const p = (async () => {
       const raw = await fetchModelCatalog(llm)
-      shared.catalogCache = { ts: Date.now(), raw }
-      if (typeof onCatalogUpdated === 'function') {
-        try { onCatalogUpdated(extractRuntimeCostsByKey(raw)) } catch { /* ignore */ }
+      if (seq >= (shared.catalogCommittedSeq || 0)) {
+        shared.catalogCommittedSeq = seq
+        shared.catalogCache = { ts: Date.now(), raw }
+        if (typeof onCatalogUpdated === 'function') {
+          try { onCatalogUpdated(extractRuntimeCostsByKey(raw)) } catch { /* ignore */ }
+        }
       }
-      return raw
+      return shared.catalogCache?.raw ?? raw
     })()
     if (!force) shared.catalogInflight = p
     try {
