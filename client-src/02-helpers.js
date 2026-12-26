@@ -57,15 +57,18 @@
     }
 
     function BudgetStatusBadge({ budgetStatus, t }) {
-      if (!budgetStatus || (!budgetStatus.warning && !budgetStatus.exceeded)) return null
+      if (!budgetStatus || (!budgetStatus.warning && !budgetStatus.exceeded && !budgetStatus.incomplete)) return null
       const maxPct = Math.max(budgetStatus.usdPct || 0, budgetStatus.stepsPct || 0)
       const pct = Math.round(maxPct * 100)
+      const text = budgetStatus.incomplete
+        ? t('budget.incomplete')
+        : (budgetStatus.exceeded
+          ? t('budget.exceeded', { reason: budgetStatus.reason || '' })
+          : t('budget.warn', { pct, reason: budgetStatus.reason || '' }))
       return h('div', {
-        className: budgetStatus.exceeded ? 'dsho-err' : 'dsho-warn-banner',
+        className: (budgetStatus.exceeded || budgetStatus.incomplete) ? 'dsho-err' : 'dsho-warn-banner',
         style: { marginBottom: 6, fontSize: 11 },
-      }, budgetStatus.exceeded
-        ? t('budget.exceeded', { reason: budgetStatus.reason || '' })
-        : t('budget.warn', { pct, reason: budgetStatus.reason || '' }))
+      }, text)
     }
 
     function downloadTextFile(filename, content, mimeType = 'text/plain;charset=utf-8') {

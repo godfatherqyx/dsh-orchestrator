@@ -302,6 +302,7 @@
     "budget.label": "会话预算",
     "budget.warn": "预算预警（已用 {pct}%）：{reason}",
     "budget.exceeded": "已超预算：{reason}",
+    "budget.incomplete": "累计用量历史不完整，已暂停新的付费契约派发。",
     "policy.billingMode": "计费口径视角",
     "policy.billingAuto": "自动识别（API / 订阅制 / 免费档）",
     "policy.billingApi": "API 按量计费（$）",
@@ -327,6 +328,14 @@
     "contract.protectedWarn": "契约账本处于只读保护状态（更高版本或损坏备份）。",
     "contract.isolatedHint": "契约模式仅适用于 auto 与 inline；切换执行模式后方可生效。",
     "contract.copyCmd": "复制命令",
-    "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}"
+    "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}",
+    "storage.stateCorruptBackup": "检测到损坏的 state.json，已备份至 {path}。",
+    "storage.stateCorruptDetected": "检测到损坏的 state.json（宿主 Owner 可查看备份详情）。",
+    "storage.telemetryCorruptBackup": "检测到损坏的 telemetry.json，已备份至 {path}。",
+    "storage.telemetryCorruptDetected": "检测到损坏的 telemetry.json（宿主 Owner 可查看备份详情）。",
+    "storage.newerVersionPaused": "存储文件由更高版本插件创建，已暂停写入以防数据丢失。",
+    "storage.writeErrorOwner": "写入错误（Owner 可查详情）",
+    "quota.lockedWarn": "宿主请求额度账本因损坏或读写故障已锁定，已暂停新的模型派发。",
+    "quota.recoverHint": "宿主 Owner 可在恢复权限后执行 /orchestrator quota recover --confirm <原因>（保留历史已用次数）。"
   }
 }

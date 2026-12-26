@@ -65,25 +65,43 @@
               h('h1', { className: 'dsho-h1' }, h(OrchestratorIcon, { size: 20 }), t('panel')),
               h('p', { className: 'dsho-sub' }, t('tagline')),
               (snap.storageHealth?.stateCorruptDetected || snap.storageHealth?.stateCorruptBackup || snap.storageHealth?.telemetryCorruptDetected || snap.storageHealth?.telemetryCorruptBackup || snap.storageHealth?.newerVersionDetected)
-                && h('div', { className: 'dsho-err', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+                && h('div', { className: 'dsho-err', role: 'alert', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
                   [
                     snap.storageHealth.stateCorruptBackup
-                      ? `Corrupt state.json backed up to ${snap.storageHealth.stateCorruptBackup}.`
-                      : (snap.storageHealth.stateCorruptDetected ? 'Corrupt state.json detected (host owner can inspect backup details).' : null),
+                      ? t('storage.stateCorruptBackup', { path: snap.storageHealth.stateCorruptBackup })
+                      : (snap.storageHealth.stateCorruptDetected ? t('storage.stateCorruptDetected') : null),
                     snap.storageHealth.telemetryCorruptBackup
-                      ? `Corrupt telemetry.json backed up to ${snap.storageHealth.telemetryCorruptBackup}.`
-                      : (snap.storageHealth.telemetryCorruptDetected ? 'Corrupt telemetry.json detected (host owner can inspect backup details).' : null),
-                    snap.storageHealth.newerVersionDetected ? 'Storage file was created by a newer plugin version; writes are paused to prevent data loss.' : null,
+                      ? t('storage.telemetryCorruptBackup', { path: snap.storageHealth.telemetryCorruptBackup })
+                      : (snap.storageHealth.telemetryCorruptDetected ? t('storage.telemetryCorruptDetected') : null),
+                    snap.storageHealth.newerVersionDetected ? t('storage.newerVersionPaused') : null,
                   ].filter(Boolean).join(' '),
                 ),
             ),
             h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-              h('div', { className: 'dsho-tabs' },
-                ['overview', 'impact', 'sessions', 'models'].map((k) => h('button', {
+              h('div', { className: 'dsho-tabs', role: 'tablist', 'aria-label': t('panel') },
+                ['overview', 'impact', 'sessions', 'models'].map((k, idx, arr) => h('button', {
                   key: k,
+                  id: `dsho-tab-${k}`,
                   type: 'button',
+                  role: 'tab',
+                  'aria-selected': tab === k,
+                  'aria-controls': `dsho-tabpanel-${k}`,
+                  tabIndex: tab === k ? 0 : -1,
                   className: 'dsho-tab' + (tab === k ? ' active' : ''),
                   onClick: () => setTab(k),
+                  onKeyDown: (ev) => {
+                    let nextIdx = -1
+                    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % arr.length
+                    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + arr.length) % arr.length
+                    else if (ev.key === 'Home') nextIdx = 0
+                    else if (ev.key === 'End') nextIdx = arr.length - 1
+                    if (nextIdx >= 0) {
+                      ev.preventDefault()
+                      const nextKey = arr[nextIdx]
+                      setTab(nextKey)
+                      document.getElementById(`dsho-tab-${nextKey}`)?.focus?.()
+                    }
+                  },
                 }, t(`tab.${k}`))),
               ),
               h('button', {
@@ -93,18 +111,20 @@
               }, t('refresh')),
             ),
           ),
-          snap.error && h('div', { className: 'dsho-err' }, snap.error),
-          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner' },
+          snap.error && h('div', { className: 'dsho-err', role: 'alert' }, snap.error),
+          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner', role: 'alert' },
             t('storage.writeFailureWarn', {
               failures: snap.storageHealth?.writeFailures || 0,
               corrupt: (snap.storageHealth?.contractCorruptCount || 0) + ((snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) ? 1 : 0),
-              error: snap.storageHealth?.lastWriteError || (snap.storageHealth?.hasWriteError ? 'write_error (owner details)' : '—'),
+              error: snap.storageHealth?.lastWriteError || (snap.storageHealth?.hasWriteError ? t('storage.writeErrorOwner') : '—'),
             })),
+          (snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaWriteFaultDetected) && h('div', { className: 'dsho-err', role: 'alert' },
+            `${t('quota.lockedWarn')} ${t('quota.recoverHint')}`),
           tab === 'sessions' && snap.telemetryError && h('div', { className: 'dsho-err' },
             t('sessions.telemetryError', { error: snap.telemetryError })),
           snap.flash && h('div', { className: 'dsho-flash' }, snap.flash.text),
 
-          tab === 'overview' && h(React.Fragment, null,
+          tab === 'overview' && h('div', { id: 'dsho-tabpanel-overview', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-overview' },
             impact && impact.sessionCount > 0 && h('div', { className: 'dsho-strip' },
               h('button', { type: 'button', className: 'dsho-strip-item clickable', onClick: () => setTab('impact') },
                 h('span', { className: 'dsho-strip-label' }, t('impact.totalSaved')),
@@ -162,6 +182,7 @@
                 presets.map((p) => h('button', {
                   key: p.id,
                   type: 'button',
+                  'aria-pressed': Boolean(p.active),
                   className: 'dsho-preset-card' + (p.active ? ' active' : ''),
                   onClick: () => void store.updateGlobal(p.patch, t('saved.preset')),
                 },
@@ -238,6 +259,7 @@
                   ].map((m) => h('button', {
                     key: m.id,
                     type: 'button',
+                    'aria-pressed': execMode === m.id,
                     className: 'dsho-mode-card' + (execMode === m.id ? ' active' : ''),
                     onClick: () => void store.updateGlobal({ executionMode: m.id }, t('saved.global')),
                   },
@@ -430,7 +452,7 @@
             ),
           ),
 
-          tab === 'impact' && h(ImpactTab, {
+          tab === 'impact' && h('div', { id: 'dsho-tabpanel-impact', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-impact' }, h(ImpactTab, {
             store,
             snap,
             t,
@@ -438,17 +460,17 @@
               setSelectedSessId(sid)
               setTab('sessions')
             },
-          }),
+          })),
 
-          tab === 'sessions' && h(SessionsTab, {
+          tab === 'sessions' && h('div', { id: 'dsho-tabpanel-sessions', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-sessions' }, h(SessionsTab, {
             store,
             snap,
             selectedId: selectedSessId,
             onSelectId: setSelectedSessId,
             t,
-          }),
+          })),
 
-          tab === 'models' && h(ModelsTab, { store, snap, t }),
+          tab === 'models' && h('div', { id: 'dsho-tabpanel-models', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-models' }, h(ModelsTab, { store, snap, t })),
         ),
       )
     }

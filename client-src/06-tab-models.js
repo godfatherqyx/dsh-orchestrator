@@ -7,7 +7,7 @@
       const [rateError, setRateError] = useState('')
 
       const providers = snap.catalog?.providers || []
-      const q = query.trim().toLowerCase()
+      const q = (query || '').trim().toLowerCase()
 
       const visibleProviders = useMemo(() => {
         return providers

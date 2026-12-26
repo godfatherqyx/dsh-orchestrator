@@ -18,8 +18,24 @@
           if (btnRef.current && btnRef.current.contains(ev.target)) return
           setOpen(false)
         }
+        const onKey = (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault()
+            ev.stopPropagation()
+            setOpen(false)
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => btnRef.current?.focus?.())
+            } else {
+              btnRef.current?.focus?.()
+            }
+          }
+        }
         document.addEventListener('mousedown', onDoc)
-        return () => document.removeEventListener('mousedown', onDoc)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDoc)
+          document.removeEventListener('keydown', onKey)
+        }
       }, [open])
 
       const toggleOpen = () => {
@@ -59,6 +75,11 @@
         ? createPortal(
           h('div', {
             ref: popRef,
+            id: 'dsho-composer-popover',
+            role: 'dialog',
+            'aria-modal': 'false',
+            'aria-label': t('panel'),
+            tabIndex: -1,
             className: 'dsho-popover',
             style: { left: `${pos.left}px`, bottom: `${pos.bottom}px` },
           },
@@ -95,6 +116,7 @@
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
+                'aria-pressed': Boolean(m.active),
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
                 onClick: () => {
                   setOptimisticMode(m.opt)
@@ -383,6 +405,9 @@
         h('button', {
           ref: btnRef,
           type: 'button',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': Boolean(open),
+          'aria-controls': open ? 'dsho-composer-popover' : undefined,
           className: chipClass,
           title: ready ? `${routeKey(eff.planner)} → ${routeKey(eff.executor)}` : t('chip.tooltip'),
           onClick: toggleOpen,

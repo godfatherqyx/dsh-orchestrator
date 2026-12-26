@@ -302,6 +302,7 @@
     "budget.label": "Session Budget",
     "budget.warn": "Budget at {pct}%: {reason}",
     "budget.exceeded": "Budget exceeded: {reason}",
+    "budget.incomplete": "Cumulative usage history is incomplete; paid contract dispatch is paused.",
     "policy.billingMode": "Billing Mode Perspective",
     "policy.billingAuto": "Auto-detect (API / Token Plan / Free)",
     "policy.billingApi": "API Pay-as-you-go ($)",
@@ -327,6 +328,14 @@
     "contract.protectedWarn": "Contract ledger is read-only protected (newer schema or corrupt backup).",
     "contract.isolatedHint": "Contract mode applies to auto and inline modes; switch execution mode to enable it.",
     "contract.copyCmd": "Copy CLI",
-    "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}"
+    "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}",
+    "storage.stateCorruptBackup": "Corrupt state.json backed up to {path}.",
+    "storage.stateCorruptDetected": "Corrupt state.json detected (host owner can inspect backup details).",
+    "storage.telemetryCorruptBackup": "Corrupt telemetry.json backed up to {path}.",
+    "storage.telemetryCorruptDetected": "Corrupt telemetry.json detected (host owner can inspect backup details).",
+    "storage.newerVersionPaused": "Storage file was created by a newer plugin version; writes are paused to prevent data loss.",
+    "storage.writeErrorOwner": "write_error (owner details)",
+    "quota.lockedWarn": "Host request quota ledger is locked due to corruption or I/O fault; new model dispatches are paused.",
+    "quota.recoverHint": "Host owner can restore permissions and run /orchestrator quota recover --confirm <reason> to preserve historical usage."
   }
 }

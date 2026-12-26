@@ -314,6 +314,7 @@ window.__ModuleLoader__.load({
       "budget.label": "Session Budget",
       "budget.warn": "Budget at {pct}%: {reason}",
       "budget.exceeded": "Budget exceeded: {reason}",
+      "budget.incomplete": "Cumulative usage history is incomplete; paid contract dispatch is paused.",
       "policy.billingMode": "Billing Mode Perspective",
       "policy.billingAuto": "Auto-detect (API / Token Plan / Free)",
       "policy.billingApi": "API Pay-as-you-go ($)",
@@ -339,7 +340,15 @@ window.__ModuleLoader__.load({
       "contract.protectedWarn": "Contract ledger is read-only protected (newer schema or corrupt backup).",
       "contract.isolatedHint": "Contract mode applies to auto and inline modes; switch execution mode to enable it.",
       "contract.copyCmd": "Copy CLI",
-      "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}"
+      "storage.writeFailureWarn": "Storage health alert: {failures} write failure(s), {corrupt} corrupt ledger(s). Last error: {error}",
+      "storage.stateCorruptBackup": "Corrupt state.json backed up to {path}.",
+      "storage.stateCorruptDetected": "Corrupt state.json detected (host owner can inspect backup details).",
+      "storage.telemetryCorruptBackup": "Corrupt telemetry.json backed up to {path}.",
+      "storage.telemetryCorruptDetected": "Corrupt telemetry.json detected (host owner can inspect backup details).",
+      "storage.newerVersionPaused": "Storage file was created by a newer plugin version; writes are paused to prevent data loss.",
+      "storage.writeErrorOwner": "write_error (owner details)",
+      "quota.lockedWarn": "Host request quota ledger is locked due to corruption or I/O fault; new model dispatches are paused.",
+      "quota.recoverHint": "Host owner can restore permissions and run /orchestrator quota recover --confirm <reason> to preserve historical usage."
     }
     const zh = {
       "task.title": "任务进度",
@@ -639,6 +648,7 @@ window.__ModuleLoader__.load({
       "budget.label": "会话预算",
       "budget.warn": "预算预警（已用 {pct}%）：{reason}",
       "budget.exceeded": "已超预算：{reason}",
+      "budget.incomplete": "累计用量历史不完整，已暂停新的付费契约派发。",
       "policy.billingMode": "计费口径视角",
       "policy.billingAuto": "自动识别（API / 订阅制 / 免费档）",
       "policy.billingApi": "API 按量计费（$）",
@@ -664,7 +674,15 @@ window.__ModuleLoader__.load({
       "contract.protectedWarn": "契约账本处于只读保护状态（更高版本或损坏备份）。",
       "contract.isolatedHint": "契约模式仅适用于 auto 与 inline；切换执行模式后方可生效。",
       "contract.copyCmd": "复制命令",
-      "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}"
+      "storage.writeFailureWarn": "存储健康告警：{failures} 次写入失败，{corrupt} 份账本损坏。最近错误：{error}",
+      "storage.stateCorruptBackup": "检测到损坏的 state.json，已备份至 {path}。",
+      "storage.stateCorruptDetected": "检测到损坏的 state.json（宿主 Owner 可查看备份详情）。",
+      "storage.telemetryCorruptBackup": "检测到损坏的 telemetry.json，已备份至 {path}。",
+      "storage.telemetryCorruptDetected": "检测到损坏的 telemetry.json（宿主 Owner 可查看备份详情）。",
+      "storage.newerVersionPaused": "存储文件由更高版本插件创建，已暂停写入以防数据丢失。",
+      "storage.writeErrorOwner": "写入错误（Owner 可查详情）",
+      "quota.lockedWarn": "宿主请求额度账本因损坏或读写故障已锁定，已暂停新的模型派发。",
+      "quota.recoverHint": "宿主 Owner 可在恢复权限后执行 /orchestrator quota recover --confirm <原因>（保留历史已用次数）。"
     }
 
     // --- 01-styles.js ---
@@ -849,15 +867,18 @@ window.__ModuleLoader__.load({
     }
 
     function BudgetStatusBadge({ budgetStatus, t }) {
-      if (!budgetStatus || (!budgetStatus.warning && !budgetStatus.exceeded)) return null
+      if (!budgetStatus || (!budgetStatus.warning && !budgetStatus.exceeded && !budgetStatus.incomplete)) return null
       const maxPct = Math.max(budgetStatus.usdPct || 0, budgetStatus.stepsPct || 0)
       const pct = Math.round(maxPct * 100)
+      const text = budgetStatus.incomplete
+        ? t('budget.incomplete')
+        : (budgetStatus.exceeded
+          ? t('budget.exceeded', { reason: budgetStatus.reason || '' })
+          : t('budget.warn', { pct, reason: budgetStatus.reason || '' }))
       return h('div', {
-        className: budgetStatus.exceeded ? 'dsho-err' : 'dsho-warn-banner',
+        className: (budgetStatus.exceeded || budgetStatus.incomplete) ? 'dsho-err' : 'dsho-warn-banner',
         style: { marginBottom: 6, fontSize: 11 },
-      }, budgetStatus.exceeded
-        ? t('budget.exceeded', { reason: budgetStatus.reason || '' })
-        : t('budget.warn', { pct, reason: budgetStatus.reason || '' }))
+      }, text)
     }
 
     function downloadTextFile(filename, content, mimeType = 'text/plain;charset=utf-8') {
@@ -2537,7 +2558,7 @@ window.__ModuleLoader__.load({
       const [rateError, setRateError] = useState('')
 
       const providers = snap.catalog?.providers || []
-      const q = query.trim().toLowerCase()
+      const q = (query || '').trim().toLowerCase()
 
       const visibleProviders = useMemo(() => {
         return providers
@@ -3252,8 +3273,24 @@ window.__ModuleLoader__.load({
           if (btnRef.current && btnRef.current.contains(ev.target)) return
           setOpen(false)
         }
+        const onKey = (ev) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault()
+            ev.stopPropagation()
+            setOpen(false)
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(() => btnRef.current?.focus?.())
+            } else {
+              btnRef.current?.focus?.()
+            }
+          }
+        }
         document.addEventListener('mousedown', onDoc)
-        return () => document.removeEventListener('mousedown', onDoc)
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.removeEventListener('mousedown', onDoc)
+          document.removeEventListener('keydown', onKey)
+        }
       }, [open])
 
       const toggleOpen = () => {
@@ -3293,6 +3330,11 @@ window.__ModuleLoader__.load({
         ? createPortal(
           h('div', {
             ref: popRef,
+            id: 'dsho-composer-popover',
+            role: 'dialog',
+            'aria-modal': 'false',
+            'aria-label': t('panel'),
+            tabIndex: -1,
             className: 'dsho-popover',
             style: { left: `${pos.left}px`, bottom: `${pos.bottom}px` },
           },
@@ -3329,6 +3371,7 @@ window.__ModuleLoader__.load({
               ].map((m) => h('button', {
                 key: m.id,
                 type: 'button',
+                'aria-pressed': Boolean(m.active),
                 className: 'dsho-pill' + (m.active ? ' active' : ''),
                 onClick: () => {
                   setOptimisticMode(m.opt)
@@ -3617,6 +3660,9 @@ window.__ModuleLoader__.load({
         h('button', {
           ref: btnRef,
           type: 'button',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': Boolean(open),
+          'aria-controls': open ? 'dsho-composer-popover' : undefined,
           className: chipClass,
           title: ready ? `${routeKey(eff.planner)} → ${routeKey(eff.executor)}` : t('chip.tooltip'),
           onClick: toggleOpen,
@@ -3694,25 +3740,43 @@ window.__ModuleLoader__.load({
               h('h1', { className: 'dsho-h1' }, h(OrchestratorIcon, { size: 20 }), t('panel')),
               h('p', { className: 'dsho-sub' }, t('tagline')),
               (snap.storageHealth?.stateCorruptDetected || snap.storageHealth?.stateCorruptBackup || snap.storageHealth?.telemetryCorruptDetected || snap.storageHealth?.telemetryCorruptBackup || snap.storageHealth?.newerVersionDetected)
-                && h('div', { className: 'dsho-err', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
+                && h('div', { className: 'dsho-err', role: 'alert', style: { marginTop: 8, borderColor: 'rgba(245,158,11,0.45)', background: 'rgba(245,158,11,0.10)', color: 'var(--color-amber-500,#f59e0b)' } },
                   [
                     snap.storageHealth.stateCorruptBackup
-                      ? `Corrupt state.json backed up to ${snap.storageHealth.stateCorruptBackup}.`
-                      : (snap.storageHealth.stateCorruptDetected ? 'Corrupt state.json detected (host owner can inspect backup details).' : null),
+                      ? t('storage.stateCorruptBackup', { path: snap.storageHealth.stateCorruptBackup })
+                      : (snap.storageHealth.stateCorruptDetected ? t('storage.stateCorruptDetected') : null),
                     snap.storageHealth.telemetryCorruptBackup
-                      ? `Corrupt telemetry.json backed up to ${snap.storageHealth.telemetryCorruptBackup}.`
-                      : (snap.storageHealth.telemetryCorruptDetected ? 'Corrupt telemetry.json detected (host owner can inspect backup details).' : null),
-                    snap.storageHealth.newerVersionDetected ? 'Storage file was created by a newer plugin version; writes are paused to prevent data loss.' : null,
+                      ? t('storage.telemetryCorruptBackup', { path: snap.storageHealth.telemetryCorruptBackup })
+                      : (snap.storageHealth.telemetryCorruptDetected ? t('storage.telemetryCorruptDetected') : null),
+                    snap.storageHealth.newerVersionDetected ? t('storage.newerVersionPaused') : null,
                   ].filter(Boolean).join(' '),
                 ),
             ),
             h('div', { className: 'dsho-row', style: { flexWrap: 'wrap' } },
-              h('div', { className: 'dsho-tabs' },
-                ['overview', 'impact', 'sessions', 'models'].map((k) => h('button', {
+              h('div', { className: 'dsho-tabs', role: 'tablist', 'aria-label': t('panel') },
+                ['overview', 'impact', 'sessions', 'models'].map((k, idx, arr) => h('button', {
                   key: k,
+                  id: `dsho-tab-${k}`,
                   type: 'button',
+                  role: 'tab',
+                  'aria-selected': tab === k,
+                  'aria-controls': `dsho-tabpanel-${k}`,
+                  tabIndex: tab === k ? 0 : -1,
                   className: 'dsho-tab' + (tab === k ? ' active' : ''),
                   onClick: () => setTab(k),
+                  onKeyDown: (ev) => {
+                    let nextIdx = -1
+                    if (ev.key === 'ArrowRight') nextIdx = (idx + 1) % arr.length
+                    else if (ev.key === 'ArrowLeft') nextIdx = (idx - 1 + arr.length) % arr.length
+                    else if (ev.key === 'Home') nextIdx = 0
+                    else if (ev.key === 'End') nextIdx = arr.length - 1
+                    if (nextIdx >= 0) {
+                      ev.preventDefault()
+                      const nextKey = arr[nextIdx]
+                      setTab(nextKey)
+                      document.getElementById(`dsho-tab-${nextKey}`)?.focus?.()
+                    }
+                  },
                 }, t(`tab.${k}`))),
               ),
               h('button', {
@@ -3722,18 +3786,20 @@ window.__ModuleLoader__.load({
               }, t('refresh')),
             ),
           ),
-          snap.error && h('div', { className: 'dsho-err' }, snap.error),
-          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner' },
+          snap.error && h('div', { className: 'dsho-err', role: 'alert' }, snap.error),
+          (snap.storageHealth?.writeFailures > 0 || snap.storageHealth?.contractCorruptCount > 0 || snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) && h('div', { className: 'dsho-warn-banner', role: 'alert' },
             t('storage.writeFailureWarn', {
               failures: snap.storageHealth?.writeFailures || 0,
               corrupt: (snap.storageHealth?.contractCorruptCount || 0) + ((snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaCorruptBackup) ? 1 : 0),
-              error: snap.storageHealth?.lastWriteError || (snap.storageHealth?.hasWriteError ? 'write_error (owner details)' : '—'),
+              error: snap.storageHealth?.lastWriteError || (snap.storageHealth?.hasWriteError ? t('storage.writeErrorOwner') : '—'),
             })),
+          (snap.storageHealth?.quotaCorruptDetected || snap.storageHealth?.quotaWriteFaultDetected) && h('div', { className: 'dsho-err', role: 'alert' },
+            `${t('quota.lockedWarn')} ${t('quota.recoverHint')}`),
           tab === 'sessions' && snap.telemetryError && h('div', { className: 'dsho-err' },
             t('sessions.telemetryError', { error: snap.telemetryError })),
           snap.flash && h('div', { className: 'dsho-flash' }, snap.flash.text),
 
-          tab === 'overview' && h(React.Fragment, null,
+          tab === 'overview' && h('div', { id: 'dsho-tabpanel-overview', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-overview' },
             impact && impact.sessionCount > 0 && h('div', { className: 'dsho-strip' },
               h('button', { type: 'button', className: 'dsho-strip-item clickable', onClick: () => setTab('impact') },
                 h('span', { className: 'dsho-strip-label' }, t('impact.totalSaved')),
@@ -3791,6 +3857,7 @@ window.__ModuleLoader__.load({
                 presets.map((p) => h('button', {
                   key: p.id,
                   type: 'button',
+                  'aria-pressed': Boolean(p.active),
                   className: 'dsho-preset-card' + (p.active ? ' active' : ''),
                   onClick: () => void store.updateGlobal(p.patch, t('saved.preset')),
                 },
@@ -3867,6 +3934,7 @@ window.__ModuleLoader__.load({
                   ].map((m) => h('button', {
                     key: m.id,
                     type: 'button',
+                    'aria-pressed': execMode === m.id,
                     className: 'dsho-mode-card' + (execMode === m.id ? ' active' : ''),
                     onClick: () => void store.updateGlobal({ executionMode: m.id }, t('saved.global')),
                   },
@@ -4059,7 +4127,7 @@ window.__ModuleLoader__.load({
             ),
           ),
 
-          tab === 'impact' && h(ImpactTab, {
+          tab === 'impact' && h('div', { id: 'dsho-tabpanel-impact', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-impact' }, h(ImpactTab, {
             store,
             snap,
             t,
@@ -4067,17 +4135,17 @@ window.__ModuleLoader__.load({
               setSelectedSessId(sid)
               setTab('sessions')
             },
-          }),
+          })),
 
-          tab === 'sessions' && h(SessionsTab, {
+          tab === 'sessions' && h('div', { id: 'dsho-tabpanel-sessions', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-sessions' }, h(SessionsTab, {
             store,
             snap,
             selectedId: selectedSessId,
             onSelectId: setSelectedSessId,
             t,
-          }),
+          })),
 
-          tab === 'models' && h(ModelsTab, { store, snap, t }),
+          tab === 'models' && h('div', { id: 'dsho-tabpanel-models', role: 'tabpanel', 'aria-labelledby': 'dsho-tab-models' }, h(ModelsTab, { store, snap, t })),
         ),
       )
     }
