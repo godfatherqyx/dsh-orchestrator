@@ -88,9 +88,9 @@ The following ordinary-mode behaviors do not override dedicated strict restricti
 
 ## Compatibility
 
-- Requires DSH `>=0.2.2-rc.2 <0.4.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
+- Requires DSH `>=0.2.2-rc.2 <0.5.0-0` and Node.js `>=22` (declared in `engines`). Hosts outside that range are refused by DSH at install/startup.
 - Activation also requires `remoteAccess`. The declared ranges do not establish support for the two optional host controls on older hosts.
-- `@deepseek-ai/dsh-llm` (`>=0.2.2-rc.2 <0.4.0-0`) is an optional peer for ordinary use, **required in strict mode**. Verify the exact same module instance as the Agent loop, not just a matching version. A missing `isAgentLoopRequest` rejects before the step. A second copy can fail to recognize the loop's frozen request until stream entry. Never forge the marker or bypass either check.
+- `@deepseek-ai/dsh-llm` (`>=0.2.2-rc.2 <0.5.0-0`) is an optional peer for ordinary use, **required in strict mode**. Verify the exact same module instance as the Agent loop, not just a matching version. A missing `isAgentLoopRequest` rejects before the step. A second copy can fail to recognize the loop's frozen request until stream entry. Never forge the marker or bypass either check.
 - Isolated Worker mode (`executionMode: 'isolated'` or `auto` isolated handoffs) requires the host `ctx.subagents` service with a registered `spawn` provider; if unavailable, the controller falls back cleanly to `inline` same-session execution.
 - Native pre-return idle compaction requires the host `ctx.compaction` service (resolved dynamically via `ctx.get('compaction')`). Availability of both host services is surfaced in the Control Center and right sidebar.
-- The plugin uses `@deepseek-ai/cordis` (`>=4.1.0 <5.0.0`), `@deepseek-ai/dsh-tools` (`>=0.2.2-rc.2 <0.4.0-0`), `@deepseek-ai/dsh-typert-protocol` (`>=0.2.2-rc.2 <0.4.0-0`), and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`); an upstream breaking change to the typert remote protocol or tool schema surface would require a plugin update.
+- The plugin uses `@deepseek-ai/cordis` (`>=4.1.0 <5.0.0`), `@deepseek-ai/dsh-tools` (`>=0.2.2-rc.2 <0.5.0-0`), `@deepseek-ai/dsh-typert-protocol` (`>=0.2.2-rc.2 <0.5.0-0`), and `@deepseek-ai/schemastery` (`>=3.19.0 <4.0.0`); an upstream breaking change to the typert remote protocol or tool schema surface would require a plugin update.

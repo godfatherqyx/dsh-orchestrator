@@ -14,7 +14,7 @@ All prioritization, default routing decisions, and feature proposals follow [doc
 
 ## Development setup
 
-- Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.4.0-0`.
+- Node.js `>=22`; DSH `>=0.2.2-rc.2 <0.5.0-0`.
 - Run the checks below from a source checkout, not a packed bundle. Offline tests cannot establish [strict host compatibility](docs/LIMITATIONS.md#compatibility): the optional `@deepseek-ai/dsh-llm` peer must be the Agent loop's own module instance in strict mode.
 - Zero `pnpm install` / devDependencies required for tests (`node --test`). The UI client is authored as modular files in `client-src/01..09*.js` + `locale/{en,zh}.json` and assembled deterministically into `client.js` via `npm run build:client` — **never edit `client.js` directly** (`npm run check` enforces `build-client.mjs --check`).
 - Record the commit you tested. A branch may contain changes not included in the release tag, even with the same package version.

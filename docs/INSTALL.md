@@ -7,7 +7,7 @@
 ### 1. 确认来源与环境
 
 - 到 **[godfatherqyx/dsh-orchestrator 发布页](https://github.com/godfatherqyx/dsh-orchestrator/releases)** 选择版本，下载 **Source code (zip)** 并解压。不要仅凭包名从 npm 安装。发布标签和 `main` 可能有不同的修复，即使包内版本号相同。遇到问题请提供标签或提交号。
-- 需要 Node.js `>=22`、DSH `>=0.2.2-rc.2 <0.4.0-0` 以及宿主的 `remoteAccess` 服务。版本范围是包的声明，不代表每个版本均已实测。[同级依赖与兼容性](LIMITATIONS.md#compatibility)
+- 需要 Node.js `>=22`、DSH `>=0.2.2-rc.2 <0.5.0-0` 以及宿主的 `remoteAccess` 服务。版本范围是包的声明，不代表每个版本均已实测。[同级依赖与兼容性](LIMITATIONS.md#compatibility)
 - 先在 DSH 中配置可用的模型。安装插件不提供模型或额度。若从旧版升级，先[核对未决动作并备份](UPGRADE.md)，不要让两个版本同时使用同一份存储。
 
 ### 2. 加载本地插件
@@ -29,7 +29,7 @@
 ### 1. Check the source and requirements
 
 - Choose a version from **[godfatherqyx/dsh-orchestrator releases](https://github.com/godfatherqyx/dsh-orchestrator/releases)**. Download **Source code (zip)** and extract it. Do not install by npm name alone. A release tag and `main` can differ even when the package version is identical. Include the tag or commit in bug reports.
-- The package declares Node.js `>=22` and DSH `>=0.2.2-rc.2 <0.4.0-0`. The host must provide `remoteAccess`. The declared range is not a list of tested versions. [Peer dependencies and compatibility](LIMITATIONS.md#compatibility)
+- The package declares Node.js `>=22` and DSH `>=0.2.2-rc.2 <0.5.0-0`. The host must provide `remoteAccess`. The declared range is not a list of tested versions. [Peer dependencies and compatibility](LIMITATIONS.md#compatibility)
 - Configure model access in DSH first. The plugin does not supply models or credits. If upgrading, [reconcile pending actions and take a backup](UPGRADE.md#english) before switching. Never run two versions against the same storage.
 
 ### 2. Load the local plugin
