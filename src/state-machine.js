@@ -124,6 +124,7 @@ export class OrchestratorController {
     this.runtime = new Map()
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
+    this._workerNoticeControllers = new Map()
     this._plannerSelfEpoch = new WeakMap()
     this._verifyHintCache = new Map()
     this.artifactIsolation = new ArtifactIsolationManager()
@@ -296,6 +297,12 @@ export class OrchestratorController {
 
   clearRuntime(sessionId) {
     void this.stopAllWorkers(sessionId)
+    for (const [wid, ac] of this._workerNoticeControllers.entries()) {
+      if (this.workers.getParentSessionId(wid) === sessionId) {
+        try { ac.abort() } catch { /* ignore */ }
+        this._workerNoticeControllers.delete(wid)
+      }
+    }
     const agent = this._agents.get(sessionId)
     if (agent) this._disposeToolRestriction(agent)
     this.runtime.delete(sessionId)
@@ -458,6 +465,92 @@ export class OrchestratorController {
     return false
   }
 
+  _abortWorkerNotices(workerId) {
+    if (!workerId) return
+    const ac = this._workerNoticeControllers.get(workerId)
+    if (ac) {
+      this._workerNoticeControllers.delete(workerId)
+      try { ac.abort() } catch { /* ignore */ }
+    }
+  }
+
+  _dispatchWorkerNotice(pid, w, parentAgent, subagents, { kind, text }) {
+    if (!parentAgent || !subagents || typeof subagents.sendMessage !== 'function') return
+    if (!w?.workerId) return
+    let ac = this._workerNoticeControllers.get(w.workerId)
+    if (!ac || ac.signal.aborted) {
+      ac = new AbortController()
+      this._workerNoticeControllers.set(w.workerId, ac)
+    }
+    const parentSignal = parentAgent.signal instanceof AbortSignal ? parentAgent.signal : null
+    const signal = parentSignal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([parentSignal, ac.signal])
+      : ac.signal
+    w.lastNoticeKind = kind
+    w.lastNoticeStatus = 'pending'
+    w.lastNoticeError = null
+    if (kind === 'pacing') {
+      w.pacingNudgePending = true
+      w.pacingNudgeFailed = false
+    } else if (kind === 'wrap-up') {
+      w.wrapNudgePending = true
+      w.wrapNudgeFailed = false
+    } else if (kind === 'hard-stop') {
+      w.hardStopNoticePending = true
+      w.hardStopNoticeFailed = false
+    }
+    const effective = this.store.getEffective(pid)
+    let sendPromise
+    try {
+      sendPromise = Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{ type: 'text', text }], { signal }))
+    } catch (err) {
+      sendPromise = Promise.reject(err)
+    }
+    void sendPromise
+      .then((res) => {
+        const messageId = typeof res === 'string' && res.trim()
+          ? res.trim()
+          : (typeof res?.messageId === 'string' && res.messageId.trim() ? res.messageId.trim() : null)
+        w.lastNoticeStatus = 'accepted'
+        w.lastNoticeMessageId = messageId
+        w.lastNoticeError = null
+        if (kind === 'pacing') {
+          w.pacingNudgePending = false
+          if (w.pacingNudgesSent < 1) w.pacingNudgesSent = 1
+        } else if (kind === 'wrap-up') {
+          w.wrapNudgePending = false
+          if (w.pacingNudgesSent < 2) w.pacingNudgesSent = 2
+        } else if (kind === 'hard-stop') {
+          w.hardStopNoticePending = false
+          w.hardStopNoticeSent = true
+        }
+        this.store.scheduleSave()
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        w.lastNoticeStatus = 'failed'
+        w.lastNoticeError = msg.slice(0, 220)
+        if (kind === 'pacing') {
+          w.pacingNudgePending = false
+          w.pacingNudgeFailed = true
+        } else if (kind === 'wrap-up') {
+          w.wrapNudgePending = false
+          w.wrapNudgeFailed = true
+        } else if (kind === 'hard-stop') {
+          w.hardStopNoticePending = false
+          w.hardStopNoticeFailed = true
+        }
+        this.store.pushHistory(pid, {
+          type: 'worker_notice_failed',
+          fromModel: w.executor || formatRoute(effective.executor),
+          toModel: formatRoute(effective.planner),
+          summary: `Worker ${w.workerId.slice(0, 12)} ${kind} notice failed`,
+          reason: w.lastNoticeError,
+        })
+        this.store.scheduleSave()
+      })
+  }
+
   onChildSessionEvent(session, event, parentSessionId) {
     if (!session?.id || !event) return
     const w = this.workers.recordChildEvent(session.id, event)
@@ -499,11 +592,11 @@ export class OrchestratorController {
           void Promise.resolve(subagents.interruptByUser(w.workerId)).catch(() => {})
         } else if (typeof subagents.interrupt === 'function') {
           void Promise.resolve(subagents.interrupt(w.workerId, { kind: 'user' })).catch(() => {})
-        } else if (parentAgent && typeof subagents.sendMessage === 'function') {
-          void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
-            type: 'text',
+        } else if (parentAgent && typeof subagents.sendMessage === 'function' && !w.hardStopNoticePending && !w.hardStopNoticeSent && !w.hardStopNoticeFailed) {
+          this._dispatchWorkerNotice(pid, w, parentAgent, subagents, {
+            kind: 'hard-stop',
             text: `[orchestrator: hard stop] ${waveSteps} steps reached. Stop immediately and return your factual status report now.`,
-          }])).catch(() => {})
+          })
         }
       }
       return
@@ -511,27 +604,25 @@ export class OrchestratorController {
 
     if (parentAgent && subagents && typeof subagents.sendMessage === 'function') {
       const hottest = eff.hottestFile
-      if (w.pacingNudgesSent === 0 && (waveSteps >= this.workerNudgeSteps || (waveSteps >= 15 && hottest && hottest.edits >= 8))) {
-        w.pacingNudgesSent = 1
+      if (w.pacingNudgesSent === 0 && !w.pacingNudgePending && !w.pacingNudgeFailed && (waveSteps >= this.workerNudgeSteps || (waveSteps >= 15 && hottest && hottest.edits >= 8))) {
         const hotMsg = hottest && hottest.edits >= 8
           ? ` File "${hottest.path}" has been edited ${hottest.edits}× already — use a whole-block edit or script.`
           : ''
-        void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
-          type: 'text',
+        this._dispatchWorkerNotice(pid, w, parentAgent, subagents, {
+          kind: 'pacing',
           text: `[orchestrator: worker pacing] ${waveSteps} steps reached.${hotMsg} Batch remaining reads/edits in parallel, run verification verbatim in ONE \`&&\` command, and conclude cleanly.`,
-        }])).catch(() => {})
-      } else if (w.pacingNudgesSent === 1 && waveSteps >= this.workerWrapSteps) {
-        w.pacingNudgesSent = 2
-        void Promise.resolve(subagents.sendMessage(parentAgent, w.workerId, [{
-          type: 'text',
+        })
+      } else if (w.pacingNudgesSent === 1 && !w.wrapNudgePending && !w.wrapNudgeFailed && waveSteps >= this.workerWrapSteps) {
+        this._dispatchWorkerNotice(pid, w, parentAgent, subagents, {
+          kind: 'wrap-up',
           text: `[orchestrator: worker wrap-up] ${waveSteps} steps reached (hard stop at ${this.workerMaxSteps}). Finish verification and send your final report within 2–3 steps.`,
-        }])).catch(() => {})
+        })
       }
     }
   }
 
   _settleWorker(sessionId, workerId, { stopReason = null, error = null, expectedInstanceGen = null, expectedWave = null, expectedRunId = null } = {}) {
-    return settleWorkerWave({
+    const settled = settleWorkerWave({
       sessionId,
       workerId,
       stopReason,
@@ -544,6 +635,8 @@ export class OrchestratorController {
       runtimeFor: (sid) => this._runtimeFor(sid),
       syncPersistedWorkers: (sid) => this._syncPersistedWorkers(sid),
     })
+    if (settled) this._abortWorkerNotices(workerId)
+    return settled
   }
 
   onSubagentEnd(info) {

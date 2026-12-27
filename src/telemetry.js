@@ -65,6 +65,9 @@ export function extractStepUsage({
   retryOfRequestId = null,
   attemptIndex = null,
   providerRequestId = null,
+  providerRequestIdConflict = false,
+  providerTraceId = null,
+  providerTraceIdConflict = false,
   providerBillingId = null,
 }) {
   const uncachedInput = num(usage.inputTokens)
@@ -84,6 +87,7 @@ export function extractStepUsage({
   const rid = cleanStr(requestId)
   const retryRid = cleanStr(retryOfRequestId)
   const provRid = cleanStr(providerRequestId)
+  const provTid = cleanStr(providerTraceId)
   const provBid = cleanStr(providerBillingId)
   const validSeq = typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : null
   const validAttemptIdx = typeof attemptIndex === 'number' && Number.isSafeInteger(attemptIndex) && attemptIndex > 0 ? attemptIndex : null
@@ -102,6 +106,9 @@ export function extractStepUsage({
     ...(retryRid ? { retryOfRequestId: retryRid } : {}),
     ...(validAttemptIdx !== null ? { attemptIndex: validAttemptIdx } : {}),
     ...(provRid ? { providerRequestId: provRid } : {}),
+    ...(providerRequestIdConflict ? { providerRequestIdConflict: true } : {}),
+    ...(provTid ? { providerTraceId: provTid } : {}),
+    ...(providerTraceIdConflict ? { providerTraceIdConflict: true } : {}),
     ...(provBid ? { providerBillingId: provBid } : {}),
     uncachedInput,
     cacheRead,
@@ -836,7 +843,32 @@ export class TelemetryStore {
     const requestId = event.requestId ?? event.data?.requestId ?? null
     const retryOfRequestId = event.retryOfRequestId ?? event.data?.retryOfRequestId ?? null
     const attemptIndex = event.attemptIndex ?? event.data?.attemptIndex ?? null
-    const providerRequestId = event.providerRequestId ?? event.data?.providerRequestId ?? event.data?.failure?.requestId ?? null
+    const cleanId = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+    let streamFinishRequestId = null
+    let streamFinishTraceId = null
+    let streamFinishRequestIdConflict = false
+    let streamFinishTraceIdConflict = false
+    const streamRecords = Array.isArray(event.data?.stream) ? event.data.stream : []
+    for (const rec of streamRecords) {
+      const chunk = rec && typeof rec === 'object' ? (rec.chunk && typeof rec.chunk === 'object' ? rec.chunk : rec) : null
+      if (!chunk || chunk.type !== 'finish') continue
+      const fRid = cleanId(chunk.requestId) ?? cleanId(chunk.reason?.failure?.requestId)
+      const fTid = cleanId(chunk.traceId) ?? cleanId(chunk.reason?.failure?.traceId)
+      if (fRid) {
+        if (streamFinishRequestId && streamFinishRequestId !== fRid) streamFinishRequestIdConflict = true
+        else streamFinishRequestId = fRid
+      }
+      if (fTid) {
+        if (streamFinishTraceId && streamFinishTraceId !== fTid) streamFinishTraceIdConflict = true
+        else streamFinishTraceId = fTid
+      }
+    }
+    const directProviderRequestId = cleanId(event.providerRequestId) ?? cleanId(event.data?.providerRequestId) ?? cleanId(event.data?.failure?.requestId)
+    const providerRequestIdConflict = streamFinishRequestIdConflict || Boolean(directProviderRequestId && streamFinishRequestId && directProviderRequestId !== streamFinishRequestId)
+    const providerRequestId = providerRequestIdConflict ? null : (directProviderRequestId ?? streamFinishRequestId ?? null)
+    const directProviderTraceId = cleanId(event.providerTraceId) ?? cleanId(event.data?.providerTraceId) ?? cleanId(event.data?.failure?.traceId)
+    const providerTraceIdConflict = streamFinishTraceIdConflict || Boolean(directProviderTraceId && streamFinishTraceId && directProviderTraceId !== streamFinishTraceId)
+    const providerTraceId = providerTraceIdConflict ? null : (directProviderTraceId ?? streamFinishTraceId ?? null)
     const providerBillingId = event.providerBillingId ?? event.data?.providerBillingId ?? null
     const entry = extractStepUsage({
       turn,
@@ -855,6 +887,9 @@ export class TelemetryStore {
       retryOfRequestId,
       attemptIndex,
       providerRequestId,
+      providerRequestIdConflict,
+      providerTraceId,
+      providerTraceIdConflict,
       providerBillingId,
     })
 

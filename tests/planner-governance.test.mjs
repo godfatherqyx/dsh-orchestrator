@@ -249,9 +249,13 @@ test('Goal 3c: Isolated Worker governance (pacing, wrap-up, hard step cap, nudge
     const subagents = {
       getProvider: (n) => (n === 'spawn' ? { name: 'spawn' } : null),
       startActivation: async () => ({ childId: 'w-gov-1', name: 'w-gov-1', result: new Promise(() => {}) }),
-      sendMessage: async (_parent, wid, content) => {
+      sendMessage: async (_parent, wid, content, options) => {
+        if (!options?.signal || typeof options.signal.throwIfAborted !== 'function') {
+          throw new TypeError('sendMessage requires 4th arg { signal } with throwIfAborted()')
+        }
+        options.signal.throwIfAborted()
         sentMsgs.push({ wid, text: content?.[0]?.text || '' })
-        return { messageId: `m-${sentMsgs.length}` }
+        return `m-${sentMsgs.length}`
       },
       interruptByUser: async (wid) => {
         interrupted.push(wid)
@@ -297,6 +301,7 @@ test('Goal 3c: Isolated Worker governance (pacing, wrap-up, hard step cap, nudge
         type: 'assistant/message',
         data: { step: s },
       }, 'sess-wgov')
+      if (s === 4 || s === 7) await Promise.resolve()
     }
 
     assert.ok(sentMsgs.some((m) => m.text.includes('worker pacing')))
