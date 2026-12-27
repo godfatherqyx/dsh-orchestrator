@@ -109,6 +109,8 @@ export default class OrchestratorService extends Service {
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.quotaStore = config.persistHostQuota ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger }) : null
     this.admissionReceipts = new AdmissionReceiptLedger({ storageDir: config.storageDir, logger: ctx.logger })
+    // Bind through a closure so Cordis Proxy receivers never fail private-field brand checks.
+    this.getCurrentAdmissionReceipt = () => this.#hostStreams?.getCurrentAdmissionReceipt?.() || null
     // Background lifecycle hooks are local, never a substitute for Remote identity.
     this._localSessionAccess = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
@@ -273,10 +275,6 @@ export default class OrchestratorService extends Service {
       return { ...res, telemetryLinked: true }
     }
     return res
-  }
-
-  getCurrentAdmissionReceipt() {
-    return this.#hostStreams?.getCurrentAdmissionReceipt?.() || null
   }
 
   getAdmissionReceipts(admissionId = null) {

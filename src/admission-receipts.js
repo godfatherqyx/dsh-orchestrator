@@ -113,9 +113,23 @@ export class AdmissionReceiptLedger {
 
   _ingestAttempt(rec) {
     const tid = rec.transportAttemptId
+    const normRoute = rec.route && typeof rec.route === 'object'
+      ? {
+          provider: cleanStr(rec.route.provider),
+          model: cleanStr(rec.route.model),
+          reasoningEffort: cleanStr(rec.route.reasoningEffort),
+        }
+      : null
+    const normUsage = normalizeUsage(rec.usage)
     if (this.transportAttempts.has(tid)) {
       const prev = this.transportAttempts.get(tid)
-      if (prev.admissionId !== rec.admissionId || prev.reservationId !== rec.reservationId) {
+      const sameSig = prev.admissionId === rec.admissionId
+        && prev.reservationId === rec.reservationId
+        && (prev.retryOf || null) === (cleanStr(rec.retryOf) || null)
+        && (prev.intent || null) === (cleanStr(rec.intent, 64) || null)
+        && JSON.stringify(prev.route) === JSON.stringify(normRoute)
+        && JSON.stringify(prev.usage) === JSON.stringify(normUsage)
+      if (!sameSig) {
         this.conflicts.push({ kind: 'transport_attempt_conflict', transportAttemptId: tid })
         prev.conflict = true
       }
@@ -127,14 +141,8 @@ export class AdmissionReceiptLedger {
       transportAttemptId: tid,
       retryOf: cleanStr(rec.retryOf),
       intent: cleanStr(rec.intent, 64),
-      route: rec.route && typeof rec.route === 'object'
-        ? {
-            provider: cleanStr(rec.route.provider),
-            model: cleanStr(rec.route.model),
-            reasoningEffort: cleanStr(rec.route.reasoningEffort),
-          }
-        : null,
-      usage: normalizeUsage(rec.usage),
+      route: normRoute,
+      usage: normUsage,
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
       conflict: false,
     }
@@ -239,6 +247,10 @@ export class AdmissionReceiptLedger {
     if (this.closures.has(admissionId)) return { ok: false, reason: 'ALREADY_CLOSED' }
     const rid = cleanStr(reservationId)
     if (!rid) return { ok: false, reason: 'MISSING_RESERVATION_ID' }
+    const closeSid = cleanStr(sessionId)
+    if (adm.sessionId && closeSid && adm.sessionId !== closeSid) {
+      return { ok: false, reason: 'SESSION_MISMATCH' }
+    }
 
     const recorded = [...this.transportAttempts.values()].filter((a) => a.admissionId === admissionId)
     if (recorded.length === 0) return { ok: false, reason: 'NO_TRANSPORT_ATTEMPTS' }
@@ -285,6 +297,13 @@ export class AdmissionReceiptLedger {
         && [...recordedSet].every((id) => coveredSet.has(id))
         && attempts.every((a) => a.reservationId === closure.reservationId),
       )
+      const exactCommit = Boolean(
+        closure
+        && closure.sessionId
+        && Number.isSafeInteger(closure.seq)
+        && closure.seq >= 0
+        && (!adm.sessionId || closure.sessionId === adm.sessionId),
+      )
       const complete = Boolean(
         adm.auditPersisted
         && !adm.conflict
@@ -292,7 +311,8 @@ export class AdmissionReceiptLedger {
         && !closure.conflict
         && attempts.length > 0
         && !attempts.some((a) => a.conflict)
-        && exactSetMatch,
+        && exactSetMatch
+        && exactCommit,
       )
       return {
         admission: adm,

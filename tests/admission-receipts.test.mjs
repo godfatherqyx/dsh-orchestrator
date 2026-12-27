@@ -114,9 +114,29 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: [] }).reason, 'COVERAGE_MISMATCH')
     assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: ['tx-1', 'tx-1'] }).reason, 'DUPLICATE_COVERAGE_ID')
     assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-wrong', coveredTransportAttemptIds: ['tx-1'] }).reason, 'RESERVATION_MISMATCH')
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: ['tx-1'] }).ok, true)
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: ['tx-1'] }).ok, true)
     assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: ['tx-1'] }).reason, 'ALREADY_CLOSED')
     assert.equal(ledger.recordTransportAttempt({ admissionId: ADM_1, reservationId: 'res-1', transportAttemptId: 'tx-late' }).reason, 'STREAM_ALREADY_CLOSED')
+
+    // session mismatch, missing session/seq incomplete, and mutated-usage replay conflict
+    ledger.recordAdmission({ admissionId: ADM_2, used: 2, remaining: 0, blocked: 0, sessionId: 'sess-ok', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_2, reservationId: 'res-2', transportAttemptId: 'tx-2', usage: { inputTokens: 10, outputTokens: 1 } })
+    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', sessionId: 'sess-other', seq: 1, coveredTransportAttemptIds: ['tx-2'] }).reason, 'SESSION_MISMATCH')
+    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', coveredTransportAttemptIds: ['tx-2'] }).ok, true)
+    assert.equal(ledger.getSummary(ADM_2).complete, false)
+
+    const { appendFileSync } = await import('node:fs')
+    appendFileSync(ledger.filePath, `${JSON.stringify({
+      type: 'transport_attempt',
+      admissionId: ADM_2,
+      reservationId: 'res-2',
+      transportAttemptId: 'tx-2',
+      usage: { inputTokens: 99, outputTokens: 1 },
+    })}\n`, 'utf8')
+    const cold = new AdmissionReceiptLedger({ storageDir: dir })
+    assert.equal(cold.loadSync().ok, true)
+    assert.ok(cold.getSummary().conflicts.some((c) => c.kind === 'transport_attempt_conflict'))
+    assert.equal(cold.getSummary(ADM_2).complete, false)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
