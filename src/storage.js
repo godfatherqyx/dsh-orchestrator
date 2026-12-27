@@ -120,6 +120,11 @@ function normalizePersistedWorker(raw) {
     executor: typeof raw.executor === 'string' ? capString(raw.executor, 120) : '',
     status: raw.status === 'stopRequested' || raw.status === 'unconfirmed' ? raw.status : 'running',
     wave: Number.isSafeInteger(raw.wave) && raw.wave > 0 ? raw.wave : 1,
+    ...(typeof raw.boundRunId === 'string' && raw.boundRunId.trim() ? { boundRunId: capString(raw.boundRunId.trim(), 120) } : {}),
+    ...(raw.residencyActive === true ? { residencyActive: true } : {}),
+    ...(Array.isArray(raw.previousRunIds) && raw.previousRunIds.length > 0
+      ? { previousRunIds: [...new Set(raw.previousRunIds.map((r) => (typeof r === 'string' ? r.trim() : '')).filter(Boolean))].slice(-20) }
+      : {}),
     targetFiles: Array.isArray(raw.targetFiles) ? raw.targetFiles.map((f) => String(f || '').trim()).filter(Boolean).slice(0, 40) : [],
     verifyCommand: typeof raw.verifyCommand === 'string' ? capString(raw.verifyCommand, 300) : '',
     startedAt: typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) ? raw.startedAt : Date.now(),

@@ -584,3 +584,53 @@ test('Beta.1 B3: stale run-1 start/end replay blocked, unseen end before wave2 s
   assert.equal(coldReg.markSettled('w1', { status: 'completed', expectedRunId: 'run-1' }), null)
   assert.ok(coldReg.markSettled('w1', { status: 'completed', expectedRunId: 'run-2' }))
 })
+
+test('Beta.1 B3: full OrchestratorStore save -> load -> reconcileColdRestart preserves runId guards (late start too)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh04-store-cold-'))
+  try {
+    const store1 = new OrchestratorStore({ storageDir: dir })
+    await store1.load()
+    const ctrl1 = new OrchestratorController({ store: store1, llm: createMockLlm() })
+    const w1 = ctrl1.workers.register('sess-c', {
+      workerId: 'w-cold',
+      name: 'w-cold',
+      summary: 'wave 1',
+      workspaceRoot: '/tmp',
+      runId: 'run-1',
+    })
+    ctrl1._syncPersistedWorkers('sess-c')
+    ctrl1.onSubagentEnd({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-1', stopReason: 'completed' })
+    assert.equal(w1.settled, true)
+
+    // Resume wave 2; late subagent/start arrives AFTER register/markResumed
+    ctrl1.workers.markResumed('w-cold', { summary: 'wave 2' })
+    ctrl1._syncPersistedWorkers('sess-c')
+    ctrl1.onSubagentStart({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-2', provider: 'spawn', local: true })
+    await store1.flush()
+
+    // Full reload through normalizePersistedWorker + reconcileColdRestart
+    const store2 = new OrchestratorStore({ storageDir: dir })
+    await store2.load()
+    const persisted = store2.getSession('sess-c').activeWorkers[0]
+    assert.equal(persisted.boundRunId, 'run-2')
+    assert.equal(persisted.residencyActive, true)
+    assert.deepEqual(persisted.previousRunIds, ['run-1'])
+
+    const ctrl2 = new OrchestratorController({ store: store2, llm: createMockLlm() })
+    ctrl2.reconcileColdRestart()
+
+    // Stale run-1 start/end MUST be rejected after full cold reload
+    ctrl2.onSubagentStart({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-1', provider: 'spawn', local: true })
+    ctrl2.onSubagentEnd({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-1', stopReason: 'error' })
+    const afterStale = ctrl2.workers.getWorker('w-cold')
+    assert.equal(afterStale.settled, false)
+    assert.equal(afterStale.boundRunId, 'run-2')
+
+    // Matching run-2 end settles cleanly once
+    ctrl2.onSubagentEnd({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-2', stopReason: 'completed' })
+    assert.equal(afterStale.settled, true)
+    assert.equal(afterStale.status, 'completed')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

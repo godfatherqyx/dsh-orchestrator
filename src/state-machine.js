@@ -679,7 +679,9 @@ export class OrchestratorController {
       provider: info?.provider || null,
       local: info?.local,
     })
-    if (!bound && !this.workers.isManagedWorker(childId)) {
+    if (bound) {
+      this._syncPersistedWorkers(parentId)
+    } else if (!this.workers.isManagedWorker(childId)) {
       let set = this._activeUnmanagedRuns.get(parentId)
       if (!set) {
         set = new Set()
