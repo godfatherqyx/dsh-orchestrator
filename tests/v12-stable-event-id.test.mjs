@@ -612,7 +612,8 @@ test('Beta: effective step session scopes local seq and cohort rejects cross-tas
       { taskId: 't2', sessionId: 's2', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'global-other', uncachedInput: 100 })] },
     ],
   })
-  assert.equal(sharedAcrossTasks.eventConflictCount, 1)
+  assert.equal(sharedAcrossTasks.eventConflictCount, 2)
+  assert.equal(sharedAcrossTasks.knownSpendFloorUsd, 0)
   assert.equal(cleanCohort.eventConflictCount, 0)
   const cmp = compareStrategyCohorts([sharedAcrossTasks, cleanCohort])
   assert.equal(cmp.winner, null)
@@ -716,4 +717,83 @@ test('Beta: sanitizeAdmissions drops malformed/duplicate admissionIds and recove
   assert.equal(loaded2.admissions.length, 2)
   assert.equal(loaded2.admissions[0].admissionId, goodA)
   assert.equal(loaded2.admissions[1].admissionId, goodB)
+})
+
+test('Beta: cross-task global eventId conflict excludes BOTH tasks from knownSpendFloorUsd regardless of preassignedTasks order', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 1 } }
+  const runOne = {
+    taskId: 'one',
+    sessionId: 's1',
+    started: true,
+    delivered: true,
+    externalAccepted: true,
+    claimedDone: true,
+    steps: [mkEntry({ eventId: 'shared-cross', uncachedInput: 30 })],
+  }
+  const runTwo = {
+    taskId: 'two',
+    sessionId: 's2',
+    started: true,
+    delivered: true,
+    externalAccepted: true,
+    claimedDone: true,
+    steps: [{ ...mkEntry({ eventId: 'shared-cross', uncachedInput: 0 }), output: 31, billedInput: 0, total: 31 }],
+  }
+  const fwd = evaluateTaskCohort({ strategy: 'B', preassignedTasks: ['one', 'two'], runs: [runOne, runTwo], pricingOverrides: price })
+  const rev = evaluateTaskCohort({ strategy: 'B', preassignedTasks: ['two', 'one'], runs: [runOne, runTwo], pricingOverrides: price })
+  for (const c of [fwd, rev]) {
+    assert.ok(c.eventConflictCount > 0)
+    assert.equal(c.totalSpendUsd, null)
+    assert.equal(c.knownSpendFloorUsd, 0)
+    assert.deepEqual(c.rows.map((r) => r.knownSpendUsd), [0, 0])
+  }
+})
+
+test('Beta: onAdmission publishes persisted receipt synchronously before next() and skips on persistence failure', async () => {
+  const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-on-adm-'))
+  const qs = new HostQuotaStore({ storageDir })
+  const loaded = await qs.load()
+  let admitFn = null
+  let failSave = false
+  const timeline = []
+  const ctx = {
+    effect: (fn) => fn(),
+    on: (name, cb) => { if (name === 'llm/stream') admitFn = cb; return () => {} },
+    tools: { guard: () => () => {}, include: () => () => {} },
+    systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+  }
+  wireOrchestratorHost({
+    ctx,
+    controller: { isToolAdmitted: () => false },
+    store: {},
+    telemetry: null,
+    quotaPersistence: {
+      ...loaded,
+      onUpdate: (state) => {
+        if (failSave) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' })
+        qs.saveSync(state)
+        timeline.push('persisted')
+      },
+      onAdmission: (receipt) => {
+        assert.equal(Object.isFrozen(receipt), true)
+        timeline.push({ event: 'admission', ...receipt })
+      },
+    },
+    defineTool: (x) => x,
+    maxHostModelAttempts: 3,
+  })
+  admitFn({ requestId: 'caller-xyz' }, () => { timeline.push('next'); return 'ok' })
+  assert.equal(timeline[0], 'persisted')
+  assert.equal(timeline[1].event, 'admission')
+  assert.match(timeline[1].admissionId, /^[0-9a-f]{64}$/)
+  assert.equal(timeline[1].callerRequestId, 'caller-xyz')
+  assert.equal(timeline[1].used, 1)
+  assert.equal(timeline[1].remaining, 2)
+  assert.equal(timeline[2], 'next')
+
+  // Persistence failure must NOT invoke onAdmission or next()
+  failSave = true
+  timeline.length = 0
+  assert.throws(() => admitFn({ requestId: 'caller-fail' }, () => { timeline.push('next') }), { code: 'ORCHESTRATOR_REQUEST_LIMIT' })
+  assert.deepEqual(timeline, [])
 })

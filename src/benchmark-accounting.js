@@ -153,8 +153,32 @@ export function evaluateTaskCohort({
   const unpricedModels = new Set()
   const eventConflicts = []
   // Cohort-wide registry strictly for explicit global event IDs (never local seq/fallback keys).
-  // Reusing an explicit global ID across distinct tasks in the same strategy cohort is always a conflict.
+  // First pass detects any explicit global ID reused across distinct tasks so BOTH tasks'
+  // copies are excluded from knownSpendFloorUsd regardless of preassignedTasks order.
   const cohortGlobalSeen = new Map()
+  const cohortDisputedGlobalIds = new Set()
+  for (const taskId of taskIds) {
+    const rawTaskRuns = runsByTask.get(taskId)
+    if (!rawTaskRuns) continue
+    for (const r of rawTaskRuns) {
+      for (const st of Array.isArray(r?.steps) ? r.steps : []) {
+        const gid = extractExplicitGlobalEventId(st)
+        if (gid === null) continue
+        const priorTask = cohortGlobalSeen.get(gid)
+        if (priorTask !== undefined && priorTask !== taskId) cohortDisputedGlobalIds.add(gid)
+        else if (priorTask === undefined) cohortGlobalSeen.set(gid, taskId)
+      }
+      for (const child of Array.isArray(r?.childSessions) ? r.childSessions : []) {
+        for (const st of Array.isArray(child?.steps) ? child.steps : []) {
+          const gid = extractExplicitGlobalEventId(st)
+          if (gid === null) continue
+          const priorTask = cohortGlobalSeen.get(gid)
+          if (priorTask !== undefined && priorTask !== taskId) cohortDisputedGlobalIds.add(gid)
+          else if (priorTask === undefined) cohortGlobalSeen.set(gid, taskId)
+        }
+      }
+    }
+  }
 
   for (const taskId of taskIds) {
     const rawTaskRuns = runsByTask.get(taskId)
@@ -237,15 +261,11 @@ export function evaluateTaskCohort({
           continue
         }
         const sig = stepContentSignature(st, group)
-        if (globalId !== null) {
-          const priorTask = cohortGlobalSeen.get(globalId)
-          if (priorTask !== undefined && priorTask !== taskId) {
-            eventConflictCount += 1
-            eventConflicts.push(globalId)
-            disputedKeys.add(dk)
-            continue
-          }
-          if (priorTask === undefined) cohortGlobalSeen.set(globalId, taskId)
+        if (globalId !== null && cohortDisputedGlobalIds.has(globalId)) {
+          eventConflictCount += 1
+          eventConflicts.push(globalId)
+          disputedKeys.add(dk)
+          continue
         }
         if (seenById.has(dk)) {
           if (seenById.get(dk) !== sig) {

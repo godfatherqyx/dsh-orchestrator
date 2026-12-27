@@ -625,6 +625,19 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       record('LIMIT_REJECTED', 0)
       throw limitError()
     }
+    if (typeof quotaPersistence?.onAdmission === 'function') {
+      try {
+        quotaPersistence.onAdmission(Object.freeze({
+          admissionId,
+          callerRequestId,
+          used,
+          remaining: nextRemaining,
+          blocked,
+        }))
+      } catch {
+        // Admission receipt observer must never corrupt quota state or block an already persisted slot.
+      }
+    }
     return next()
   }
   ctx.effect(() => {
