@@ -21,6 +21,31 @@ export function extractStableEventId(entry) {
 }
 
 export function stepDedupKey(sessionId, entry) {
+  const sid = String(sessionId || '')
+  if (entry && typeof entry === 'object') {
+    if (typeof entry.eventId === 'string' && entry.eventId.trim()) {
+      return JSON.stringify(['gid', sid, entry.eventId.trim()])
+    }
+    if (typeof entry.id === 'string' && entry.id.trim()) {
+      return JSON.stringify(['gid', sid, entry.id.trim()])
+    }
+    if (typeof entry.seq === 'number' && Number.isSafeInteger(entry.seq) && entry.seq >= 0) {
+      return JSON.stringify(['seq', sid, entry.seq])
+    }
+  }
+  return JSON.stringify([
+    'fb',
+    sid,
+    entry?.ts || 0,
+    entry?.turn || 0,
+    entry?.step || 0,
+    entry?.provider || '',
+    entry?.model || '',
+    entry?.isAttempt ? 1 : 0,
+  ])
+}
+
+export function legacyStepDedupKey(sessionId, entry) {
   const eid = extractStableEventId(entry)
   if (eid !== null) {
     return `${sessionId}|eid:${eid}`
@@ -54,6 +79,36 @@ export function stepPayloadSignature(entry) {
     typeof entry.providerRequestId === 'string' && entry.providerRequestId.trim() ? entry.providerRequestId.trim() : null,
     typeof entry.providerBillingId === 'string' && entry.providerBillingId.trim() ? entry.providerBillingId.trim() : null,
   ])
+}
+
+/**
+ * Compare a stored signature against a candidate entry signature.
+ * Supports exact match for current 18-element signatures and conservative
+ * backward-compatibility with legacy Alpha.3 15-element signatures (without
+ * `reasoningEffort`, `providerRequestId`, `providerBillingId`) ONLY when
+ * the candidate entry does not carry any of those 3 newer fields.
+ */
+export function signaturesMatch(storedSig, candidateSig, candidateEntry = null) {
+  if (typeof storedSig !== 'string' || typeof candidateSig !== 'string') return false
+  if (storedSig === candidateSig) return true
+  let oldArr
+  let curArr
+  try {
+    oldArr = JSON.parse(storedSig)
+    curArr = JSON.parse(candidateSig)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(oldArr) || !Array.isArray(curArr)) return false
+  if (oldArr.length === 15 && curArr.length === 18) {
+    const hasNewEffort = curArr[3] !== ''
+    const hasNewProvRid = curArr[16] !== null
+    const hasNewProvBid = curArr[17] !== null
+    if (hasNewEffort || hasNewProvRid || hasNewProvBid) return false
+    const projected = [...curArr.slice(0, 3), ...curArr.slice(4, 16)]
+    return JSON.stringify(oldArr) === JSON.stringify(projected)
+  }
+  return false
 }
 
 /**

@@ -53,6 +53,8 @@ function sanitizeAdmissions(admissions) {
       blocked: a.blocked,
     })
   }
+  // Sort chronologically by monotonic `used` sequence before slicing the latest 20 entries (TAIL-1).
+  out.sort((a, b) => a.used - b.used)
   return out.slice(-20)
 }
 

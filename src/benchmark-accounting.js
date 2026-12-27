@@ -188,9 +188,11 @@ export function evaluateTaskCohort({
     const outcome = classifyTaskOutcome(finalRun)
 
     // Deduplicate and merge steps across ALL attempts, parent session, child worker sessions, retries, and reviews.
-    // Identical event IDs with differing billing/identity payloads are recorded as conflicts (never silently dropped).
+    // First pass identifies ALL disputed keys so both sides of any conflict are excluded from knownSpendFloorUsd
+    // regardless of input order (FLOOR-1).
     const seenById = new Map()
-    const uniqueSteps = []
+    const disputedKeys = new Set()
+    const stepEntries = []
     const stepGroups = []
     for (const r of sortedRuns) {
       const hasExplicitRootSid = typeof r.sessionId === 'string' && Boolean(r.sessionId.trim())
@@ -231,6 +233,7 @@ export function evaluateTaskCohort({
         if (hasSidMismatch || hasParentMismatch) {
           eventConflictCount += 1
           eventConflicts.push(globalId || dk)
+          disputedKeys.add(dk)
           continue
         }
         const sig = stepContentSignature(st, group)
@@ -239,6 +242,7 @@ export function evaluateTaskCohort({
           if (priorTask !== undefined && priorTask !== taskId) {
             eventConflictCount += 1
             eventConflicts.push(globalId)
+            disputedKeys.add(dk)
             continue
           }
           if (priorTask === undefined) cohortGlobalSeen.set(globalId, taskId)
@@ -247,13 +251,16 @@ export function evaluateTaskCohort({
           if (seenById.get(dk) !== sig) {
             eventConflictCount += 1
             eventConflicts.push(globalId || dk)
+            disputedKeys.add(dk)
           }
           continue
         }
         seenById.set(dk, sig)
-        uniqueSteps.push(st)
+        stepEntries.push({ dk, st })
       }
     }
+    // Exclude disputed keys completely from both exact spend and undisputed floor (order-independent).
+    const uniqueSteps = stepEntries.filter((item) => !disputedKeys.has(item.dk)).map((item) => item.st)
 
     const started = sortedRuns.some((r) => r && r.started !== false && r.unstartedReason !== 'budget_exhausted')
     const claimObserved = started && (finalRun.claimedDone !== null && finalRun.claimedDone !== undefined
@@ -262,7 +269,17 @@ export function evaluateTaskCohort({
       if (claimObserved) claimObservedCount += 1
       else unobservedClaimCount += 1
     }
-    const missingUsage = started && uniqueSteps.length === 0
+    // GAP-1: check EVERY started attempt (not just merged task steps) for missing usage
+    // unless independently proven unsent (`unsent === true`).
+    const hasMissingAttemptUsage = sortedRuns.some((r) => {
+      if (!r || r.started === false || r.unstartedReason === 'budget_exhausted' || r.unsent === true) return false
+      if (r.missingUsage === true) return true
+      const ownSteps = Array.isArray(r.steps) ? r.steps.length : 0
+      const childSteps = (Array.isArray(r.childSessions) ? r.childSessions : [])
+        .reduce((acc, c) => acc + (Array.isArray(c?.steps) ? c.steps.length : 0), 0)
+      return ownSteps + childSteps === 0
+    })
+    const missingUsage = (started && uniqueSteps.length === 0 && disputedKeys.size === 0) || hasMissingAttemptUsage
     if (missingUsage) missingUsageCount += 1
 
     const cost = calculateStepsCost(uniqueSteps, pricingOverrides, runtimeCosts)
@@ -409,16 +426,30 @@ export function compareStrategyCohorts(cohorts = []) {
   if (list.some((c) => c.withinBudget === false)) {
     return { winner: null, reason: 'over_budget', ranking: summaryRows(list) }
   }
+  const spendMicro = (c) => (c.totalSpendUsd == null ? null : Math.round(c.totalSpendUsd * 1e6))
   const cmp = (a, b) => {
     if (b.deliveredAcceptedCount !== a.deliveredAcceptedCount) return b.deliveredAcceptedCount - a.deliveredAcceptedCount
-    if (a.falsePassCount !== b.falsePassCount) return a.falsePassCount - b.falsePassCount
-    if (a.totalSpendUsd !== b.totalSpendUsd) return a.totalSpendUsd - b.totalSpendUsd
+    const bothClaimsObserved = (a.unobservedClaimCount || 0) === 0 && (b.unobservedClaimCount || 0) === 0
+    if (bothClaimsObserved && a.falsePassCount !== b.falsePassCount) return a.falsePassCount - b.falsePassCount
+    const am = spendMicro(a)
+    const bm = spendMicro(b)
+    if (am !== bm) return am - bm
     if (a.humanInterventions !== b.humanInterventions) return a.humanInterventions - b.humanInterventions
     return a.totalWaitMs - b.totalWaitMs
   }
   const ranked = list.slice().sort(cmp)
-  if (ranked.length >= 2 && cmp(ranked[0], ranked[1]) === 0) {
-    return { winner: null, reason: 'tie', ranking: ranked }
+  if (ranked.length >= 2) {
+    const top = ranked[0]
+    const runner = ranked[1]
+    // RANK-2: if delivery counts tie and any compared cohort has unobserved claims,
+    // false-pass comparison is invalid — refuse to declare a winner.
+    if (top.deliveredAcceptedCount === runner.deliveredAcceptedCount
+      && ((top.unobservedClaimCount || 0) > 0 || (runner.unobservedClaimCount || 0) > 0)) {
+      return { winner: null, reason: 'unobserved_claim', ranking: ranked }
+    }
+    if (cmp(top, runner) === 0) {
+      return { winner: null, reason: 'tie', ranking: ranked }
+    }
   }
   const top = ranked[0]
   let reason = 'lower_cost'
@@ -426,7 +457,7 @@ export function compareStrategyCohorts(cohorts = []) {
     reason = 'no_orchestration_needed'
   } else if (ranked.length >= 2 && top.deliveredAcceptedCount > ranked[1].deliveredAcceptedCount) {
     reason = 'more_deliveries'
-  } else if (ranked.length >= 2 && top.falsePassCount < ranked[1].falsePassCount) {
+  } else if (ranked.length >= 2 && (top.unobservedClaimCount || 0) === 0 && (ranked[1].unobservedClaimCount || 0) === 0 && top.falsePassCount < ranked[1].falsePassCount) {
     reason = 'fewer_false_passes'
   }
   return { winner: top.strategy, reason, ranking: ranked }

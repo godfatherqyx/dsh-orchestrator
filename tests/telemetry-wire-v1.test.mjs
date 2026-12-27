@@ -87,6 +87,13 @@ test('v1 telemetry wire-format lock: exact canonical WAL and snapshot contract a
 
         const visible = events.filter((e) => e[6] !== null)
         assert.equal(wal.length, visible.length, `${caseName}: WAL length must match non-null usage events`)
+        for (const ev of events) {
+          if (ev[6] === null) {
+            const gapSid = ev[0]
+            if (!expectedSessions[gapSid]) expectedSessions[gapSid] = { steps: [] }
+            expectedSessions[gapSid].cumulativeIncomplete = true
+          }
+        }
 
         for (let i = 0; i < visible.length; i += 1) {
           const [sid, turn, step, role, model, attempt, tokens, parent] = visible[i]

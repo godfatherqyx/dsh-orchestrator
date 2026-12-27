@@ -37,14 +37,24 @@ test('benchmark accounting: 1 row per pre-assigned task, dedup parent+child+retr
       },
       {
         taskId: 't2-rescue',
+        sessionId: 'parent-2',
         delivered: true,
         externalAccepted: true,
         internalVerified: true,
         initialDirectPassed: false,
         hadFailureThenRetried: true,
-        steps: [step('s2-parent', 'frontier', 10000, 'planner'), step('s2-dup', 'cheap', 50000)],
+        steps: [
+          step('s2-parent', 'frontier', 10000, 'planner'),
+          step('s2-dup', 'cheap', 50000),
+          // Identical replay within the owning session deduplicates cleanly.
+          step('s2-dup', 'cheap', 50000),
+        ],
         childSessions: [
-          { sessionId: 'w1', steps: [step('s2-dup', 'cheap', 50000), step('s2-child', 'cheap', 100000)] },
+          {
+            sessionId: 'w1',
+            parentSessionId: 'parent-2',
+            steps: [step('s2-child', 'cheap', 100000)],
+          },
         ],
       },
       {
@@ -107,7 +117,7 @@ test('benchmark accounting: direct_low_cost can explicitly win ("no orchestratio
     strategy: 'direct_low_cost',
     preassignedTasks: tasks,
     pricingOverrides: RATES,
-    runs: tasks.map((id) => ({ taskId: id, delivered: true, externalAccepted: true, steps: [step(`d-${id}`, 'cheap', 100000)] })),
+    runs: tasks.map((id) => ({ taskId: id, delivered: true, externalAccepted: true, claimedDone: true, steps: [step(`d-${id}`, 'cheap', 100000)] })),
   })
   const orch = evaluateTaskCohort({
     strategy: 'orchestrated_off',
@@ -117,6 +127,7 @@ test('benchmark accounting: direct_low_cost can explicitly win ("no orchestratio
       taskId: id,
       delivered: true,
       externalAccepted: true,
+      claimedDone: true,
       usedReview: true,
       steps: [step(`p-${id}`, 'frontier', 50000, 'planner'), step(`e-${id}`, 'cheap', 100000)],
     })),

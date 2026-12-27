@@ -9,8 +9,10 @@ import {
   foldOverflowSteps,
   foldStepIntoBuckets,
   ledgerNum as num,
+  legacyStepDedupKey,
   mergeBucketsInto,
   pruneTelemetrySessions,
+  signaturesMatch,
   stepDedupKey,
   stepPayloadSignature,
 } from './telemetry-ledger.js'
@@ -737,10 +739,14 @@ export class TelemetryStore {
       const entry = item?.entry
       if (!isValidSessionId(sid) || !entry || typeof entry !== 'object') continue
       const key = this._stepDedupKey(sid, entry)
+      const legacyKey = legacyStepDedupKey(sid, entry)
       const sig = stepPayloadSignature(entry)
-      if (existingKeys.has(key)) {
-        if (existingSigs.has(key) && existingSigs.get(key) !== sig) {
-          this.walConflicts.push({ sid, key })
+      const matchedKey = existingKeys.has(key)
+        ? key
+        : (legacyKey !== key && existingKeys.has(legacyKey) ? legacyKey : null)
+      if (matchedKey !== null) {
+        if (existingSigs.has(matchedKey) && !signaturesMatch(existingSigs.get(matchedKey), sig, entry)) {
+          this.walConflicts.push({ sid, key: matchedKey })
           const hasArch = Boolean(this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid))
           if (hasArch) {
             this.data.archivedLedgers[sid].cumulativeIncomplete = true
@@ -796,7 +802,26 @@ export class TelemetryStore {
     const isAttempt = event.type === 'assistant/attempt'
     if (event.type !== 'assistant/message' && !isAttempt) return null
     const usage = extractEventUsage(event)
-    if (!usage) return null
+    if (!usage) {
+      // Observed model event without usage and without independent unsent proof:
+      // mark session incomplete so exact budget reads fail closed instead of dropping silently.
+      if (event.unsent !== true && event.data?.unsent !== true) {
+        const hadActive = Object.hasOwn(this.data.sessions, sessionId)
+        const arch = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
+          ? this.data.archivedLedgers[sessionId]
+          : null
+        if (hadActive) {
+          this.data.sessions[sessionId].cumulativeIncomplete = true
+        } else if (arch) {
+          arch.cumulativeIncomplete = true
+        } else {
+          this.data.sessions[sessionId] = { updatedAt: Date.now(), steps: [], cumulativeIncomplete: true }
+        }
+        this._summaryCache.delete(sessionId)
+        this.scheduleSave()
+      }
+      return null
+    }
 
     const turn = num(event.data?.turn) || 1
     const step = num(event.data?.step) || 1
@@ -845,27 +870,29 @@ export class TelemetryStore {
       rec.workerKind = meta.workerKind
     }
     const entryKey = this._stepDedupKey(sessionId, entry)
+    const legacyKey = legacyStepDedupKey(sessionId, entry)
     const entrySig = stepPayloadSignature(entry)
     if (entry.eventId || entry.seq !== undefined) {
+      const lookupSig = (container, k) => (container?.foldedWalSignatures && Object.hasOwn(container.foldedWalSignatures, k)
+        ? container.foldedWalSignatures[k]
+        : null)
+      const lookupKey = (container, k) => Boolean(Array.isArray(container?.foldedWalKeys) && container.foldedWalKeys.includes(k))
       const existingMatch = rec.steps.find((st) => this._stepDedupKey(sessionId, st) === entryKey)
       const arch = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
         ? this.data.archivedLedgers[sessionId]
         : null
-      const hasKnownSig = existingMatch
-        || Boolean(rec.foldedWalSignatures && Object.hasOwn(rec.foldedWalSignatures, entryKey))
-        || Boolean(arch?.foldedWalSignatures && Object.hasOwn(arch.foldedWalSignatures, entryKey))
-      const hasKnownKey = hasKnownSig
-        || Boolean(Array.isArray(rec.foldedWalKeys) && rec.foldedWalKeys.includes(entryKey))
-        || Boolean(Array.isArray(arch?.foldedWalKeys) && arch.foldedWalKeys.includes(entryKey))
+      const matchSig = existingMatch
+        ? stepPayloadSignature(existingMatch)
+        : (lookupSig(rec, entryKey)
+          ?? lookupSig(arch, entryKey)
+          ?? (legacyKey !== entryKey ? (lookupSig(rec, legacyKey) ?? lookupSig(arch, legacyKey)) : null))
+      const hasKnownKey = Boolean(existingMatch)
+        || matchSig !== null
+        || lookupKey(rec, entryKey)
+        || lookupKey(arch, entryKey)
+        || (legacyKey !== entryKey && (lookupKey(rec, legacyKey) || lookupKey(arch, legacyKey)))
       if (hasKnownKey) {
-        const knownSig = existingMatch
-          ? stepPayloadSignature(existingMatch)
-          : (rec.foldedWalSignatures && Object.hasOwn(rec.foldedWalSignatures, entryKey)
-            ? rec.foldedWalSignatures[entryKey]
-            : (arch?.foldedWalSignatures && Object.hasOwn(arch.foldedWalSignatures, entryKey)
-              ? arch.foldedWalSignatures[entryKey]
-              : null))
-        if (knownSig !== null && knownSig !== entrySig) {
+        if (matchSig !== null && !signaturesMatch(matchSig, entrySig, entry)) {
           if (!Array.isArray(this.walConflicts)) this.walConflicts = []
           this.walConflicts.push({ sid: sessionId, key: entryKey })
           rec.cumulativeIncomplete = true
