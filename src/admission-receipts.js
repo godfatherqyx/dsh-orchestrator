@@ -1,0 +1,305 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+const HEX64 = /^[0-9a-f]{64}$/
+
+function cleanStr(v, max = 200) {
+  if (typeof v !== 'string') return null
+  const s = v.trim()
+  return s && s.length <= max ? s : null
+}
+
+function normalizeUsage(u) {
+  if (!u || typeof u !== 'object') return null
+  const n = (v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0)
+  return {
+    inputTokens: n(u.inputTokens ?? u.uncachedInput),
+    cacheReadTokens: n(u.cacheReadTokens ?? u.cacheRead),
+    cacheWriteTokens: n(u.cacheWriteTokens ?? u.cacheWrite),
+    outputTokens: n(u.outputTokens ?? u.output),
+  }
+}
+
+/**
+ * Append-only, out-of-band receipt ledger binding B-side stream admissions
+ * to explicit adapter transport attempts, close coverage manifests, and
+ * committed `(sessionId, seq)` events without mutating frozen host requests.
+ */
+export class AdmissionReceiptLedger {
+  constructor({ storageDir, filePath, logger = null } = {}) {
+    this.filePath = filePath || join(storageDir || process.cwd(), 'admission-receipts.jsonl')
+    this.logger = logger
+    this.admissions = new Map()
+    this.transportAttempts = new Map()
+    this.closures = new Map()
+    this.conflicts = []
+    this.writeFailures = 0
+    this.lastError = null
+  }
+
+  _appendSync(record) {
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true })
+      appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, 'utf8')
+      return { ok: true }
+    } catch (err) {
+      this.writeFailures += 1
+      this.lastError = err instanceof Error ? err.message : String(err)
+      return { ok: false, error: this.lastError }
+    }
+  }
+
+  loadSync() {
+    this.admissions.clear()
+    this.transportAttempts.clear()
+    this.closures.clear()
+    this.conflicts = []
+    if (!existsSync(this.filePath)) return { ok: true, count: 0 }
+    let raw
+    try {
+      raw = readFileSync(this.filePath, 'utf8')
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err)
+      return { ok: false, error: this.lastError }
+    }
+    let count = 0
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      let rec
+      try {
+        rec = JSON.parse(trimmed)
+      } catch {
+        this.conflicts.push({ kind: 'corrupt_line' })
+        continue
+      }
+      count += 1
+      if (rec?.type === 'admission' && HEX64.test(rec.admissionId || '')) {
+        this._ingestAdmission(rec)
+      } else if (rec?.type === 'transport_attempt' && rec.transportAttemptId) {
+        this._ingestAttempt(rec)
+      } else if (rec?.type === 'stream_close' && HEX64.test(rec.admissionId || '')) {
+        this._ingestClose(rec)
+      }
+    }
+    return { ok: true, count }
+  }
+
+  _ingestAdmission(rec) {
+    const prev = this.admissions.get(rec.admissionId)
+    if (prev && (prev.sessionId !== rec.sessionId || prev.used !== rec.used || prev.auditPersisted !== rec.auditPersisted)) {
+      this.conflicts.push({ kind: 'admission_conflict', admissionId: rec.admissionId })
+      prev.conflict = true
+      return prev
+    }
+    const entry = {
+      admissionId: rec.admissionId,
+      callerRequestId: cleanStr(rec.callerRequestId),
+      used: typeof rec.used === 'number' && Number.isSafeInteger(rec.used) ? rec.used : null,
+      remaining: typeof rec.remaining === 'number' && Number.isSafeInteger(rec.remaining) ? rec.remaining : null,
+      blocked: typeof rec.blocked === 'number' && Number.isSafeInteger(rec.blocked) ? rec.blocked : null,
+      sessionId: cleanStr(rec.sessionId),
+      provider: cleanStr(rec.provider),
+      model: cleanStr(rec.model),
+      reasoningEffort: cleanStr(rec.reasoningEffort),
+      purpose: cleanStr(rec.purpose),
+      auditPersisted: rec.auditPersisted === true,
+      ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
+      conflict: false,
+    }
+    this.admissions.set(rec.admissionId, entry)
+    return entry
+  }
+
+  _ingestAttempt(rec) {
+    const tid = rec.transportAttemptId
+    if (this.transportAttempts.has(tid)) {
+      const prev = this.transportAttempts.get(tid)
+      if (prev.admissionId !== rec.admissionId || prev.reservationId !== rec.reservationId) {
+        this.conflicts.push({ kind: 'transport_attempt_conflict', transportAttemptId: tid })
+        prev.conflict = true
+      }
+      return prev
+    }
+    const entry = {
+      admissionId: rec.admissionId,
+      reservationId: rec.reservationId,
+      transportAttemptId: tid,
+      retryOf: cleanStr(rec.retryOf),
+      intent: cleanStr(rec.intent, 64),
+      route: rec.route && typeof rec.route === 'object'
+        ? {
+            provider: cleanStr(rec.route.provider),
+            model: cleanStr(rec.route.model),
+            reasoningEffort: cleanStr(rec.route.reasoningEffort),
+          }
+        : null,
+      usage: normalizeUsage(rec.usage),
+      ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
+      conflict: false,
+    }
+    this.transportAttempts.set(tid, entry)
+    return entry
+  }
+
+  _ingestClose(rec) {
+    const prev = this.closures.get(rec.admissionId)
+    if (prev) {
+      this.conflicts.push({ kind: 'duplicate_stream_close', admissionId: rec.admissionId })
+      prev.conflict = true
+      return prev
+    }
+    const entry = {
+      admissionId: rec.admissionId,
+      reservationId: rec.reservationId,
+      attemptId: cleanStr(rec.attemptId),
+      sessionId: cleanStr(rec.sessionId),
+      seq: Number.isSafeInteger(rec.seq) && rec.seq >= 0 ? rec.seq : null,
+      coveredTransportAttemptIds: Array.isArray(rec.coveredTransportAttemptIds)
+        ? rec.coveredTransportAttemptIds.filter((id) => typeof id === 'string' && id.trim())
+        : [],
+      ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
+      conflict: Boolean(rec.conflict),
+    }
+    this.closures.set(rec.admissionId, entry)
+    return entry
+  }
+
+  recordAdmission(receipt) {
+    if (!receipt || typeof receipt !== 'object' || !HEX64.test(receipt.admissionId || '')) {
+      return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    const record = {
+      type: 'admission',
+      ts: Date.now(),
+      admissionId: receipt.admissionId,
+      ...(receipt.callerRequestId ? { callerRequestId: cleanStr(receipt.callerRequestId) } : {}),
+      used: receipt.used ?? null,
+      remaining: receipt.remaining ?? null,
+      blocked: receipt.blocked ?? null,
+      ...(receipt.sessionId ? { sessionId: cleanStr(receipt.sessionId) } : {}),
+      ...(receipt.provider ? { provider: cleanStr(receipt.provider) } : {}),
+      ...(receipt.model ? { model: cleanStr(receipt.model) } : {}),
+      ...(receipt.reasoningEffort ? { reasoningEffort: cleanStr(receipt.reasoningEffort) } : {}),
+      ...(receipt.purpose ? { purpose: cleanStr(receipt.purpose) } : {}),
+      auditPersisted: receipt.auditPersisted === true,
+    }
+    const saved = this._appendSync(record)
+    const entry = this._ingestAdmission(record)
+    if (!saved.ok) return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: saved.error, entry }
+    return { ok: true, entry }
+  }
+
+  recordTransportAttempt({ admissionId, reservationId, transportAttemptId, retryOf = null, intent = null, route = null, usage = null } = {}) {
+    if (!HEX64.test(admissionId || '')) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    const adm = this.admissions.get(admissionId)
+    if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
+    if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
+    if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
+    const rid = cleanStr(reservationId)
+    const tid = cleanStr(transportAttemptId)
+    if (!rid) return { ok: false, reason: 'MISSING_RESERVATION_ID' }
+    if (!tid) return { ok: false, reason: 'MISSING_TRANSPORT_ATTEMPT_ID' }
+    if (this.transportAttempts.has(tid)) {
+      this.conflicts.push({ kind: 'duplicate_transport_attempt', transportAttemptId: tid, admissionId })
+      return { ok: false, reason: 'DUPLICATE_TRANSPORT_ATTEMPT' }
+    }
+    if (this.closures.has(admissionId)) {
+      return { ok: false, reason: 'STREAM_ALREADY_CLOSED' }
+    }
+    const record = {
+      type: 'transport_attempt',
+      ts: Date.now(),
+      admissionId,
+      reservationId: rid,
+      transportAttemptId: tid,
+      ...(cleanStr(retryOf) ? { retryOf: cleanStr(retryOf) } : {}),
+      ...(cleanStr(intent, 64) ? { intent: cleanStr(intent, 64) } : {}),
+      ...(route && typeof route === 'object' ? {
+        route: {
+          provider: cleanStr(route.provider),
+          model: cleanStr(route.model),
+          reasoningEffort: cleanStr(route.reasoningEffort),
+        },
+      } : {}),
+      ...(normalizeUsage(usage) ? { usage: normalizeUsage(usage) } : {}),
+    }
+    const saved = this._appendSync(record)
+    if (!saved.ok) return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: saved.error }
+    const entry = this._ingestAttempt(record)
+    return { ok: true, entry }
+  }
+
+  closeStream({ admissionId, reservationId, attemptId = null, sessionId = null, seq = null, coveredTransportAttemptIds = [] } = {}) {
+    if (!HEX64.test(admissionId || '')) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    const adm = this.admissions.get(admissionId)
+    if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
+    if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
+    if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
+    if (this.closures.has(admissionId)) return { ok: false, reason: 'ALREADY_CLOSED' }
+    const rid = cleanStr(reservationId)
+    if (!rid) return { ok: false, reason: 'MISSING_RESERVATION_ID' }
+
+    const recorded = [...this.transportAttempts.values()].filter((a) => a.admissionId === admissionId)
+    if (recorded.length === 0) return { ok: false, reason: 'NO_TRANSPORT_ATTEMPTS' }
+    if (recorded.some((a) => a.reservationId !== rid || a.conflict)) {
+      return { ok: false, reason: 'RESERVATION_MISMATCH' }
+    }
+    const covered = Array.isArray(coveredTransportAttemptIds)
+      ? coveredTransportAttemptIds.filter((id) => typeof id === 'string' && id.trim()).map((id) => id.trim())
+      : []
+    const coveredSet = new Set(covered)
+    if (coveredSet.size !== covered.length) return { ok: false, reason: 'DUPLICATE_COVERAGE_ID' }
+    const recordedSet = new Set(recorded.map((a) => a.transportAttemptId))
+    if (coveredSet.size !== recordedSet.size || [...recordedSet].some((id) => !coveredSet.has(id))) {
+      return { ok: false, reason: 'COVERAGE_MISMATCH' }
+    }
+
+    const record = {
+      type: 'stream_close',
+      ts: Date.now(),
+      admissionId,
+      reservationId: rid,
+      ...(cleanStr(attemptId) ? { attemptId: cleanStr(attemptId) } : {}),
+      ...(cleanStr(sessionId) ? { sessionId: cleanStr(sessionId) } : {}),
+      ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}),
+      coveredTransportAttemptIds: [...coveredSet],
+    }
+    const saved = this._appendSync(record)
+    if (!saved.ok) return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: saved.error }
+    const entry = this._ingestClose(record)
+    return { ok: true, entry }
+  }
+
+  getSummary(admissionId = null) {
+    const build = (adm) => {
+      const attempts = [...this.transportAttempts.values()].filter((a) => a.admissionId === adm.admissionId)
+      const closure = this.closures.get(adm.admissionId) || null
+      const complete = Boolean(
+        adm.auditPersisted
+        && !adm.conflict
+        && closure
+        && !closure.conflict
+        && attempts.length > 0
+        && !attempts.some((a) => a.conflict)
+        && closure.coveredTransportAttemptIds.length === attempts.length,
+      )
+      return {
+        admission: adm,
+        attempts,
+        closure,
+        complete,
+      }
+    }
+    if (admissionId) {
+      const adm = this.admissions.get(admissionId)
+      return adm ? build(adm) : null
+    }
+    return {
+      entries: [...this.admissions.values()].map(build),
+      conflicts: this.conflicts.slice(),
+      writeFailures: this.writeFailures,
+      lastError: this.lastError,
+    }
+  }
+}

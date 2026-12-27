@@ -647,7 +647,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       let auditPersisted = false
       try {
         const auditRes = quotaPersistence.onAdmission(receipt)
-        auditPersisted = auditRes === undefined ? true : Boolean(auditRes && auditRes.ok === true)
+        auditPersisted = Boolean(auditRes && auditRes.ok === true)
       } catch {
         auditPersisted = false
       }

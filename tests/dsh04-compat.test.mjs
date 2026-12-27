@@ -185,6 +185,8 @@ test('DSH 0.4: telemetry extracts finish chunk requestId/traceId and flags confl
     })
     assert.equal(conflictEntry.providerRequestId, undefined)
     assert.equal(conflictEntry.providerRequestIdConflict, true)
+    await tel._writeQueue
+    await tel.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

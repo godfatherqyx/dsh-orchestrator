@@ -734,7 +734,7 @@ export class TelemetryStore {
         }
       }
     }
-    const ENRICH_FIELDS = ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId']
+    const ENRICH_FIELDS = ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId', 'admissionId', 'reservationId']
     const extraThresholds = this._extraThresholds()
     const rawLines = rawWal.split('\n')
     const enrichBySeq = new Map()
@@ -770,7 +770,7 @@ export class TelemetryStore {
             merged[field] = cleanVal
           }
         }
-        for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict']) {
+        for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict']) {
           if (item.patch[flag] === true) merged[flag] = true
         }
         enrichBySeq.set(ek, merged)
@@ -816,7 +816,7 @@ export class TelemetryStore {
           }
         }
       }
-      for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict']) {
+      for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict']) {
         if (patch[flag] === true && !target[flag]) {
           target[flag] = true
           touched = true
@@ -996,6 +996,58 @@ export class TelemetryStore {
     this._attemptRouteMeta.set(key, meta)
     this._capMap(this._attemptRouteMeta, 500)
     return meta
+  }
+
+  /**
+   * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
+   * Writes a replayable `enrich` WAL entry so cold reads match snapshots with 0 conflicts.
+   */
+  linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
+    if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
+      return { ok: false, reason: 'INVALID_TARGET' }
+    }
+    if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
+      return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    const rec = this.data.sessions?.[sessionId]
+    const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
+    if (!step) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    const patch = {}
+    if (!step.admissionId) {
+      step.admissionId = admissionId
+      patch.admissionId = admissionId
+    } else if (step.admissionId !== admissionId) {
+      step.admissionIdConflict = true
+      patch.admissionIdConflict = true
+      rec.cumulativeIncomplete = true
+      this.walConflicts.push({ sid: sessionId, key: `admission:${sessionId}:${seq}` })
+    }
+    if (typeof reservationId === 'string' && reservationId.trim()) {
+      const rid = reservationId.trim()
+      if (!step.reservationId) {
+        step.reservationId = rid
+        patch.reservationId = rid
+      } else if (step.reservationId !== rid) {
+        step.reservationIdConflict = true
+        patch.reservationIdConflict = true
+        rec.cumulativeIncomplete = true
+        this.walConflicts.push({ sid: sessionId, key: `reservation:${sessionId}:${seq}` })
+      }
+    }
+    if (Object.keys(patch).length > 0) {
+      this._summaryCache.delete(sessionId)
+      if (!this.newerVersionDetected) {
+        this._enqueueWalAppend(`${JSON.stringify({ type: 'enrich', sid: sessionId, seq, patch })}\n`)
+      }
+      this.scheduleSave()
+    }
+    return {
+      ok: !step.admissionIdConflict && !step.reservationIdConflict,
+      sessionId,
+      seq,
+      admissionId: step.admissionId || null,
+      reservationId: step.reservationId || null,
+    }
   }
 
   /**

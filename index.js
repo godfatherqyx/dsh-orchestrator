@@ -11,6 +11,7 @@ import { TelemetryStore } from './src/telemetry.js'
 import { ObservationStore } from './src/observation-store.js'
 import { ContractStore } from './src/contract-store.js'
 import { HostQuotaStore } from './src/quota-store.js'
+import { AdmissionReceiptLedger } from './src/admission-receipts.js'
 
 // The Gateway rebinds this.ctx on the receiver of each method. Keep the queue
 // and catalog per plugin, but never keep the calling Context on the plugin.
@@ -107,6 +108,7 @@ export default class OrchestratorService extends Service {
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.quotaStore = config.persistHostQuota ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger }) : null
+    this.admissionReceipts = new AdmissionReceiptLedger({ storageDir: config.storageDir, logger: ctx.logger })
     // Background lifecycle hooks are local, never a substitute for Remote identity.
     this._localSessionAccess = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
@@ -148,6 +150,7 @@ export default class OrchestratorService extends Service {
   async [Service.init]() {
     await this.store.load()
     await this.telemetry.load()
+    this.admissionReceipts.loadSync()
     this.store.applyHostConfig(this.config)
     // Cold restart: runtime counters (checkpoint schedule, error streak, pending
     // review) are process-local and lost on restart. A persisted `executing`
@@ -169,6 +172,7 @@ export default class OrchestratorService extends Service {
         ...initialQuota,
         onUpdate: (snapshot) => { this.quotaStore.saveSync(snapshot) },
         onAdmission: (receipt) => this.quotaStore.appendAdmissionAuditSync(receipt),
+        onAdmissionHandoff: (handoff) => this.admissionReceipts.recordAdmission(handoff),
         onSidecarFaultUpdate: (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) },
         verifyPersisted: (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed),
         recoverLock: (opts) => this.quotaStore.recoverLock(opts),
@@ -247,6 +251,27 @@ export default class OrchestratorService extends Service {
 
   async exportReport(format, sessionId) {
     return this.remote.exportReport(this.ctx, format, sessionId)
+  }
+
+  recordAdmissionAttempt(payload) {
+    return this.admissionReceipts.recordTransportAttempt(payload)
+  }
+
+  closeAdmissionStream(payload) {
+    const res = this.admissionReceipts.closeStream(payload)
+    if (res.ok && res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)) {
+      this.telemetry.linkAdmissionToStep({
+        sessionId: res.entry.sessionId,
+        seq: res.entry.seq,
+        admissionId: res.entry.admissionId,
+        reservationId: res.entry.reservationId,
+      })
+    }
+    return res
+  }
+
+  getAdmissionReceipts(admissionId = null) {
+    return this.admissionReceipts.getSummary(admissionId)
   }
 }
 
