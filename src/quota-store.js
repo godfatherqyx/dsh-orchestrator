@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
@@ -590,6 +590,32 @@ export class HostQuotaStore {
       await appendFile(this.auditFilePath, `${JSON.stringify(auditRecord)}\n`, 'utf8')
     } catch { /* audit best-effort */ }
     return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, admissions: preservedAdmissions, audit: auditRecord }
+  }
+
+  /**
+   * Synchronously append a full admission receipt to the append-only audit log
+   * (`host-quota.json.audit.jsonl`), overcoming the 20-entry diagnostic tail window.
+   */
+  appendAdmissionAuditSync(receipt) {
+    if (!receipt || typeof receipt !== 'object') return
+    const record = {
+      ts: Date.now(),
+      action: 'llm_stream_admission',
+      admissionId: receipt.admissionId ?? null,
+      ...(receipt.callerRequestId ? { callerRequestId: receipt.callerRequestId } : {}),
+      used: receipt.used,
+      remaining: receipt.remaining,
+      blocked: receipt.blocked,
+      ...(receipt.sessionId ? { sessionId: receipt.sessionId } : {}),
+      ...(receipt.provider ? { provider: receipt.provider } : {}),
+      ...(receipt.model ? { model: receipt.model } : {}),
+      ...(receipt.reasoningEffort ? { reasoningEffort: receipt.reasoningEffort } : {}),
+      ...(receipt.purpose ? { purpose: receipt.purpose } : {}),
+    }
+    try {
+      mkdirSync(dirname(this.auditFilePath), { recursive: true })
+      appendFileSync(this.auditFilePath, `${JSON.stringify(record)}\n`, 'utf8')
+    } catch { /* audit best-effort; quota ledger itself is already durably committed */ }
   }
 
   async flush() {

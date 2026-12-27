@@ -836,7 +836,7 @@ export class TelemetryStore {
     const requestId = event.requestId ?? event.data?.requestId ?? null
     const retryOfRequestId = event.retryOfRequestId ?? event.data?.retryOfRequestId ?? null
     const attemptIndex = event.attemptIndex ?? event.data?.attemptIndex ?? null
-    const providerRequestId = event.providerRequestId ?? event.data?.providerRequestId ?? null
+    const providerRequestId = event.providerRequestId ?? event.data?.providerRequestId ?? event.data?.failure?.requestId ?? null
     const providerBillingId = event.providerBillingId ?? event.data?.providerBillingId ?? null
     const entry = extractStepUsage({
       turn,

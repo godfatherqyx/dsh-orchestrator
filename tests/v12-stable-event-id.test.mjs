@@ -797,3 +797,78 @@ test('Beta: onAdmission publishes persisted receipt synchronously before next() 
   assert.throws(() => admitFn({ requestId: 'caller-fail' }, () => { timeline.push('next') }), { code: 'ORCHESTRATOR_REQUEST_LIMIT' })
   assert.deepEqual(timeline, [])
 })
+
+test('Beta: appendAdmissionAuditSync logs beyond 20-entry window with GenerateOptions route context and telemetry extracts native failure.requestId', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-audit-'))
+  const qs = new HostQuotaStore({ storageDir })
+  const loaded = await qs.load()
+  let admitFn = null
+  const ctx = {
+    effect: (fn) => fn(),
+    on: (name, cb) => { if (name === 'llm/stream') admitFn = cb; return () => {} },
+    tools: { guard: () => () => {}, include: () => () => {} },
+    systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+  }
+  wireOrchestratorHost({
+    ctx,
+    controller: { isToolAdmitted: () => false },
+    store: {},
+    telemetry: null,
+    quotaPersistence: {
+      ...loaded,
+      onUpdate: (state) => qs.saveSync(state),
+      onAdmission: (receipt) => qs.appendAdmissionAuditSync(receipt),
+    },
+    defineTool: (x) => x,
+    maxHostModelAttempts: 30,
+  })
+  for (let i = 1; i <= 25; i += 1) {
+    admitFn({
+      sessionId: 'sess-1',
+      provider: 'fixture',
+      model: 'work',
+      reasoningEffort: 'medium',
+      purpose: 'agent',
+    }, () => 'ok')
+  }
+  const lines = (await readFile(qs.auditFilePath, 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(lines.length, 25)
+  assert.equal(lines[0].action, 'llm_stream_admission')
+  assert.equal(lines[0].used, 1)
+  assert.equal(lines[24].used, 25)
+  assert.equal(lines[24].sessionId, 'sess-1')
+  assert.equal(lines[24].provider, 'fixture')
+  assert.equal(lines[24].model, 'work')
+  assert.equal(lines[24].reasoningEffort, 'medium')
+  assert.equal(lines[24].purpose, 'agent')
+  assert.equal(new Set(lines.map((l) => l.admissionId)).size, 25)
+
+  // Native DSH rc.5 failure.requestId extraction (never fabricated when absent)
+  const tDir = await mkdtemp(join(tmpdir(), 'orch-beta-fail-rid-'))
+  const tel = new TelemetryStore({ storageDir: tDir })
+  await tel.load()
+  const e1 = tel.recordSessionEvent({ id: 'sess-1' }, {
+    type: 'assistant/attempt',
+    seq: 14,
+    data: {
+      turn: 1,
+      step: 1,
+      failure: { requestId: 'prov-req-123' },
+      message: { source: { provider: 'fixture', model: 'work' } },
+      stream: [{ type: 'usage', usage: { inputTokens: 30, outputTokens: 0 } }],
+    },
+  }, 'executor')
+  assert.equal(e1.providerRequestId, 'prov-req-123')
+  const e2 = tel.recordSessionEvent({ id: 'sess-1' }, {
+    type: 'assistant/attempt',
+    seq: 15,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { source: { provider: 'fixture', model: 'work' } },
+      stream: [{ type: 'usage', usage: { inputTokens: 31, outputTokens: 0 } }],
+    },
+  }, 'executor')
+  assert.equal('providerRequestId' in e2, false)
+})

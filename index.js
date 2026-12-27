@@ -167,6 +167,7 @@ export default class OrchestratorService extends Service {
       quotaPersistence = {
         ...initialQuota,
         onUpdate: (snapshot) => { this.quotaStore.saveSync(snapshot) },
+        onAdmission: (receipt) => { this.quotaStore.appendAdmissionAuditSync(receipt) },
         onSidecarFaultUpdate: (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) },
         verifyPersisted: (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed),
         recoverLock: (opts) => this.quotaStore.recoverLock(opts),

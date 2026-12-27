@@ -626,6 +626,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       throw limitError()
     }
     if (typeof quotaPersistence?.onAdmission === 'function') {
+      const optStr = (v) => (typeof v === 'string' && v.trim() && v.trim().length <= 128 ? v.trim() : null)
+      const sessionId = optStr(options?.sessionId)
+      const provider = optStr(options?.provider)
+      const model = optStr(options?.model)
+      const reasoningEffort = optStr(options?.reasoningEffort)
+      const purpose = optStr(options?.purpose)
       try {
         quotaPersistence.onAdmission(Object.freeze({
           admissionId,
@@ -633,6 +639,11 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           used,
           remaining: nextRemaining,
           blocked,
+          ...(sessionId ? { sessionId } : {}),
+          ...(provider ? { provider } : {}),
+          ...(model ? { model } : {}),
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(purpose ? { purpose } : {}),
         }))
       } catch {
         // Admission receipt observer must never corrupt quota state or block an already persisted slot.
