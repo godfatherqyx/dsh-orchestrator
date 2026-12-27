@@ -2,6 +2,7 @@
  * Host lifecycle & tool wiring for OrchestratorService, extracted so both index.js
  * and FakeCordisHost contract tests execute the exact same hook/event/tool logic.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { handleOrchestratorCommand } from './commands.js'
 import { isArtifactPathRequested, IsolationRootError, scanFilesystemArtifactDigests } from './artifact-isolation.js'
@@ -543,6 +544,20 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   }
   let recoverDepth = 0
   let recoverQueue = Promise.resolve()
+  const admissionAls = new AsyncLocalStorage()
+  function wrapAsyncIterable(result, scopedReceipt) {
+    if (!result || typeof result[Symbol.asyncIterator] !== 'function') return result
+    return {
+      [Symbol.asyncIterator]() {
+        const inner = admissionAls.run(scopedReceipt, () => result[Symbol.asyncIterator]())
+        return {
+          next: (v) => admissionAls.run(scopedReceipt, () => inner.next(v)),
+          ...(typeof inner.return === 'function' ? { return: (v) => admissionAls.run(scopedReceipt, () => inner.return(v)) } : {}),
+          ...(typeof inner.throw === 'function' ? { throw: (e) => admissionAls.run(scopedReceipt, () => inner.throw(e)) } : {}),
+        }
+      },
+    }
+  }
   function admit(options, next) {
     if (recoverDepth > 0) {
       blocked++
@@ -651,13 +666,18 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       } catch {
         auditPersisted = false
       }
+      const scopedReceipt = Object.freeze({ ...receipt, auditPersisted })
       if (typeof quotaPersistence?.onAdmissionHandoff === 'function') {
         try {
-          quotaPersistence.onAdmissionHandoff(Object.freeze({ ...receipt, auditPersisted }))
+          quotaPersistence.onAdmissionHandoff(scopedReceipt)
         } catch {
           // Handoff observer must never corrupt quota state or block an already persisted slot.
         }
       }
+      return admissionAls.run(scopedReceipt, () => {
+        const out = next()
+        return wrapAsyncIterable(out, scopedReceipt)
+      })
     }
     return next()
   }
@@ -678,6 +698,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     },
     readHostLlmStreamEvents() {
       if (live) return events.map(event => ({ ...event }))
+    },
+    getCurrentAdmissionReceipt() {
+      return admissionAls.getStore() || null
     },
     readHostAdmissions() {
       if (live) return admissions.map(adm => ({ ...adm }))

@@ -259,15 +259,24 @@ export default class OrchestratorService extends Service {
 
   closeAdmissionStream(payload) {
     const res = this.admissionReceipts.closeStream(payload)
-    if (res.ok && res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)) {
-      this.telemetry.linkAdmissionToStep({
+    if (!res.ok) return res
+    if (res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)) {
+      const linkRes = this.telemetry.linkAdmissionToStep({
         sessionId: res.entry.sessionId,
         seq: res.entry.seq,
         admissionId: res.entry.admissionId,
         reservationId: res.entry.reservationId,
       })
+      if (!linkRes?.ok) {
+        return { ...res, ok: false, telemetryLinked: false, linkError: linkRes?.reason || 'TELEMETRY_LINK_FAILED' }
+      }
+      return { ...res, telemetryLinked: true }
     }
     return res
+  }
+
+  getCurrentAdmissionReceipt() {
+    return this.#hostStreams?.getCurrentAdmissionReceipt?.() || null
   }
 
   getAdmissionReceipts(admissionId = null) {

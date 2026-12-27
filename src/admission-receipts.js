@@ -275,6 +275,16 @@ export class AdmissionReceiptLedger {
     const build = (adm) => {
       const attempts = [...this.transportAttempts.values()].filter((a) => a.admissionId === adm.admissionId)
       const closure = this.closures.get(adm.admissionId) || null
+      const recordedSet = new Set(attempts.map((a) => a.transportAttemptId))
+      const coveredList = closure ? closure.coveredTransportAttemptIds : []
+      const coveredSet = new Set(coveredList)
+      const exactSetMatch = Boolean(
+        closure
+        && coveredSet.size === coveredList.length
+        && coveredSet.size === recordedSet.size
+        && [...recordedSet].every((id) => coveredSet.has(id))
+        && attempts.every((a) => a.reservationId === closure.reservationId),
+      )
       const complete = Boolean(
         adm.auditPersisted
         && !adm.conflict
@@ -282,7 +292,7 @@ export class AdmissionReceiptLedger {
         && !closure.conflict
         && attempts.length > 0
         && !attempts.some((a) => a.conflict)
-        && closure.coveredTransportAttemptIds.length === attempts.length,
+        && exactSetMatch,
       )
       return {
         admission: adm,

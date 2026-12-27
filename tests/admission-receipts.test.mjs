@@ -122,7 +122,7 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
   }
 })
 
-test('host-wiring: undefined onAdmission return does NOT mark auditPersisted=true', async () => {
+test('host-wiring: undefined onAdmission return does NOT mark auditPersisted=true and getCurrentAdmissionReceipt propagates across lazy async iterator', async () => {
   const listeners = new Map()
   const handoffs = []
   const ctx = {
@@ -142,7 +142,7 @@ test('host-wiring: undefined onAdmission return does NOT mark auditPersisted=tru
     resolveParentSessionId: () => null, isSubagentSession: () => false,
     checkGuard: () => ({ allow: true }), runtime: new Map(),
   }
-  wireOrchestratorHost({
+  const wired = wireOrchestratorHost({
     ctx,
     defineTool: (d) => d,
     maxHostModelAttempts: 2,
@@ -158,7 +158,23 @@ test('host-wiring: undefined onAdmission return does NOT mark auditPersisted=tru
     canAccessSession: () => true,
   })
   const admit = listeners.get('llm/stream')
-  await admit({ sessionId: 's1', provider: 'p', model: 'm' }, () => 'next-ok')
+  assert.equal(wired.getCurrentAdmissionReceipt(), null)
+  const seenInside = []
+  const stream = admit({ sessionId: 's1', provider: 'p', model: 'm' }, () => ({
+    async *[Symbol.asyncIterator]() {
+      seenInside.push(wired.getCurrentAdmissionReceipt())
+      await new Promise((r) => setTimeout(r, 5))
+      seenInside.push(wired.getCurrentAdmissionReceipt())
+      yield { type: 'text', text: 'ok' }
+    },
+  }))
+  const chunks = []
+  for await (const ch of stream) chunks.push(ch)
+  assert.equal(chunks.length, 1)
   assert.equal(handoffs.length, 1)
   assert.equal(handoffs[0].auditPersisted, false)
+  assert.equal(seenInside.length, 2)
+  assert.equal(seenInside[0].admissionId, handoffs[0].admissionId)
+  assert.equal(seenInside[1].admissionId, handoffs[0].admissionId)
+  assert.equal(wired.getCurrentAdmissionReceipt(), null)
 })
