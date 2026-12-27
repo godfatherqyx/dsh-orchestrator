@@ -16,14 +16,23 @@ function extractExplicitGlobalEventId(step) {
 
 function stepDedupKey(sessionId, step, idx) {
   const globalId = extractExplicitGlobalEventId(step)
-  if (globalId !== null) return `gid:${globalId}`
+  if (globalId !== null) return JSON.stringify(['gid', globalId])
   if (typeof step?.seq === 'number' && Number.isSafeInteger(step.seq) && step.seq >= 0) {
-    return `${sessionId}|seq:${step.seq}`
+    return JSON.stringify(['seq', String(sessionId), step.seq])
   }
   if (step?.ts != null && step?.turn != null && step?.step != null) {
-    return `${sessionId}|${step.ts}|${step.turn}|${step.step}|${step.provider || ''}|${step.model || ''}|${step.isAttempt ? 1 : 0}`
+    return JSON.stringify([
+      'fb',
+      String(sessionId),
+      step.ts,
+      step.turn,
+      step.step,
+      step.provider || '',
+      step.model || '',
+      step.isAttempt ? 1 : 0,
+    ])
   }
-  return `${sessionId}|idx:${idx}`
+  return JSON.stringify(['idx', String(sessionId), idx])
 }
 
 function stepContentSignature(step, fallbackOwner = null) {
@@ -309,8 +318,9 @@ export function evaluateTaskCohort({
 
   const preassignedCount = taskIds.length
   const hasUnpricedSteps = unpricedModels.size > 0 || missingUsageCount > 0
+  const hasExactSpend = !hasUnpricedSteps && eventConflictCount === 0
   const deliveryRate = preassignedCount > 0 ? deliveredAcceptedCount / preassignedCount : null
-  const withinBudget = budgetCapUsd == null || (!hasUnpricedSteps && totalKnownUsd <= budgetCapUsd + 1e-12)
+  const withinBudget = budgetCapUsd == null || (hasExactSpend && totalKnownUsd <= budgetCapUsd + 1e-12)
 
   return {
     strategy,
@@ -337,8 +347,8 @@ export function evaluateTaskCohort({
     judgeVersion,
     pricingVersion,
     knownSpendFloorUsd: totalKnownUsd,
-    totalSpendUsd: hasUnpricedSteps ? null : totalKnownUsd,
-    costPerVerifiedDelivery: (!hasUnpricedSteps && deliveredAcceptedCount > 0)
+    totalSpendUsd: hasExactSpend ? totalKnownUsd : null,
+    costPerVerifiedDelivery: (hasExactSpend && deliveredAcceptedCount > 0)
       ? totalKnownUsd / deliveredAcceptedCount
       : null,
     hasUnpricedSteps,

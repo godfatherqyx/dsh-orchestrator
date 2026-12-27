@@ -22,35 +22,38 @@ function sanitizeEvents(events) {
     })
 }
 
+const ADMISSION_HEX_RE = /^[0-9a-f]{64}$/
+
 /**
  * Sanitize the trailing 20-entry admission tail window (`host-quota.json.admissions`).
  * This is a bounded tail window for inspection, NOT a full persistent billing ledger.
- * `admissionId` is always freshly generated per admission; `callerRequestId` is an
- * optional, repeatable correlation ID supplied by the caller.
+ * `admissionId` must be a unique 64-char lowercase hex string; duplicates and malformed
+ * entries are dropped. `callerRequestId` is an optional, repeatable correlation ID.
  */
 function sanitizeAdmissions(admissions) {
   if (!Array.isArray(admissions)) return []
-  return admissions
-    .filter((a) => a && typeof a === 'object'
-      && ((typeof a.admissionId === 'string' && a.admissionId.trim() && a.admissionId.trim().length <= 128)
-        || (typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128))
-      && Number.isSafeInteger(a.used) && a.used >= 0
-      && Number.isSafeInteger(a.blocked) && a.blocked >= 0)
-    .slice(-20)
-    .map((a) => {
-      const aid = typeof a.admissionId === 'string' && a.admissionId.trim() ? a.admissionId.trim() : null
-      const cid = typeof a.callerRequestId === 'string' && a.callerRequestId.trim() && a.callerRequestId.trim().length <= 128
-        ? a.callerRequestId.trim()
-        : null
-      const legacyRid = !aid && typeof a.requestId === 'string' && a.requestId.trim() ? a.requestId.trim() : null
-      return {
-        ...(aid ? { admissionId: aid } : { requestId: legacyRid }),
-        ...(cid ? { callerRequestId: cid } : {}),
-        used: a.used,
-        ...(Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? { remaining: a.remaining } : {}),
-        blocked: a.blocked,
-      }
+  const seen = new Set()
+  const out = []
+  for (const a of admissions) {
+    if (!a || typeof a !== 'object') continue
+    if (!Number.isSafeInteger(a.used) || a.used < 0 || !Number.isSafeInteger(a.blocked) || a.blocked < 0) continue
+    const aid = typeof a.admissionId === 'string' && ADMISSION_HEX_RE.test(a.admissionId.trim())
+      ? a.admissionId.trim()
+      : null
+    if (!aid || seen.has(aid)) continue
+    seen.add(aid)
+    const cid = typeof a.callerRequestId === 'string' && a.callerRequestId.trim() && a.callerRequestId.trim().length <= 128
+      ? a.callerRequestId.trim()
+      : null
+    out.push({
+      admissionId: aid,
+      ...(cid ? { callerRequestId: cid } : {}),
+      used: a.used,
+      ...(Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? { remaining: a.remaining } : {}),
+      blocked: a.blocked,
     })
+  }
+  return out.slice(-20)
 }
 
 /**
@@ -451,7 +454,7 @@ export class HostQuotaStore {
    * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
    * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
    */
-  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, floorUsed = 0, limit = null } = {}) {
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], floorUsed = 0, limit = null } = {}) {
     const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
     if (cleanReason.length < 3) {
       return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
@@ -459,6 +462,7 @@ export class HostQuotaStore {
     let diskRaw = null
     let diskUsed = 0
     let diskBlocked = 0
+    let diskAdmissions = []
     let needsBackup = false
     try {
       diskRaw = await readFile(this.filePath, 'utf8')
@@ -471,6 +475,7 @@ export class HostQuotaStore {
           } else {
             diskUsed = Number.isSafeInteger(parsed.used) && parsed.used >= 0 ? parsed.used : this._extractUsedFloor(diskRaw)
             diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
+            diskAdmissions = sanitizeAdmissions(parsed.admissions)
           }
           if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION || (parsed.corruptLocked !== true && (!Number.isSafeInteger(parsed.used) || !Array.isArray(parsed.events)))) {
             needsBackup = true
@@ -545,11 +550,16 @@ export class HostQuotaStore {
     const prevCorrupt = this.corrupt
     const prevWriteFault = this.writeFault
     const prevReadFault = this.readFault
+    const preservedAdmissions = sanitizeAdmissions([
+      ...diskAdmissions,
+      ...(Array.isArray(inMemoryAdmissions) ? inMemoryAdmissions : []),
+    ])
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
       used: preservedUsed,
       blocked: preservedBlocked,
       events: synthEvents,
+      ...(preservedAdmissions.length > 0 ? { admissions: preservedAdmissions } : {}),
       updatedAt: Date.now(),
     }, null, 2)
     await this._atomicWrite(payload)
@@ -577,7 +587,7 @@ export class HostQuotaStore {
       await mkdir(dirname(this.auditFilePath), { recursive: true })
       await appendFile(this.auditFilePath, `${JSON.stringify(auditRecord)}\n`, 'utf8')
     } catch { /* audit best-effort */ }
-    return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, audit: auditRecord }
+    return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, admissions: preservedAdmissions, audit: auditRecord }
   }
 
   async flush() {

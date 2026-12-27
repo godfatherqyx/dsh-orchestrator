@@ -624,3 +624,96 @@ test('Beta: effective step session scopes local seq and cohort rejects cross-tas
   assert.equal(cmpClean.winner, null)
   assert.equal(cmpClean.reason, 'tie')
 })
+
+test('Beta: tuple dedup keys eliminate cross-namespace collision and conflict withholds totalSpendUsd', () => {
+  const price = { 'fixture/low': { input: 1, cacheRead: 0, cacheWrite: 0, output: 0 } }
+  // 1. sessionId="gid:worker" + seq=7 MUST NOT collide with eventId="worker|seq:7"
+  const noCollision = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{
+      taskId: 't',
+      started: true,
+      delivered: true,
+      externalAccepted: true,
+      claimedDone: true,
+      steps: [
+        { ...mkEntry({ seq: 7, uncachedInput: 30 }), sessionId: 'gid:worker' },
+        { ...mkEntry({ eventId: 'worker|seq:7', uncachedInput: 31 }), sessionId: 'other' },
+      ],
+    }],
+  })
+  assert.equal(noCollision.eventConflictCount, 0)
+  assert.equal(noCollision.totalStepCount, 2)
+  assert.equal(Math.round(noCollision.totalSpendUsd * 1e6), 61)
+
+  // 2. Disputed 30/31 payload conflict returns totalSpendUsd=null regardless of order
+  const a = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{ taskId: 't', sessionId: 's', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'disp', uncachedInput: 30 }), mkEntry({ eventId: 'disp', uncachedInput: 31 })] }],
+  })
+  const b = evaluateTaskCohort({
+    strategy: 'B',
+    preassignedTasks: ['t'],
+    pricingOverrides: price,
+    runs: [{ taskId: 't', sessionId: 's', started: true, delivered: true, externalAccepted: true, claimedDone: true, steps: [mkEntry({ eventId: 'disp', uncachedInput: 31 }), mkEntry({ eventId: 'disp', uncachedInput: 30 })] }],
+  })
+  assert.equal(a.eventConflictCount, 1)
+  assert.equal(b.eventConflictCount, 1)
+  assert.equal(a.totalSpendUsd, null)
+  assert.equal(b.totalSpendUsd, null)
+  assert.equal(a.costPerVerifiedDelivery, null)
+  assert.equal(b.costPerVerifiedDelivery, null)
+})
+
+test('Beta: sanitizeAdmissions drops malformed/duplicate admissionIds and recoverLock preserves tail window', async () => {
+  const storageDir = await mkdtemp(join(tmpdir(), 'orch-beta-adm-sanitize-'))
+  const goodA = 'a'.repeat(64)
+  const goodB = 'b'.repeat(64)
+  await writeFile(
+    join(storageDir, 'host-quota.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      used: 2,
+      blocked: 0,
+      events: [
+        { code: 'ADMITTED', used: 1, remaining: 4, blocked: 0 },
+        { code: 'ADMITTED', used: 2, remaining: 3, blocked: 0 },
+      ],
+      admissions: [
+        { admissionId: 'not-hex', used: 1, remaining: 4, blocked: 0 },
+        { admissionId: goodA, used: 1, remaining: 4, blocked: 0 },
+        { admissionId: goodA, used: 2, remaining: 3, blocked: 0 },
+        { requestId: 'x'.repeat(200), used: 2, remaining: 3, blocked: 0 },
+        { admissionId: goodB, callerRequestId: 'caller-1', used: 2, remaining: 3, blocked: 0 },
+      ],
+      writeFault: true,
+      writeFaultReason: 'EIO',
+    }),
+    'utf8',
+  )
+  const qs = new HostQuotaStore({ storageDir })
+  const loaded = await qs.load()
+  assert.equal(loaded.admissions.length, 2)
+  assert.equal(loaded.admissions[0].admissionId, goodA)
+  assert.equal(loaded.admissions[1].admissionId, goodB)
+
+  const rec = await qs.recoverLock({
+    reason: 'offline recovery test',
+    inMemoryUsed: loaded.used,
+    inMemoryBlocked: loaded.blocked,
+    inMemoryAdmissions: loaded.admissions,
+    limit: 5,
+  })
+  assert.equal(rec.ok, true)
+  assert.equal(rec.admissions.length, 2)
+
+  const qs2 = new HostQuotaStore({ storageDir })
+  const loaded2 = await qs2.load()
+  assert.equal(loaded2.admissions.length, 2)
+  assert.equal(loaded2.admissions[0].admissionId, goodA)
+  assert.equal(loaded2.admissions[1].admissionId, goodB)
+})

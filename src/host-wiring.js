@@ -479,28 +479,32 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           return { code: e.code, used: e.used, remaining: evRem, blocked: e.blocked }
         })
     : []
-  const admissions = enabled && quotaPersistence && Array.isArray(quotaPersistence.admissions)
-    ? quotaPersistence.admissions
-        .filter((a) => a && typeof a === 'object'
-          && ((typeof a.admissionId === 'string' && a.admissionId.trim() && a.admissionId.trim().length <= 128)
-            || (typeof a.requestId === 'string' && a.requestId.trim() && a.requestId.trim().length <= 128))
-          && Number.isSafeInteger(a.used) && a.used >= 0 && Number.isSafeInteger(a.blocked) && a.blocked >= 0)
-        .slice(-20)
-        .map((a) => {
-          const aid = typeof a.admissionId === 'string' && a.admissionId.trim() ? a.admissionId.trim() : null
-          const cid = typeof a.callerRequestId === 'string' && a.callerRequestId.trim() && a.callerRequestId.trim().length <= 128
-            ? a.callerRequestId.trim()
-            : null
-          const legacyRid = !aid && typeof a.requestId === 'string' && a.requestId.trim() ? a.requestId.trim() : null
-          return {
-            ...(aid ? { admissionId: aid } : { requestId: legacyRid }),
-            ...(cid ? { callerRequestId: cid } : {}),
-            used: a.used,
-            remaining: Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? a.remaining : Math.max(0, limit - a.used),
-            blocked: a.blocked,
-          }
-        })
-    : []
+  const ADMISSION_HEX_RE = /^[0-9a-f]{64}$/
+  const admissions = (() => {
+    if (!enabled || !quotaPersistence || !Array.isArray(quotaPersistence.admissions)) return []
+    const seen = new Set()
+    const out = []
+    for (const a of quotaPersistence.admissions) {
+      if (!a || typeof a !== 'object') continue
+      if (!Number.isSafeInteger(a.used) || a.used < 0 || !Number.isSafeInteger(a.blocked) || a.blocked < 0) continue
+      const aid = typeof a.admissionId === 'string' && ADMISSION_HEX_RE.test(a.admissionId.trim())
+        ? a.admissionId.trim()
+        : null
+      if (!aid || seen.has(aid)) continue
+      seen.add(aid)
+      const cid = typeof a.callerRequestId === 'string' && a.callerRequestId.trim() && a.callerRequestId.trim().length <= 128
+        ? a.callerRequestId.trim()
+        : null
+      out.push({
+        admissionId: aid,
+        ...(cid ? { callerRequestId: cid } : {}),
+        used: a.used,
+        remaining: Number.isSafeInteger(a.remaining) && a.remaining >= 0 ? a.remaining : Math.max(0, limit - a.used),
+        blocked: a.blocked,
+      })
+    }
+    return out.slice(-20)
+  })()
   function record(code, evRemaining = currentRemaining()) {
     if (events.length === 20) events.shift()
     events.push({ code, used, remaining: code === 'LIMIT_REJECTED' ? 0 : evRemaining, blocked })
@@ -659,6 +663,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
             reason,
             inMemoryUsed: startUsed,
             inMemoryBlocked: startBlocked,
+            inMemoryAdmissions: admissions.map((a) => ({ ...a })),
             floorUsed,
             limit,
           })
@@ -675,6 +680,10 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         if (Array.isArray(res.events)) {
           events.length = 0
           for (const ev of res.events) events.push({ ...ev })
+        }
+        if (Array.isArray(res.admissions)) {
+          admissions.length = 0
+          for (const adm of res.admissions) admissions.push({ ...adm })
         }
         for (let i = 1; i <= deltaBlocked; i += 1) {
           if (events.length === 20) events.shift()
