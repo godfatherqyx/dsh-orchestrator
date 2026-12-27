@@ -71,6 +71,7 @@ import {
   parseShellFailureFromToolResult,
 } from './workers.js'
 import {
+  inspectDescendantsAsync,
   requestStopAllWorkers,
   requestStopWorker,
   runColdRestartReconcile,
@@ -95,7 +96,7 @@ const KEEP_PLANNING_LABEL = 'Keep planning'
  * tool admission/guards, model switching, Isolated Worker dispatch, and durable session state.
  */
 export class OrchestratorController {
-  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, getSessionUsd = null, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps, contractLongCheckPauseMaxMs = 600000 }) {
+  constructor({ store, llm, observations = null, contracts = null, getUserQuestions, getCompaction, getSubagents, getWorkingDirectory, getSessionUsd = null, logger, planNudgeAfterSteps = 5, maxPlanNudgesPerPhase = GOVERNANCE_DEFAULTS.maxPlanNudgesPerPhase, executorNudgeAfterSteps = 30, maxFinalReviewRounds = 2, smartUnverifiedWriteThreshold = 3, directRepeatFailThreshold = 3, compactTimeoutMs = 60000, autoIsolatedContextTokens = GOVERNANCE_DEFAULTS.autoIsolatedContextTokens, inlineMaxStepsBeforeReview = GOVERNANCE_DEFAULTS.inlineMaxStepsBeforeReview, workerMaxSteps = GOVERNANCE_DEFAULTS.workerMaxSteps, workerNudgeSteps = GOVERNANCE_DEFAULTS.workerNudgeSteps, workerWrapSteps = GOVERNANCE_DEFAULTS.workerWrapSteps, maxWorkerResumes = GOVERNANCE_DEFAULTS.maxWorkerResumes, plannerSelfMaxFiles = GOVERNANCE_DEFAULTS.plannerSelfMaxFiles, plannerSelfMaxSteps = GOVERNANCE_DEFAULTS.plannerSelfMaxSteps, contractLongCheckPauseMaxMs = 600000 }) {
     this.store = store
     this.llm = llm
     this.observations = observations || null
@@ -103,6 +104,7 @@ export class OrchestratorController {
     this.getUserQuestions = getUserQuestions || (() => undefined)
     this.getCompaction = getCompaction || (() => undefined)
     this.getSubagents = getSubagents || (() => undefined)
+    this.getWorkingDirectory = getWorkingDirectory || (() => undefined)
     this.getSessionUsd = typeof getSessionUsd === 'function' ? getSessionUsd : null
     this.logger = logger || console
     this.planNudgeAfterSteps = planNudgeAfterSteps
@@ -125,6 +127,7 @@ export class OrchestratorController {
     this._agents = new Map()
     this.workers = new IsolatedWorkerRegistry()
     this._workerNoticeControllers = new Map()
+    this._activeUnmanagedRuns = new Map()
     this._plannerSelfEpoch = new WeakMap()
     this._verifyHintCache = new Map()
     this.artifactIsolation = new ArtifactIsolationManager()
@@ -253,9 +256,27 @@ export class OrchestratorController {
 
   _captureWorkspaceRoot(sessionId, sessionOrAgent) {
     if (!sessionId || !sessionOrAgent) return ''
+    const rt = this._runtimeFor(sessionId)
+    const wd = typeof this.getWorkingDirectory === 'function' ? this.getWorkingDirectory() : null
+    const sessionObj = sessionOrAgent?.session || sessionOrAgent
+    if (wd && sessionObj) {
+      try {
+        if (typeof wd.host === 'function' && wd.host(sessionObj) !== undefined) {
+          rt.workspaceIsRemote = true
+          return rt.workspaceRoot || ''
+        }
+        rt.workspaceIsRemote = false
+        if (typeof wd.get === 'function') {
+          const liveCwd = wd.get(sessionObj)
+          if (typeof liveCwd === 'string' && liveCwd.trim()) {
+            rt.workspaceRoot = liveCwd.trim()
+            return rt.workspaceRoot
+          }
+        }
+      } catch { /* fall back to header cwd */ }
+    }
     const cwd = sessionOrAgent?.session?.header?.cwd || sessionOrAgent?.header?.cwd || sessionOrAgent?.cwd
     if (typeof cwd === 'string' && cwd.trim()) {
-      const rt = this._runtimeFor(sessionId)
       rt.workspaceRoot = cwd.trim()
       return rt.workspaceRoot
     }
@@ -447,6 +468,8 @@ export class OrchestratorController {
 
   _hasUnmanagedRunningSubagent(sessionId, rt) {
     if (rt?.spawnedSubagentInExec === true) return true
+    const tracked = this._activeUnmanagedRuns.get(sessionId)
+    if (tracked && tracked.size > 0) return true
     const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
     if (subagents && typeof subagents.list === 'function') {
       try {
@@ -456,13 +479,18 @@ export class OrchestratorController {
           if (parentId !== sessionId) continue
           const sid = s.id || s.childId
           if (sid && this.workers.isManagedWorker(sid)) continue
-          if (['running', 'active', 'busy'].includes(String(s.status || '').toLowerCase())) {
+          if (['running', 'active', 'busy'].includes(String(s.status || s.activity || '').toLowerCase())) {
             return true
           }
         }
       } catch { /* ignore */ }
     }
     return false
+  }
+
+  async inspectWorkerDescendants(sessionId, { signal } = {}) {
+    const subagents = typeof this.getSubagents === 'function' ? this.getSubagents() : null
+    return inspectDescendantsAsync(subagents, sessionId, { signal })
   }
 
   _abortWorkerNotices(workerId) {
@@ -639,14 +667,46 @@ export class OrchestratorController {
     return settled
   }
 
+  onSubagentStart(info) {
+    const childId = info?.childId || info?.sessionId || info?.id
+    const parentId = info?.parentSessionId || info?.parentId || (childId ? this.workers.getParentSessionId(childId) : null)
+    const runId = typeof info?.runId === 'string' && info.runId.trim() ? info.runId.trim() : null
+    if (!childId || !parentId) return
+    const bound = this.workers.recordRunStart({
+      parentSessionId: parentId,
+      id: childId,
+      runId,
+      provider: info?.provider || null,
+      local: info?.local,
+    })
+    if (!bound && !this.workers.isManagedWorker(childId)) {
+      let set = this._activeUnmanagedRuns.get(parentId)
+      if (!set) {
+        set = new Set()
+        this._activeUnmanagedRuns.set(parentId, set)
+      }
+      set.add(runId || childId)
+    }
+  }
+
   onSubagentEnd(info) {
     const childId = info?.childId || info?.sessionId || info?.id
     if (!childId) return
+    const infoParentId = info?.parentSessionId || info?.parentId || null
+    const expectedRunId = typeof info?.runId === 'string' && info.runId.trim() ? info.runId.trim() : null
+    if (infoParentId) {
+      const set = this._activeUnmanagedRuns.get(infoParentId)
+      if (set) {
+        if (expectedRunId) set.delete(expectedRunId)
+        set.delete(childId)
+        if (set.size === 0) this._activeUnmanagedRuns.delete(infoParentId)
+      }
+    }
     const parentId = this.workers.getParentSessionId(childId)
     if (!parentId) return
+    if (infoParentId && infoParentId !== parentId) return
     const stopReason = info?.stopReason ?? info?.reason ?? info?.outcome ?? null
     const error = info?.error ? String(info.error) : null
-    const expectedRunId = typeof info?.runId === 'string' && info.runId ? info.runId : null
     this._settleWorker(parentId, childId, { stopReason, error, expectedRunId })
   }
 

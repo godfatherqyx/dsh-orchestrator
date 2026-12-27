@@ -185,8 +185,19 @@ export function prepareCheckPlan(contract, { userText, workspaceRoot, owner, ses
   })
 }
 
-export function checkPlanDrift(plan, agent, workspaceRoot, workdir) {
+export function checkPlanDrift(plan, agent, workspaceRoot, workdir, workingDirectory = null) {
   try {
+    if (workingDirectory && agent?.session) {
+      if (typeof workingDirectory.host === 'function' && workingDirectory.host(agent.session) !== undefined) {
+        return 'remote_host'
+      }
+      if (typeof workingDirectory.get === 'function') {
+        const liveCwd = workingDirectory.get(agent.session)
+        if (typeof liveCwd === 'string' && liveCwd.trim() && realpathSync(liveCwd) !== plan.cwd) {
+          return 'cwd_changed'
+        }
+      }
+    }
     const cwd = agent?.session?.header?.cwd || agent?.cwd || workspaceRoot
     if (agent?.id !== plan.sessionId || realpathSync(cwd) !== plan.cwd || realpathSync(workspaceRoot) !== plan.cwd ||
         identity(plan.cwd) !== plan.workspaceIdentity || (workdir != null && workdir !== '.' && workdir !== plan.cwd)) return 'cwd_changed'

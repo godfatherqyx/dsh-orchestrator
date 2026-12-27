@@ -218,7 +218,44 @@ export class IsolatedWorkerRegistry {
   constructor() {
     this.byParent = new Map()
     this.childToParent = new Map()
+    this._pendingRunStarts = new Map()
     this._nextInstanceGen = 0
+  }
+
+  _runPairKey(parentSessionId, childId) {
+    return `${parentSessionId}::${childId}`
+  }
+
+  /**
+   * Bind a host `subagent/start` residency runId to `parentSessionId + id`.
+   * Handles `start` arriving before `register()` by caching in `_pendingRunStarts`.
+   */
+  recordRunStart({ parentSessionId, id, runId, provider = null, local = true } = {}) {
+    if (!parentSessionId || !id || typeof runId !== 'string' || !runId.trim()) return null
+    const cleanRunId = runId.trim()
+    const w = this.getWorker(id)
+    if (w && this.getParentSessionId(id) === parentSessionId) {
+      w.boundRunId = cleanRunId
+      w.hostProvider = provider || w.hostProvider || null
+      w.hostLocal = Boolean(local)
+      w.residencyActive = true
+      return w
+    }
+    if (this._pendingRunStarts.size >= 200) {
+      const oldest = this._pendingRunStarts.keys().next().value
+      if (oldest) this._pendingRunStarts.delete(oldest)
+    }
+    const info = { runId: cleanRunId, provider, local: Boolean(local), ts: Date.now() }
+    this._pendingRunStarts.set(this._runPairKey(parentSessionId, id), info)
+    return null
+  }
+
+  consumePendingRunStart(parentSessionId, childId) {
+    if (!parentSessionId || !childId) return null
+    const key = this._runPairKey(parentSessionId, childId)
+    const info = this._pendingRunStarts.get(key) || null
+    if (info) this._pendingRunStarts.delete(key)
+    return info
   }
 
   getParentSessionId(childId) {
@@ -247,6 +284,9 @@ export class IsolatedWorkerRegistry {
     const verifyCmd = typeof record.verifyCommand === 'string' ? trimShellSpaces(record.verifyCommand) : ''
     const verifyCriteria = typeof record.verifyCriteria === 'string' ? record.verifyCriteria.trim() : ''
     const verifyState = createVerifyState(verifyCmd, verifyCriteria)
+    const pendingStart = this.consumePendingRunStart(parentSessionId, record.workerId)
+    const resolvedRunId = pendingStart?.runId
+      || (typeof record.runId === 'string' && record.runId ? record.runId : null)
     const entry = {
       workerId: record.workerId,
       name: record.name || record.workerId,
@@ -280,7 +320,10 @@ export class IsolatedWorkerRegistry {
       wave: 1,
       instanceGen: ++this._nextInstanceGen,
       stopRequestedAt: null,
-      boundRunId: typeof record.runId === 'string' && record.runId ? record.runId : null,
+      boundRunId: resolvedRunId,
+      hostProvider: pendingStart?.provider || null,
+      hostLocal: pendingStart ? Boolean(pendingStart.local) : null,
+      residencyActive: pendingStart ? true : null,
       verifyCommand: verifyState.verifyCommand,
       verifyCriteria: verifyState.verifyCriteria,
       requiredSubcommands: verifyState.requiredSubcommands,

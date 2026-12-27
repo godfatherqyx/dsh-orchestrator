@@ -805,6 +805,30 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
     disposers.push(agent.ctx.on('agent/status', ({ status }) => {
       void controller.onAgentStatus(agent, status)
     }))
+    if (!strict) {
+      disposers.push(agent.ctx.on('agent/request-finish', (payload, next) => {
+        try {
+          telemetry.recordAttemptFinish?.({
+            sessionId: agent.id,
+            attemptId: payload?.attemptId,
+            config: payload?.config,
+            reason: payload?.reason,
+            usage: payload?.usage,
+          })
+        } catch { /* observe only */ }
+        return next()
+      }))
+      disposers.push(agent.ctx.on('agent/assistant-stream', ({ frame }) => {
+        if (frame?.type !== 'end') return
+        try {
+          telemetry.recordAttemptStreamEnd?.({
+            sessionId: agent.id,
+            attemptId: frame.attemptId,
+            outcome: frame.outcome,
+          })
+        } catch { /* observe only */ }
+      }))
+    }
     const disposeAll = () => {
       for (const off of disposers) {
         try { off() } catch { /* ignore */ }
@@ -832,6 +856,9 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['subagents'], (subCtx) => {
+      subCtx.on('subagent/start', (info) => {
+        controller.onSubagentStart?.(info)
+      })
       subCtx.on('subagent/end', (info) => {
         controller.onSubagentEnd?.(info)
       })

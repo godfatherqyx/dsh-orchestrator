@@ -543,6 +543,9 @@ export class TelemetryStore {
     this.logger = options.logger || null
     this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     this._stepStarts = new Map()
+    this._attemptRouteMeta = new Map()
+    this._attemptCommittedSeq = new Map()
+    this._abandonedAttempts = new Set()
     this._summaryCache = new Map()
     this._writeQueue = Promise.resolve()
     this._saveTimer = null
@@ -789,6 +792,119 @@ export class TelemetryStore {
     if (replayed > 0) this._prune()
     this.walReplayedCount = replayed
     return replayed
+  }
+
+  _attemptKey(sessionId, attemptId) {
+    return `${sessionId}::${attemptId}`
+  }
+
+  _capMap(map, limit = 500) {
+    if (map.size <= limit) return
+    const excess = map.size - limit
+    let i = 0
+    for (const k of map.keys()) {
+      map.delete(k)
+      if (++i >= excess) break
+    }
+  }
+
+  _backfillCommittedAttempt(sessionId, seq, meta) {
+    if (!meta || !isValidSessionId(sessionId) || !Number.isSafeInteger(seq)) return false
+    const rec = this.data.sessions?.[sessionId]
+    if (!rec || !Array.isArray(rec.steps)) return false
+    const step = rec.steps.find((s) => s && s.seq === seq)
+    if (!step) return false
+    let changed = false
+    const fill = (field, val) => {
+      if (typeof val !== 'string' || !val.trim()) return
+      if (!step[field]) {
+        step[field] = val.trim()
+        changed = true
+      }
+    }
+    fill('provider', meta.provider)
+    fill('model', meta.model)
+    fill('reasoningEffort', meta.reasoningEffort)
+    if (meta.providerRequestId) {
+      if (!step.providerRequestId) {
+        step.providerRequestId = meta.providerRequestId
+        changed = true
+      } else if (step.providerRequestId !== meta.providerRequestId) {
+        step.providerRequestIdConflict = true
+        changed = true
+      }
+    }
+    if (meta.providerTraceId) {
+      if (!step.providerTraceId) {
+        step.providerTraceId = meta.providerTraceId
+        changed = true
+      } else if (step.providerTraceId !== meta.providerTraceId) {
+        step.providerTraceIdConflict = true
+        changed = true
+      }
+    }
+    if (changed) {
+      this._summaryCache.delete(sessionId)
+      this.scheduleSave()
+    }
+    return changed
+  }
+
+  /**
+   * Observe DSH 0.4 `agent/request-finish` metadata without mutating retry flow.
+   * Handles both arrival orders: before or after `agent/assistant-stream` `end.outcome`.
+   */
+  recordAttemptFinish({ sessionId, attemptId, config = null, reason = null } = {}) {
+    if (!isValidSessionId(sessionId) || typeof attemptId !== 'string' || !attemptId) return null
+    const key = this._attemptKey(sessionId, attemptId)
+    if (this._abandonedAttempts.has(key)) return null
+    const clean = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+    const meta = {
+      provider: clean(config?.provider),
+      model: clean(config?.model),
+      reasoningEffort: clean(config?.reasoningEffort),
+      providerRequestId: clean(reason?.failure?.requestId) ?? clean(reason?.requestId),
+      providerTraceId: clean(reason?.failure?.traceId) ?? clean(reason?.traceId),
+    }
+    const committedSeq = this._attemptCommittedSeq.get(key)
+    if (committedSeq !== undefined) {
+      this._backfillCommittedAttempt(sessionId, committedSeq, meta)
+      return meta
+    }
+    this._attemptRouteMeta.set(key, meta)
+    this._capMap(this._attemptRouteMeta, 500)
+    return meta
+  }
+
+  /**
+   * Observe DSH 0.4 `agent/assistant-stream` terminal frame (`frame.type === 'end'`).
+   * Pairs `attemptId` with committed `(sessionId, seq)` or marks `abandoned` without billing.
+   */
+  recordAttemptStreamEnd({ sessionId, attemptId, outcome = null } = {}) {
+    if (!isValidSessionId(sessionId) || typeof attemptId !== 'string' || !attemptId) return null
+    const key = this._attemptKey(sessionId, attemptId)
+    if (!outcome || typeof outcome !== 'object') return null
+    if (outcome.kind === 'abandoned') {
+      this._attemptRouteMeta.delete(key)
+      this._attemptCommittedSeq.delete(key)
+      this._abandonedAttempts.add(key)
+      if (this._abandonedAttempts.size > 500) {
+        const first = this._abandonedAttempts.values().next().value
+        if (first) this._abandonedAttempts.delete(first)
+      }
+      return { kind: 'abandoned' }
+    }
+    if (outcome.kind === 'committed' && Number.isSafeInteger(outcome.seq)) {
+      this._attemptCommittedSeq.set(key, outcome.seq)
+      this._capMap(this._attemptCommittedSeq, 500)
+      const meta = this._attemptRouteMeta.get(key)
+      if (meta) {
+        this._attemptRouteMeta.delete(key)
+        this._backfillCommittedAttempt(sessionId, outcome.seq, meta)
+      }
+      return { kind: 'committed', seq: outcome.seq }
+    }
+    return null
   }
 
   recordSessionEvent(session, event, roleHint = 'single', routeHint = null, meta = null) {

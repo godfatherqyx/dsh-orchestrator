@@ -221,6 +221,62 @@ export async function requestStopAllWorkers({
 }
 
 /**
+ * Inspect host subagent descendants asynchronously using DSH 0.4 `listDescendants(rootSessionId, signal)`.
+ * Distinguishes `child` entries from `diagnostic` entries and treats `activity` as residency only:
+ * `inactive`, missing rows, or diagnostics never imply settled/succeeded.
+ */
+export async function inspectDescendantsAsync(subagents, rootSessionId, { signal } = {}) {
+  if (!subagents || typeof subagents.listDescendants !== 'function' || !rootSessionId) {
+    return { available: false, children: [], diagnostics: [], hasActive: false, hasUnconfirmed: false }
+  }
+  let rows
+  try {
+    rows = await subagents.listDescendants(rootSessionId, signal)
+  } catch (err) {
+    return {
+      available: true,
+      children: [],
+      diagnostics: [{ kind: 'diagnostic', message: err instanceof Error ? err.message : String(err) }],
+      hasActive: false,
+      hasUnconfirmed: true,
+    }
+  }
+  if (!Array.isArray(rows)) {
+    return {
+      available: true,
+      children: [],
+      diagnostics: [{ kind: 'diagnostic', message: 'listDescendants returned non-array result' }],
+      hasActive: false,
+      hasUnconfirmed: true,
+    }
+  }
+  const children = []
+  const diagnostics = []
+  let hasActive = false
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue
+    if (row.kind === 'diagnostic' || row.diagnostic === true || (typeof row.error === 'string' && !row.id)) {
+      diagnostics.push(row)
+      continue
+    }
+    if (row.kind === 'child' || typeof row.id === 'string' || typeof row.childId === 'string') {
+      const activity = String(row.activity || row.status || '').toLowerCase()
+      if (['active', 'running', 'busy'].includes(activity)) hasActive = true
+      children.push(row)
+      continue
+    }
+    diagnostics.push(row)
+  }
+  return {
+    available: true,
+    children,
+    diagnostics,
+    hasActive,
+    hasUnconfirmed: diagnostics.length > 0,
+  }
+}
+
+/**
  * Reconcile durable session/contract/worker state once at plugin init.
  * Safe to call repeatedly: only touches sessions still marked executing/reviewing
  * or direct-once, and tracks unconfirmed worker stops conservatively.

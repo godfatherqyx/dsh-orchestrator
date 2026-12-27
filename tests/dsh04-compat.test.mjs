@@ -189,3 +189,195 @@ test('DSH 0.4: telemetry extracts finish chunk requestId/traceId and flags confl
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('DSH 0.4: subagent/start pairs parentSessionId+id+runId, handles start-before-register, blocks stale end, and tracks unmanaged runs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh04-subrun-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+
+    // 1. start arrives BEFORE register()
+    controller.onSubagentStart({
+      runId: 'run-2',
+      provider: 'spawn',
+      parentSessionId: 'sess-p1',
+      id: 'child-1',
+      local: true,
+    })
+    const w = controller.workers.register('sess-p1', {
+      workerId: 'child-1',
+      name: 'child-1',
+      summary: 'paired worker',
+      workspaceRoot: '/tmp',
+      parentTurnSeq: 1,
+    })
+    assert.equal(w.boundRunId, 'run-2')
+    assert.equal(w.hostProvider, 'spawn')
+    assert.equal(w.residencyActive, true)
+
+    // 2. stale end with wrong runId MUST be ignored
+    controller.onSubagentEnd({
+      runId: 'run-1',
+      parentSessionId: 'sess-p1',
+      id: 'child-1',
+      stopReason: 'aborted',
+    })
+    assert.equal(w.settled, false)
+
+    // 3. end with mismatched parentSessionId MUST be ignored
+    controller.onSubagentEnd({
+      runId: 'run-2',
+      parentSessionId: 'sess-other',
+      id: 'child-1',
+      stopReason: 'aborted',
+    })
+    assert.equal(w.settled, false)
+
+    // 4. matching parentSessionId + id + runId settles cleanly
+    controller.onSubagentEnd({
+      runId: 'run-2',
+      parentSessionId: 'sess-p1',
+      id: 'child-1',
+      stopReason: 'completed',
+    })
+    assert.equal(w.settled, true)
+    assert.equal(w.status, 'completed')
+
+    // 5. unmanaged child run tracked purely by host events
+    controller.onSubagentStart({
+      runId: 'unmanaged-1',
+      provider: 'external',
+      parentSessionId: 'sess-p2',
+      id: 'ext-child-1',
+      local: false,
+    })
+    assert.equal(controller._hasUnmanagedRunningSubagent('sess-p2', {}), true)
+    controller.onSubagentEnd({
+      runId: 'unmanaged-1',
+      parentSessionId: 'sess-p2',
+      id: 'ext-child-1',
+      stopReason: 'completed',
+    })
+    assert.equal(controller._hasUnmanagedRunningSubagent('sess-p2', {}), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.4: inspectDescendantsAsync separates child and diagnostic rows conservatively', async () => {
+  const { inspectDescendantsAsync } = await import('../src/worker-lifecycle.js')
+  const res = await inspectDescendantsAsync({
+    listDescendants: async () => [
+      { kind: 'child', parentId: 'root', id: 'c1', depth: 1, activity: 'inactive' },
+      { kind: 'child', parentId: 'root', id: 'c2', depth: 1, activity: 'active' },
+      { kind: 'diagnostic', message: 'unreadable child projection' },
+    ],
+  }, 'root')
+  assert.equal(res.available, true)
+  assert.equal(res.children.length, 2)
+  assert.equal(res.diagnostics.length, 1)
+  assert.equal(res.hasActive, true)
+  assert.equal(res.hasUnconfirmed, true)
+
+  const threw = await inspectDescendantsAsync({
+    listDescendants: async () => { throw new Error('query unavailable') },
+  }, 'root')
+  assert.equal(threw.hasUnconfirmed, true)
+  assert.equal(threw.diagnostics.length, 1)
+})
+
+test('DSH 0.4: request-finish and assistant-stream end.outcome correlate in both orders and ignore abandoned', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh04-reqfin-'))
+  try {
+    const tel = new TelemetryStore({ storageDir: dir })
+    await tel.load()
+
+    // Order A: assistant/attempt persisted first, end.outcome arrives, then request-finish backfills route
+    tel.recordSessionEvent({ id: 'sess-rf' }, {
+      type: 'assistant/attempt',
+      seq: 10,
+      data: {
+        turn: 1,
+        step: 1,
+        stream: [{ time: 1, chunk: { type: 'usage', usage: { inputTokens: 30, outputTokens: 5 } } }],
+      },
+    })
+    tel.recordAttemptStreamEnd({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:1',
+      outcome: { kind: 'committed', eventType: 'assistant/attempt', seq: 10 },
+    })
+    tel.recordAttemptFinish({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:1',
+      config: { provider: 'openai', model: 'gpt-x', reasoningEffort: 'high' },
+      reason: { failure: { requestId: 'rf-req-1', traceId: 'rf-tr-1' } },
+    })
+    const s10 = tel.data.sessions['sess-rf'].steps.find((s) => s.seq === 10)
+    assert.equal(s10.provider, 'openai')
+    assert.equal(s10.model, 'gpt-x')
+    assert.equal(s10.reasoningEffort, 'high')
+    assert.equal(s10.providerRequestId, 'rf-req-1')
+    assert.equal(s10.providerTraceId, 'rf-tr-1')
+    assert.equal(tel.data.sessions['sess-rf'].steps.length, 1)
+
+    // Order B: request-finish arrives before end.outcome
+    tel.recordSessionEvent({ id: 'sess-rf' }, {
+      type: 'assistant/message',
+      seq: 11,
+      data: {
+        turn: 1,
+        step: 1,
+        usage: { inputTokens: 31, outputTokens: 6 },
+      },
+    })
+    tel.recordAttemptFinish({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:2',
+      config: { provider: 'anthropic', model: 'claude-x', reasoningEffort: 'medium' },
+      reason: { requestId: 'rf-req-2' },
+    })
+    tel.recordAttemptStreamEnd({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:2',
+      outcome: { kind: 'committed', eventType: 'assistant/message', seq: 11 },
+    })
+    const s11 = tel.data.sessions['sess-rf'].steps.find((s) => s.seq === 11)
+    assert.equal(s11.provider, 'anthropic')
+    assert.equal(s11.model, 'claude-x')
+    assert.equal(s11.providerRequestId, 'rf-req-2')
+    assert.equal(tel.data.sessions['sess-rf'].steps.length, 2)
+
+    // Abandoned attempt clears metadata and must not add steps
+    tel.recordAttemptStreamEnd({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:3',
+      outcome: { kind: 'abandoned' },
+    })
+    assert.equal(tel.recordAttemptFinish({
+      sessionId: 'sess-rf',
+      attemptId: 'sess-rf:3',
+      config: { provider: 'openai', model: 'gpt-x' },
+    }), null)
+    assert.equal(tel.data.sessions['sess-rf'].steps.length, 2)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.4: checkPlanDrift detects remote host and cwd change via workingDirectory service', async () => {
+  const { checkPlanDrift } = await import('../src/check-plan.js')
+  const plan = { cwd: '/tmp', sessionId: 's1' }
+  const agent = { id: 's1', session: { id: 's1', header: { cwd: '/tmp' } } }
+
+  assert.equal(checkPlanDrift(plan, agent, '/tmp', undefined, {
+    host: () => 'ssh://remote-box',
+    get: () => '/tmp',
+  }), 'remote_host')
+
+  assert.equal(checkPlanDrift(plan, agent, '/tmp', undefined, {
+    host: () => undefined,
+    get: () => '/var',
+  }), 'cwd_changed')
+})

@@ -814,7 +814,7 @@ export class ContractRuntime {
     if (!rt?.contract?.executionPlan) return
     if (rt.checkDispatch?.state !== 'admitted' || rt.checkDispatch.callId !== exec.callId) return { denied: 'plan_not_admitted' }
     const plan = rt.contract.executionPlan
-    const drift = checkPlanDrift(plan, exec.agent, rt.workspaceRoot, exec.arguments.workdir)
+    const drift = checkPlanDrift(plan, exec.agent, rt.workspaceRoot, exec.arguments.workdir, this.controller.getWorkingDirectory?.())
     if (drift) {
       rt.contractApprovalInvalid = rt.contractWriteLocked = true
       rt.checkDispatch = { ...rt.checkDispatch, state: 'denied', reason: drift }
@@ -2090,7 +2090,7 @@ export class ContractRuntime {
       const now = await scanFilesystemArtifactDigests(rt.workspaceRoot)
       return now.ok && ['kinds', 'digests', 'links'].every(key => now[key].size === artifactBaseline[key].size &&
         [...now[key]].every(([path, value]) => artifactBaseline[key].get(path) === value)) &&
-        active() && !checkPlanDrift(plan, exec.agent, rt.workspaceRoot)
+        active() && !checkPlanDrift(plan, exec.agent, rt.workspaceRoot, undefined, this.controller.getWorkingDirectory?.())
     }
     if (!await sameOutputs() || !active()) return fail(expired)
     const source = { action: 'bind', callId: exec.callId }
@@ -2903,7 +2903,7 @@ export class ContractRuntime {
         invalidateApproval()
         return { ok: false, action: 'submit', error: 'Approval invalidated by config/mode/state change; no dispatch occurred.' }
       }
-      if (executionPlan && checkPlanDrift(executionPlan, agent, rt.workspaceRoot)) {
+      if (executionPlan && checkPlanDrift(executionPlan, agent, rt.workspaceRoot, undefined, this.controller.getWorkingDirectory?.())) {
         return { ok: false, action: 'submit', error: 'Execution plan invalidated during approval. Re-plan.' }
       }
     }
@@ -2973,7 +2973,7 @@ export class ContractRuntime {
 
     if (executionPlan) {
       if (!baselineFs.ok || !this.contracts || exec.signal?.aborted ||
-          checkPlanDrift(executionPlan, agent, rt.workspaceRoot)) {
+          checkPlanDrift(executionPlan, agent, rt.workspaceRoot, undefined, this.controller.getWorkingDirectory?.())) {
         return { ok: false, action: 'submit', error: 'Execution plan invalidated before binding. Re-plan.' }
       }
     }
@@ -3142,7 +3142,7 @@ export class ContractRuntime {
       const undo = shellReady() && await this.stageCheckState(sessionId, checkBase, staged, { verificationStatus: 'pending' })
       if (!undo || !validateSubmitContext(owner).ok || rt.contract !== prevContract || exec.signal?.aborted ||
           (modelControl && !ownsColdSelection()) ||
-          (executionPlan && checkPlanDrift(executionPlan, agent, rt.workspaceRoot))) {
+          (executionPlan && checkPlanDrift(executionPlan, agent, rt.workspaceRoot, undefined, this.controller.getWorkingDirectory?.()))) {
         restoreSelection()
         if (undo && sameScope()) await undo()
         return { ok: false, action: 'submit', error: 'Plan binding failed or expired; no execution authorized.' }

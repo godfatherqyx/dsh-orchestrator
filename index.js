@@ -117,6 +117,7 @@ export default class OrchestratorService extends Service {
       getUserQuestions: () => (typeof ctx.get === 'function' ? ctx.get('userQuestions') : undefined),
       getCompaction: () => (typeof ctx.get === 'function' ? ctx.get('compaction') : undefined),
       getSubagents: () => (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined),
+      getWorkingDirectory: () => (typeof ctx.get === 'function' ? ctx.get('workingDirectory') : undefined),
       getSessionUsd: createSessionUsdReader({
         telemetry: this.telemetry,
         store: this.store,
