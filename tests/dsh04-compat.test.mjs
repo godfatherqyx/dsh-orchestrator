@@ -361,6 +361,8 @@ test('DSH 0.4: request-finish and assistant-stream end.outcome correlate in both
       config: { provider: 'openai', model: 'gpt-x' },
     }), null)
     assert.equal(tel.data.sessions['sess-rf'].steps.length, 2)
+    await tel._writeQueue
+    await tel.flush()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -368,16 +370,121 @@ test('DSH 0.4: request-finish and assistant-stream end.outcome correlate in both
 
 test('DSH 0.4: checkPlanDrift detects remote host and cwd change via workingDirectory service', async () => {
   const { checkPlanDrift } = await import('../src/check-plan.js')
-  const plan = { cwd: '/tmp', sessionId: 's1' }
-  const agent = { id: 's1', session: { id: 's1', header: { cwd: '/tmp' } } }
+  const { realpathSync } = await import('node:fs')
+  const dirA = await mkdtemp(join(tmpdir(), 'dsh04-cwd-a-'))
+  const dirB = await mkdtemp(join(tmpdir(), 'dsh04-cwd-b-'))
+  try {
+    const canonA = realpathSync(dirA)
+    const plan = { cwd: canonA, sessionId: 's1' }
+    const agent = { id: 's1', session: { id: 's1', header: { cwd: canonA } } }
 
-  assert.equal(checkPlanDrift(plan, agent, '/tmp', undefined, {
-    host: () => 'ssh://remote-box',
-    get: () => '/tmp',
-  }), 'remote_host')
+    assert.equal(checkPlanDrift(plan, agent, canonA, undefined, {
+      host: () => 'ssh://remote-box',
+      get: () => canonA,
+    }), 'remote_host')
 
-  assert.equal(checkPlanDrift(plan, agent, '/tmp', undefined, {
-    host: () => undefined,
-    get: () => '/var',
-  }), 'cwd_changed')
+    assert.equal(checkPlanDrift(plan, agent, canonA, undefined, {
+      host: () => undefined,
+      get: () => dirB,
+    }), 'cwd_changed')
+  } finally {
+    await rm(dirA, { recursive: true, force: true })
+    await rm(dirB, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.4: WAL enrich replay avoids snapshot/WAL coexistence conflict and restores metadata', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh04-wal-enrich-'))
+  try {
+    const tel1 = new TelemetryStore({ storageDir: dir })
+    await tel1.load()
+    tel1.recordSessionEvent({ id: 'sess-enr' }, {
+      type: 'assistant/message',
+      seq: 20,
+      data: {
+        turn: 1,
+        step: 1,
+        usage: { inputTokens: 22, cacheReadTokens: 4, cacheWriteTokens: 2, outputTokens: 3 },
+      },
+    }, 'single', { provider: 'pilot-offline', model: 'work' })
+    tel1.recordAttemptStreamEnd({
+      sessionId: 'sess-enr',
+      attemptId: 'sess-enr:1',
+      outcome: { kind: 'committed', eventType: 'assistant/message', seq: 20 },
+    })
+    tel1.recordAttemptFinish({
+      sessionId: 'sess-enr',
+      attemptId: 'sess-enr:1',
+      config: { provider: 'pilot-offline', model: 'work', reasoningEffort: 'medium' },
+      reason: { requestId: 'req-enr-20' },
+    })
+    await tel1._writeQueue
+    const { readFile, writeFile, unlink } = await import('node:fs/promises')
+    const walBackup = await readFile(tel1.walPath, 'utf8')
+    await tel1.flush()
+
+    // Cold read with BOTH WAL and enriched snapshot must have 0 conflicts
+    await writeFile(tel1.walPath, walBackup, 'utf8')
+    const tel2 = new TelemetryStore({ storageDir: dir })
+    await tel2.load()
+    assert.equal(tel2.walConflicts.length, 0)
+    const rec = tel2.data.sessions['sess-enr']
+    assert.equal(rec.cumulativeIncomplete, undefined)
+    assert.equal(rec.steps[0].reasoningEffort, 'medium')
+    assert.equal(rec.steps[0].providerRequestId, 'req-enr-20')
+
+    // Cold read with WAL ONLY (delete snapshot) must still restore reasoningEffort + requestId
+    await unlink(tel1.filePath)
+    const tel3 = new TelemetryStore({ storageDir: dir })
+    await tel3.load()
+    assert.equal(tel3.walConflicts.length, 0)
+    const s3 = tel3.data.sessions['sess-enr'].steps[0]
+    assert.equal(s3.reasoningEffort, 'medium')
+    assert.equal(s3.providerRequestId, 'req-enr-20')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('DSH 0.4: resume keeps early-arrived run-2, rejects stale run-1 end, and keeps unconfirmed locked on unpaired end', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh04-resume-run-'))
+  try {
+    const store = new OrchestratorStore({ storageDir: dir })
+    await store.load()
+    const controller = new OrchestratorController({ store, llm: createMockLlm() })
+    const w = controller.workers.register('sess-rp', {
+      workerId: 'w-r1',
+      name: 'w-r1',
+      summary: 'wave 1',
+      workspaceRoot: '/tmp',
+      runId: 'run-1',
+    })
+    // Wave 1 settles
+    controller.onSubagentEnd({ parentSessionId: 'sess-rp', id: 'w-r1', runId: 'run-1', stopReason: 'completed' })
+    assert.equal(w.settled, true)
+
+    // Wave 2 subagent/start arrives BEFORE markResumed receipt
+    controller.onSubagentStart({ parentSessionId: 'sess-rp', id: 'w-r1', runId: 'run-2', provider: 'spawn', local: true })
+    controller.workers.markResumed('w-r1', { summary: 'wave 2' })
+    assert.equal(w.boundRunId, 'run-2')
+
+    // Late run-1 end MUST NOT settle wave 2
+    controller.onSubagentEnd({ parentSessionId: 'sess-rp', id: 'w-r1', runId: 'run-1', stopReason: 'error' })
+    assert.equal(w.settled, false)
+    assert.equal(w.status, 'running')
+
+    // Unconfirmed worker with no boundRunId MUST NOT settle on an unpaired end
+    const wu = controller.workers.register('sess-rp', {
+      workerId: 'w-unc',
+      name: 'w-unc',
+      summary: 'unconfirmed after restart',
+      workspaceRoot: '/tmp',
+    })
+    controller.workers.markUnconfirmed('w-unc', {})
+    controller.onSubagentEnd({ parentSessionId: 'sess-rp', id: 'w-unc', runId: 'old-unpaired-run', stopReason: 'completed' })
+    assert.equal(wu.settled, false)
+    assert.equal(wu.status, 'unconfirmed')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

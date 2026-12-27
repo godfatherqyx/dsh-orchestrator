@@ -735,8 +735,10 @@ export class TelemetryStore {
       }
     }
     const extraThresholds = this._extraThresholds()
-    let replayed = 0
-    for (const line of rawWal.split('\n')) {
+    const rawLines = rawWal.split('\n')
+    const enrichBySeq = new Map()
+    const parsedEntries = []
+    for (const line of rawLines) {
       const trimmed = line.trim()
       if (!trimmed) continue
       let item
@@ -745,9 +747,41 @@ export class TelemetryStore {
       } catch {
         continue
       }
+      if (item?.type === 'enrich' && isValidSessionId(item.sid) && Number.isSafeInteger(item.seq) && item.patch && typeof item.patch === 'object') {
+        const ek = `${item.sid}::${item.seq}`
+        const prev = enrichBySeq.get(ek) || {}
+        enrichBySeq.set(ek, { ...prev, ...item.patch })
+        continue
+      }
+      parsedEntries.push(item)
+    }
+    const applyEnrich = (target, patch) => {
+      if (!target || !patch) return false
+      let touched = false
+      for (const field of ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId']) {
+        const val = patch[field]
+        if (typeof val === 'string' && val.trim() && !target[field]) {
+          target[field] = val.trim()
+          touched = true
+        }
+      }
+      for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict']) {
+        if (patch[flag] === true && !target[flag]) {
+          target[flag] = true
+          touched = true
+        }
+      }
+      return touched
+    }
+    let replayed = 0
+    for (const item of parsedEntries) {
       const sid = item?.sid
       const entry = item?.entry
       if (!isValidSessionId(sid) || !entry || typeof entry !== 'object') continue
+      if (Number.isSafeInteger(entry.seq)) {
+        const patch = enrichBySeq.get(`${sid}::${entry.seq}`)
+        if (patch) applyEnrich(entry, patch)
+      }
       const key = this._stepDedupKey(sid, entry)
       const legacyKey = legacyStepDedupKey(sid, entry)
       const sig = stepPayloadSignature(entry)
@@ -790,6 +824,19 @@ export class TelemetryStore {
       replayed += 1
     }
     if (replayed > 0) this._prune()
+    // Apply any enrich records targeting steps that already existed in the snapshot.
+    for (const [ek, patch] of enrichBySeq.entries()) {
+      const sep = ek.lastIndexOf('::')
+      if (sep <= 0) continue
+      const sid = ek.slice(0, sep)
+      const seq = Number(ek.slice(sep + 2))
+      const rec = this.data.sessions?.[sid]
+      if (!rec || !Array.isArray(rec.steps)) continue
+      const step = rec.steps.find((s) => s && s.seq === seq)
+      if (step && applyEnrich(step, patch)) {
+        this._summaryCache.delete(sid)
+      }
+    }
     this.walReplayedCount = replayed
     return replayed
   }
@@ -815,10 +862,13 @@ export class TelemetryStore {
     const step = rec.steps.find((s) => s && s.seq === seq)
     if (!step) return false
     let changed = false
+    const patch = {}
     const fill = (field, val) => {
       if (typeof val !== 'string' || !val.trim()) return
       if (!step[field]) {
-        step[field] = val.trim()
+        const cleanVal = val.trim()
+        step[field] = cleanVal
+        patch[field] = cleanVal
         changed = true
       }
     }
@@ -828,23 +878,30 @@ export class TelemetryStore {
     if (meta.providerRequestId) {
       if (!step.providerRequestId) {
         step.providerRequestId = meta.providerRequestId
+        patch.providerRequestId = meta.providerRequestId
         changed = true
       } else if (step.providerRequestId !== meta.providerRequestId) {
         step.providerRequestIdConflict = true
+        patch.providerRequestIdConflict = true
         changed = true
       }
     }
     if (meta.providerTraceId) {
       if (!step.providerTraceId) {
         step.providerTraceId = meta.providerTraceId
+        patch.providerTraceId = meta.providerTraceId
         changed = true
       } else if (step.providerTraceId !== meta.providerTraceId) {
         step.providerTraceIdConflict = true
+        patch.providerTraceIdConflict = true
         changed = true
       }
     }
     if (changed) {
       this._summaryCache.delete(sessionId)
+      if (!this.newerVersionDetected && Object.keys(patch).length > 0) {
+        this._enqueueWalAppend(`${JSON.stringify({ type: 'enrich', sid: sessionId, seq, patch })}\n`)
+      }
       this.scheduleSave()
     }
     return changed

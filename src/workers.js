@@ -321,6 +321,7 @@ export class IsolatedWorkerRegistry {
       instanceGen: ++this._nextInstanceGen,
       stopRequestedAt: null,
       boundRunId: resolvedRunId,
+      previousRunIds: new Set(),
       hostProvider: pendingStart?.provider || null,
       hostLocal: pendingStart ? Boolean(pendingStart.local) : null,
       residencyActive: pendingStart ? true : null,
@@ -366,7 +367,21 @@ export class IsolatedWorkerRegistry {
     w.settled = false
     w.endedAt = null
     w.stopRequestedAt = null
-    w.boundRunId = typeof patch.runId === 'string' && patch.runId ? patch.runId : null
+    if (w.boundRunId) {
+      if (!(w.previousRunIds instanceof Set)) w.previousRunIds = new Set()
+      w.previousRunIds.add(w.boundRunId)
+    }
+    const nextRunId = typeof patch.runId === 'string' && patch.runId ? patch.runId : null
+    const pendingStart = this.consumePendingRunStart(this.getParentSessionId(workerId), workerId)
+    if (nextRunId) {
+      w.boundRunId = nextRunId
+      w.residencyActive = true
+    } else if (pendingStart?.runId) {
+      w.boundRunId = pendingStart.runId
+      w.residencyActive = true
+    } else if (!w.residencyActive) {
+      w.boundRunId = null
+    }
     w.reworkCount += 1
     w.lastError = null
     w.stopReason = null
@@ -597,7 +612,14 @@ export class IsolatedWorkerRegistry {
     if (!w || w.settled) return null
     if (expectedInstanceGen != null && w.instanceGen !== expectedInstanceGen) return null
     if (expectedWave != null && (w.wave || 1) !== expectedWave) return null
+    if (expectedRunId != null && w.previousRunIds instanceof Set && w.previousRunIds.has(expectedRunId) && w.boundRunId !== expectedRunId) return null
     if (expectedRunId != null && w.boundRunId != null && w.boundRunId !== expectedRunId) return null
+    if (w.status === 'unconfirmed' && w.boundRunId == null && expectedRunId != null && !w.residencyActive) return null
+    if (w.boundRunId) {
+      if (!(w.previousRunIds instanceof Set)) w.previousRunIds = new Set()
+      w.previousRunIds.add(w.boundRunId)
+    }
+    w.residencyActive = false
     w.settled = true
     w.status = status
     w.endedAt = Date.now()

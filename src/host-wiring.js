@@ -817,7 +817,7 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
           })
         } catch { /* observe only */ }
         return next()
-      }))
+      }, { prepend: true }))
       disposers.push(agent.ctx.on('agent/assistant-stream', ({ frame }) => {
         if (frame?.type !== 'end') return
         try {
