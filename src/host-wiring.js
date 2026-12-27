@@ -632,21 +632,31 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       const model = optStr(options?.model)
       const reasoningEffort = optStr(options?.reasoningEffort)
       const purpose = optStr(options?.purpose)
+      const receipt = Object.freeze({
+        admissionId,
+        callerRequestId,
+        used,
+        remaining: nextRemaining,
+        blocked,
+        ...(sessionId ? { sessionId } : {}),
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        ...(purpose ? { purpose } : {}),
+      })
+      let auditPersisted = false
       try {
-        quotaPersistence.onAdmission(Object.freeze({
-          admissionId,
-          callerRequestId,
-          used,
-          remaining: nextRemaining,
-          blocked,
-          ...(sessionId ? { sessionId } : {}),
-          ...(provider ? { provider } : {}),
-          ...(model ? { model } : {}),
-          ...(reasoningEffort ? { reasoningEffort } : {}),
-          ...(purpose ? { purpose } : {}),
-        }))
+        const auditRes = quotaPersistence.onAdmission(receipt)
+        auditPersisted = auditRes === undefined ? true : Boolean(auditRes && auditRes.ok === true)
       } catch {
-        // Admission receipt observer must never corrupt quota state or block an already persisted slot.
+        auditPersisted = false
+      }
+      if (typeof quotaPersistence?.onAdmissionHandoff === 'function') {
+        try {
+          quotaPersistence.onAdmissionHandoff(Object.freeze({ ...receipt, auditPersisted }))
+        } catch {
+          // Handoff observer must never corrupt quota state or block an already persisted slot.
+        }
       }
     }
     return next()

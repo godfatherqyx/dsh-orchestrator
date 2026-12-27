@@ -734,9 +734,11 @@ export class TelemetryStore {
         }
       }
     }
+    const ENRICH_FIELDS = ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId']
     const extraThresholds = this._extraThresholds()
     const rawLines = rawWal.split('\n')
     const enrichBySeq = new Map()
+    const enrichConflictsBySeq = new Map()
     const parsedEntries = []
     for (const line of rawLines) {
       const trimmed = line.trim()
@@ -750,28 +752,100 @@ export class TelemetryStore {
       if (item?.type === 'enrich' && isValidSessionId(item.sid) && Number.isSafeInteger(item.seq) && item.patch && typeof item.patch === 'object') {
         const ek = `${item.sid}::${item.seq}`
         const prev = enrichBySeq.get(ek) || {}
-        enrichBySeq.set(ek, { ...prev, ...item.patch })
+        let conflicts = enrichConflictsBySeq.get(ek)
+        if (!conflicts) {
+          conflicts = new Set()
+          enrichConflictsBySeq.set(ek, conflicts)
+        }
+        const merged = { ...prev }
+        for (const field of ENRICH_FIELDS) {
+          const val = item.patch[field]
+          if (typeof val !== 'string' || !val.trim()) continue
+          const cleanVal = val.trim()
+          if (conflicts.has(field)) continue
+          if (merged[field] && merged[field] !== cleanVal) {
+            delete merged[field]
+            conflicts.add(field)
+          } else {
+            merged[field] = cleanVal
+          }
+        }
+        for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict']) {
+          if (item.patch[flag] === true) merged[flag] = true
+        }
+        enrichBySeq.set(ek, merged)
         continue
       }
       parsedEntries.push(item)
     }
-    const applyEnrich = (target, patch) => {
+    const markConflictIncomplete = (sid, key) => {
+      this.walConflicts.push({ sid, key })
+      const hasArch = Boolean(this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid))
+      if (hasArch) {
+        this.data.archivedLedgers[sid].cumulativeIncomplete = true
+      }
+      if (Object.hasOwn(this.data.sessions, sid)) {
+        this.data.sessions[sid].cumulativeIncomplete = true
+      } else if (!hasArch) {
+        this.data.sessions[sid] = { updatedAt: Date.now(), steps: [], cumulativeIncomplete: true }
+      }
+      this._summaryCache.delete(sid)
+    }
+    const applyEnrich = (sid, target, patch, conflicts) => {
       if (!target || !patch) return false
       let touched = false
-      for (const field of ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId']) {
-        const val = patch[field]
-        if (typeof val === 'string' && val.trim() && !target[field]) {
-          target[field] = val.trim()
+      let conflicted = false
+      for (const field of ENRICH_FIELDS) {
+        if (conflicts && conflicts.has(field)) {
+          delete target[field]
+          target[`${field}Conflict`] = true
           touched = true
+          conflicted = true
+          continue
+        }
+        const val = patch[field]
+        if (typeof val === 'string' && val.trim()) {
+          const cleanVal = val.trim()
+          if (!target[field]) {
+            target[field] = cleanVal
+            touched = true
+          } else if (target[field] !== cleanVal) {
+            target[`${field}Conflict`] = true
+            touched = true
+            conflicted = true
+          }
         }
       }
       for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict']) {
         if (patch[flag] === true && !target[flag]) {
           target[flag] = true
           touched = true
+          conflicted = true
         }
       }
+      if (conflicted) {
+        markConflictIncomplete(sid, `enrich:${sid}:${target.seq}`)
+      }
       return touched
+    }
+    // Pre-apply unambiguous enrich patches to snapshot steps so snapshot+full WAL
+    // compares identically against enriched snapshots (while conflicting patches still fail closed).
+    for (const [ek, patch] of enrichBySeq.entries()) {
+      const sep = ek.lastIndexOf('::')
+      if (sep <= 0) continue
+      const sid = ek.slice(0, sep)
+      const seq = Number(ek.slice(sep + 2))
+      const rec = this.data.sessions?.[sid]
+      if (!rec || !Array.isArray(rec.steps)) continue
+      const step = rec.steps.find((s) => s && s.seq === seq)
+      if (!step) continue
+      const conflicts = enrichConflictsBySeq.get(ek)
+      const beforeKey = this._stepDedupKey(sid, step)
+      if (applyEnrich(sid, step, patch, conflicts)) {
+        existingKeys.add(beforeKey)
+        existingSigs.set(beforeKey, stepPayloadSignature(step))
+        this._summaryCache.delete(sid)
+      }
     }
     let replayed = 0
     for (const item of parsedEntries) {
@@ -779,8 +853,12 @@ export class TelemetryStore {
       const entry = item?.entry
       if (!isValidSessionId(sid) || !entry || typeof entry !== 'object') continue
       if (Number.isSafeInteger(entry.seq)) {
-        const patch = enrichBySeq.get(`${sid}::${entry.seq}`)
-        if (patch) applyEnrich(entry, patch)
+        const ek = `${sid}::${entry.seq}`
+        const patch = enrichBySeq.get(ek)
+        const conflicts = enrichConflictsBySeq.get(ek)
+        if (patch || (conflicts && conflicts.size > 0)) {
+          applyEnrich(sid, entry, patch || {}, conflicts)
+        }
       }
       const key = this._stepDedupKey(sid, entry)
       const legacyKey = legacyStepDedupKey(sid, entry)
@@ -824,19 +902,6 @@ export class TelemetryStore {
       replayed += 1
     }
     if (replayed > 0) this._prune()
-    // Apply any enrich records targeting steps that already existed in the snapshot.
-    for (const [ek, patch] of enrichBySeq.entries()) {
-      const sep = ek.lastIndexOf('::')
-      if (sep <= 0) continue
-      const sid = ek.slice(0, sep)
-      const seq = Number(ek.slice(sep + 2))
-      const rec = this.data.sessions?.[sid]
-      if (!rec || !Array.isArray(rec.steps)) continue
-      const step = rec.steps.find((s) => s && s.seq === seq)
-      if (step && applyEnrich(step, patch)) {
-        this._summaryCache.delete(sid)
-      }
-    }
     this.walReplayedCount = replayed
     return replayed
   }

@@ -205,7 +205,11 @@ test('R4: late wave-1 receipt cannot settle resumed wave-2 worker; runId mismatc
   // Direct wave/gen mismatch rejected
   assert.equal(f.ctrl.workers.markSettled('w', { status: 'stopped', expectedWave: 1 }), null)
   assert.equal(f.ctrl.workers.markSettled('w', { status: 'stopped', expectedInstanceGen: w1Gen + 99 }), null)
-  // Valid wave-2 completion settles cleanly once
+  // Unpaired wave-2 end before subagent/start stays locked
+  f.end('completed', 'run-wave-2')
+  assert.deepEqual(view(), [2, 'running', 1, 1])
+  // Valid wave-2 start + matching end settles cleanly once
+  f.ctrl.onSubagentStart({ parentSessionId: 'parent', id: 'w', runId: 'run-wave-2', provider: 'spawn', local: true })
   f.end('completed', 'run-wave-2')
   assert.deepEqual(view(), [2, 'completed', 0, 2])
 })

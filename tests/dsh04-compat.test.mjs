@@ -488,3 +488,99 @@ test('DSH 0.4: resume keeps early-arrived run-2, rejects stale run-1 end, and ke
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Beta.1 B2: WAL enrich conflicting values fail closed in BOTH orders, duplicates stay idempotent', async () => {
+  const { writeFile } = await import('node:fs/promises')
+  const baseLine = JSON.stringify({
+    sid: 'sess-ord',
+    entry: {
+      ts: 1000,
+      turn: 1,
+      step: 1,
+      seq: 14,
+      provider: 'pilot-offline',
+      model: 'work',
+      role: 'single',
+      uncachedInput: 22,
+      cacheRead: 4,
+      cacheWrite: 2,
+      billedInput: 28,
+      output: 3,
+      reasoningTokens: 0,
+      total: 31,
+      cacheHitRate: 4 / 28,
+      durationMs: 0,
+    },
+  })
+  const eMed = JSON.stringify({ type: 'enrich', sid: 'sess-ord', seq: 14, patch: { reasoningEffort: 'medium' } })
+  const eHigh = JSON.stringify({ type: 'enrich', sid: 'sess-ord', seq: 14, patch: { reasoningEffort: 'high' } })
+
+  for (const [label, lines] of [
+    ['medium-then-high', [baseLine, eMed, eHigh]],
+    ['high-then-medium', [baseLine, eHigh, eMed]],
+  ]) {
+    const dir = await mkdtemp(join(tmpdir(), `dsh04-wal-ord-${label}-`))
+    try {
+      const tel = new TelemetryStore({ storageDir: dir })
+      await writeFile(tel.walPath, `${lines.join('\n')}\n`, 'utf8')
+      await tel.load()
+      assert.ok(tel.walConflicts.length > 0, `${label} must record walConflicts`)
+      const rec = tel.data.sessions['sess-ord']
+      assert.equal(rec.cumulativeIncomplete, true, `${label} must mark cumulativeIncomplete`)
+      assert.equal(rec.steps[0].reasoningEffort, undefined, `${label} must not pick order-dependent value`)
+      assert.equal(rec.steps[0].reasoningEffortConflict, true, `${label} must set conflict flag`)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  // Idempotent duplicate same-value enrich must stay clean (0 conflicts)
+  const dupDir = await mkdtemp(join(tmpdir(), 'dsh04-wal-dup-'))
+  try {
+    const tel = new TelemetryStore({ storageDir: dupDir })
+    await writeFile(tel.walPath, `${[baseLine, eMed, eMed].join('\n')}\n`, 'utf8')
+    await tel.load()
+    assert.equal(tel.walConflicts.length, 0)
+    assert.equal(tel.data.sessions['sess-ord'].cumulativeIncomplete, undefined)
+    assert.equal(tel.data.sessions['sess-ord'].steps[0].reasoningEffort, 'medium')
+  } finally {
+    await rm(dupDir, { recursive: true, force: true })
+  }
+})
+
+test('Beta.1 B3: stale run-1 start/end replay blocked, unseen end before wave2 start blocked, persisted across cold restart', async () => {
+  const { IsolatedWorkerRegistry } = await import('../src/workers.js')
+  const reg = new IsolatedWorkerRegistry()
+  const w = reg.register('p1', { workerId: 'w1', name: 'w1', summary: 'wave1', workspaceRoot: '/tmp', runId: 'run-1' })
+  reg.markSettled('w1', { status: 'completed', expectedRunId: 'run-1' })
+  assert.equal(w.settled, true)
+
+  // Resume wave 2 BEFORE run-2 start arrives
+  reg.markResumed('w1', { summary: 'wave2' })
+  assert.equal(w.boundRunId, null)
+
+  // Unseen run end BEFORE wave 2 start MUST NOT settle wave 2
+  assert.equal(reg.markSettled('w1', { status: 'failed', expectedRunId: 'run-unseen' }), null)
+  assert.equal(w.settled, false)
+
+  // Replay of retired run-1 start MUST be rejected
+  assert.equal(reg.recordRunStart({ parentSessionId: 'p1', id: 'w1', runId: 'run-1' }), null)
+  assert.equal(w.boundRunId, null)
+
+  // Valid run-2 start binds; replay of another start MUST NOT overwrite active binding
+  assert.ok(reg.recordRunStart({ parentSessionId: 'p1', id: 'w1', runId: 'run-2' }))
+  assert.equal(w.boundRunId, 'run-2')
+  assert.equal(reg.recordRunStart({ parentSessionId: 'p1', id: 'w1', runId: 'run-3' }), null)
+  assert.equal(w.boundRunId, 'run-2')
+
+  // Cold restart preserves boundRunId and previousRunIds
+  const exported = reg.exportRunningForParent('p1')
+  assert.equal(exported[0].boundRunId, 'run-2')
+  assert.deepEqual(exported[0].previousRunIds, ['run-1'])
+
+  const coldReg = new IsolatedWorkerRegistry()
+  coldReg.restorePersisted('p1', exported[0], 'unconfirmed')
+  assert.equal(coldReg.recordRunStart({ parentSessionId: 'p1', id: 'w1', runId: 'run-1' }), null)
+  assert.equal(coldReg.markSettled('w1', { status: 'completed', expectedRunId: 'run-1' }), null)
+  assert.ok(coldReg.markSettled('w1', { status: 'completed', expectedRunId: 'run-2' }))
+})

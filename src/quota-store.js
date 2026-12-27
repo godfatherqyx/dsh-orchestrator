@@ -595,9 +595,13 @@ export class HostQuotaStore {
   /**
    * Synchronously append a full admission receipt to the append-only audit log
    * (`host-quota.json.audit.jsonl`), overcoming the 20-entry diagnostic tail window.
+   * Returns `{ ok: true, record }` or `{ ok: false, error }` so callers never treat
+   * a missing audit record as reconciled.
    */
   appendAdmissionAuditSync(receipt) {
-    if (!receipt || typeof receipt !== 'object') return
+    if (!receipt || typeof receipt !== 'object') {
+      return { ok: false, error: 'INVALID_RECEIPT' }
+    }
     const record = {
       ts: Date.now(),
       action: 'llm_stream_admission',
@@ -615,7 +619,12 @@ export class HostQuotaStore {
     try {
       mkdirSync(dirname(this.auditFilePath), { recursive: true })
       appendFileSync(this.auditFilePath, `${JSON.stringify(record)}\n`, 'utf8')
-    } catch { /* audit best-effort; quota ledger itself is already durably committed */ }
+      return { ok: true, record }
+    } catch (err) {
+      this.auditWriteFailures = (this.auditWriteFailures || 0) + 1
+      this.lastAuditError = err instanceof Error ? err.message : String(err)
+      return { ok: false, error: this.lastAuditError }
+    }
   }
 
   async flush() {

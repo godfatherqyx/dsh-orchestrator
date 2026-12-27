@@ -235,6 +235,8 @@ export class IsolatedWorkerRegistry {
     const cleanRunId = runId.trim()
     const w = this.getWorker(id)
     if (w && this.getParentSessionId(id) === parentSessionId) {
+      if (w.previousRunIds instanceof Set && w.previousRunIds.has(cleanRunId)) return null
+      if (w.boundRunId && w.residencyActive === true && w.boundRunId !== cleanRunId) return null
       w.boundRunId = cleanRunId
       w.hostProvider = provider || w.hostProvider || null
       w.hostLocal = Boolean(local)
@@ -614,7 +616,7 @@ export class IsolatedWorkerRegistry {
     if (expectedWave != null && (w.wave || 1) !== expectedWave) return null
     if (expectedRunId != null && w.previousRunIds instanceof Set && w.previousRunIds.has(expectedRunId) && w.boundRunId !== expectedRunId) return null
     if (expectedRunId != null && w.boundRunId != null && w.boundRunId !== expectedRunId) return null
-    if (w.status === 'unconfirmed' && w.boundRunId == null && expectedRunId != null && !w.residencyActive) return null
+    if ((w.status === 'unconfirmed' || (w.reworkCount || 0) > 0) && w.boundRunId == null && expectedRunId != null) return null
     if (w.boundRunId) {
       if (!(w.previousRunIds instanceof Set)) w.previousRunIds = new Set()
       w.previousRunIds.add(w.boundRunId)
@@ -720,6 +722,13 @@ export class IsolatedWorkerRegistry {
     if (!w) return null
     if (typeof entry.startedAt === 'number' && Number.isFinite(entry.startedAt)) w.startedAt = entry.startedAt
     if (Number.isSafeInteger(entry.wave) && entry.wave > 0) w.wave = entry.wave
+    if (typeof entry.boundRunId === 'string' && entry.boundRunId.trim()) {
+      w.boundRunId = entry.boundRunId.trim()
+      w.residencyActive = Boolean(entry.residencyActive)
+    }
+    if (Array.isArray(entry.previousRunIds)) {
+      w.previousRunIds = new Set(entry.previousRunIds.filter((r) => typeof r === 'string' && r.trim()).slice(-20))
+    }
     if (status === 'unconfirmed' || status === 'stopRequested') {
       w.status = status
       w.settled = false
@@ -748,6 +757,9 @@ export class IsolatedWorkerRegistry {
         executor: w.executor,
         status: w.status,
         wave: w.wave || 1,
+        ...(w.boundRunId ? { boundRunId: w.boundRunId } : {}),
+        ...(w.residencyActive ? { residencyActive: true } : {}),
+        ...(w.previousRunIds instanceof Set && w.previousRunIds.size > 0 ? { previousRunIds: [...w.previousRunIds].slice(-20) } : {}),
         targetFiles: w.targetFiles.slice(),
         verifyCommand: w.verifyCommand,
         startedAt: w.startedAt,
