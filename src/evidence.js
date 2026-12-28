@@ -437,7 +437,7 @@ export class EvidenceTracker {
         matchedSubcommands: [],
         subcommandDigests: {},
         subcommandInputDigests: {},
-        cwd: c.cwd || null,
+        cwd: typeof c.cwd === 'string' && c.cwd.trim() ? c.cwd.trim() : '.',
         artifact: c.artifact || null,
         compareTo: c.compareTo || null,
         assertions: Array.isArray(c.assertions) ? [...c.assertions] : [],
@@ -501,7 +501,7 @@ export class EvidenceTracker {
     return true
   }
 
-  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, startInputDigests = null, inputDigests = null, cwd = null, workspaceRoot = '', matchedSubs = null }) {
+  recordCallResult({ sessionId, generation = 0, wave = 0, callId, checkId = null, result, pipedDisplay = false, currentWorkRev = 0, repairCode = null, artifactDigest = null, outputDigest = null, startInputDigests = null, inputDigests = null, cwd = null, callCwd = null, reportedCwd = null, explicitCallWorkdir = false, requireTrustedCwd = false, strictMode = false, workspaceRoot = '', matchedSubs = null }) {
     if (Number(currentWorkRev) > this.observedWorkRev) this.observedWorkRev = Number(currentWorkRev)
     const callKey = `${sessionId}:${generation}:${wave}:${callId}:${checkId || ''}`
     if (this.seenCalls.has(callKey)) return { ignored: true, reason: 'duplicate_call' }
@@ -518,23 +518,41 @@ export class EvidenceTracker {
       return { ignored: true, reason: 'immutable_before_baseline' }
     }
 
-    if (target.cwd && (workspaceRoot || cwd)) {
-      if (!cwd) {
-        if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
-          return { ignored: true, reason: 'missing_cwd_ignored_for_passed' }
-        }
-        target.status = EVIDENCE_STATUS.UNKNOWN
-        target.reason = 'missing_cwd'
-        return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'missing_cwd' }
-      }
-      const expectedCwd = canonicalizePath(target.cwd, workspaceRoot || '.')
-      if (canonicalizePath(cwd) !== expectedCwd) {
+    const effectiveTargetCwd = typeof target.cwd === 'string' && target.cwd.trim() ? target.cwd.trim() : '.'
+    const effectiveCallCwd = callCwd || null
+    const effectiveReportedCwd = reportedCwd || null
+    const cwdContradiction = Boolean(explicitCallWorkdir && effectiveCallCwd && effectiveReportedCwd
+      && canonicalizePath(effectiveCallCwd, workspaceRoot || '.') !== canonicalizePath(effectiveReportedCwd, workspaceRoot || '.'))
+    const resolvedCwd = cwdContradiction ? null : (effectiveReportedCwd || cwd || effectiveCallCwd || null)
+    const shouldCheckCwd = Boolean(requireTrustedCwd || strictMode || workspaceRoot || resolvedCwd || cwdContradiction || (target.cwd && target.cwd !== '.'))
+    if (shouldCheckCwd) {
+      if (cwdContradiction) {
         if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
           return { ignored: true, reason: 'cwd_mismatch_ignored_for_passed' }
         }
         target.status = EVIDENCE_STATUS.UNKNOWN
         target.reason = 'cwd_mismatch'
         return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'cwd_mismatch' }
+      }
+      if (!resolvedCwd) {
+        if (requireTrustedCwd || strictMode || target.cwd) {
+          if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
+            return { ignored: true, reason: 'missing_cwd_ignored_for_passed' }
+          }
+          target.status = EVIDENCE_STATUS.UNKNOWN
+          target.reason = 'missing_cwd'
+          return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'missing_cwd' }
+        }
+      } else {
+        const expectedCwd = canonicalizePath(effectiveTargetCwd, workspaceRoot || '.')
+        if (canonicalizePath(resolvedCwd, workspaceRoot || '.') !== expectedCwd) {
+          if (target.status === EVIDENCE_STATUS.PASSED && target.workRev === currentWorkRev) {
+            return { ignored: true, reason: 'cwd_mismatch_ignored_for_passed' }
+          }
+          target.status = EVIDENCE_STATUS.UNKNOWN
+          target.reason = 'cwd_mismatch'
+          return { ignored: false, checkId: pending.checkId, status: target.status, reason: 'cwd_mismatch' }
+        }
       }
     }
 
@@ -787,7 +805,7 @@ export class EvidenceTracker {
     const sameCheckDef = (a, b) => (
       (a?.when || 'after') === (b?.when || 'after')
       && (a?.command || null) === (b?.command || null)
-      && (a?.cwd || null) === (b?.cwd || null)
+      && ((a?.cwd || '.') === (b?.cwd || '.'))
       && (a?.artifact || null) === (b?.artifact || null)
       && (a?.compareTo || null) === (b?.compareTo || null)
       && JSON.stringify(a?.assertions || []) === JSON.stringify(b?.assertions || [])

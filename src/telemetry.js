@@ -5,6 +5,8 @@ import { calculateStepsCost } from './pricing.js'
 import { defaultStorageDir, isValidSessionId } from './storage.js'
 import {
   bucketEntriesToSteps,
+  areStepsCompatibleSameEvent,
+  clearDisputedStepAttribution,
   collectCumulativeUsage,
   foldOverflowSteps,
   foldStepIntoBuckets,
@@ -14,6 +16,7 @@ import {
   pruneTelemetrySessions,
   signaturesMatch,
   stepDedupKey,
+  stepIdentityKeys,
   stepPayloadSignature,
 } from './telemetry-ledger.js'
 
@@ -558,6 +561,8 @@ export class TelemetryStore {
     this.corruptBackupPath = null
     this.newerVersionDetected = false
     this.walReplayedCount = 0
+    this.walReadFault = false
+    this._walConflictOrEnrichTouched = false
     this.writeFailures = 0
     this.walWriteFailures = 0
     this.lastWriteError = null
@@ -675,8 +680,10 @@ export class TelemetryStore {
       this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     }
     this.walReplayedCount = 0
+    this.walReadFault = false
+    this._walConflictOrEnrichTouched = false
     await this._replayWal()
-    if (this.walReplayedCount > 0 && !this.newerVersionDetected) {
+    if ((this.walReplayedCount > 0 || this._walConflictOrEnrichTouched) && !this.newerVersionDetected) {
       try {
         await this._writeSnapshotAndClearWal(JSON.stringify(this.data))
       } catch (err) {
@@ -705,17 +712,22 @@ export class TelemetryStore {
       rawWal = await readFile(this.walPath, 'utf8')
     } catch (err) {
       if (err && err.code === 'ENOENT') return 0
+      this.walReadFault = true
       this.logger?.warn?.(`[dsh-orchestrator] Failed to read telemetry WAL: ${err instanceof Error ? err.message : String(err)}`)
       return 0
     }
     const existingKeys = new Set()
     const existingSigs = new Map()
+    const existingStepsByKey = new Map()
     this.walConflicts = []
     for (const [sid, rec] of Object.entries(this.data.sessions)) {
       for (const st of (rec?.steps || [])) {
-        const k = this._stepDedupKey(sid, st)
-        existingKeys.add(k)
-        existingSigs.set(k, stepPayloadSignature(st))
+        const sig = stepPayloadSignature(st)
+        for (const k of stepIdentityKeys(sid, st)) {
+          existingKeys.add(k)
+          existingSigs.set(k, sig)
+          if (!existingStepsByKey.has(k)) existingStepsByKey.set(k, { sid, step: st })
+        }
       }
       for (const fk of (rec?.foldedWalKeys || [])) {
         existingKeys.add(fk)
@@ -740,7 +752,7 @@ export class TelemetryStore {
         }
       }
     }
-    const ENRICH_FIELDS = ['provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId', 'admissionId', 'reservationId']
+    const ENRICH_FIELDS = ['eventId', 'provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId', 'admissionId', 'reservationId']
     const extraThresholds = this._extraThresholds()
     const rawLines = rawWal.split('\n')
     const enrichBySeq = new Map()
@@ -816,6 +828,7 @@ export class TelemetryStore {
             target[field] = cleanVal
             touched = true
           } else if (target[field] !== cleanVal) {
+            delete target[field]
             target[`${field}Conflict`] = true
             touched = true
             conflicted = true
@@ -866,14 +879,35 @@ export class TelemetryStore {
           applyEnrich(sid, entry, patch || {}, conflicts)
         }
       }
-      const key = this._stepDedupKey(sid, entry)
+      const idKeys = stepIdentityKeys(sid, entry)
       const legacyKey = legacyStepDedupKey(sid, entry)
       const sig = stepPayloadSignature(entry)
-      const matchedKey = existingKeys.has(key)
-        ? key
-        : (legacyKey !== key && existingKeys.has(legacyKey) ? legacyKey : null)
+      const matchedKey = idKeys.find((k) => existingKeys.has(k))
+        ?? (legacyKey && existingKeys.has(legacyKey) ? legacyKey : null)
       if (matchedKey !== null) {
-        if (existingSigs.has(matchedKey) && !signaturesMatch(existingSigs.get(matchedKey), sig, entry)) {
+        const existingRef = existingStepsByKey.get(matchedKey)
+        const existingStep = existingRef?.step || null
+        if (existingStep && areStepsCompatibleSameEvent(existingStep, entry)) {
+          let enriched = false
+          for (const field of ['eventId', 'reasoningEffort', 'requestId', 'retryOfRequestId', 'providerRequestId', 'providerTraceId', 'providerBillingId', 'admissionId', 'reservationId']) {
+            const val = typeof entry[field] === 'string' && entry[field].trim() ? entry[field].trim() : null
+            if (val && !existingStep[field]) {
+              existingStep[field] = val
+              enriched = true
+            }
+          }
+          const updatedSig = stepPayloadSignature(existingStep)
+          for (const k of [...idKeys, ...stepIdentityKeys(sid, existingStep)]) {
+            existingKeys.add(k)
+            existingSigs.set(k, updatedSig)
+            if (!existingStepsByKey.has(k)) existingStepsByKey.set(k, existingRef)
+          }
+          if (enriched) {
+            this._walConflictOrEnrichTouched = true
+            this._summaryCache.delete(sid)
+          }
+        } else if (existingSigs.has(matchedKey) && !signaturesMatch(existingSigs.get(matchedKey), sig, entry)) {
+          this._walConflictOrEnrichTouched = true
           this.walConflicts.push({ sid, key: matchedKey })
           const hasArch = Boolean(this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid))
           if (hasArch) {
@@ -882,18 +916,11 @@ export class TelemetryStore {
           if (Object.hasOwn(this.data.sessions, sid)) {
             const rec = this.data.sessions[sid]
             rec.cumulativeIncomplete = true
-            const existingStep = Array.isArray(rec.steps)
-              ? rec.steps.find((s) => s && (this._stepDedupKey(sid, s) === matchedKey || legacyStepDedupKey(sid, s) === matchedKey))
-              : null
-            if (existingStep) {
-              for (const idField of ['admissionId', 'reservationId', 'providerRequestId', 'providerTraceId', 'reasoningEffort']) {
-                const a = typeof existingStep[idField] === 'string' && existingStep[idField].trim() ? existingStep[idField].trim() : null
-                const b = typeof entry[idField] === 'string' && entry[idField].trim() ? entry[idField].trim() : null
-                if (a !== b && (a !== null || b !== null)) {
-                  delete existingStep[idField]
-                  existingStep[`${idField}Conflict`] = true
-                }
-              }
+            const targetStep = existingStep || (Array.isArray(rec.steps)
+              ? rec.steps.find((s) => s && (stepIdentityKeys(sid, s).includes(matchedKey) || legacyStepDedupKey(sid, s) === matchedKey))
+              : null)
+            if (targetStep) {
+              clearDisputedStepAttribution(targetStep, entry)
             }
           } else if (!hasArch) {
             this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
@@ -903,12 +930,15 @@ export class TelemetryStore {
         }
         continue
       }
-      existingKeys.add(key)
-      existingSigs.set(key, sig)
       if (!Object.hasOwn(this.data.sessions, sid)) {
         this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [] }
       }
       const rec = this.data.sessions[sid]
+      for (const k of idKeys) {
+        existingKeys.add(k)
+        existingSigs.set(k, sig)
+        existingStepsByKey.set(k, { sid, step: entry })
+      }
       if (item.meta && typeof item.meta.parentSessionId === 'string' && item.meta.parentSessionId) {
         rec.parentSessionId = item.meta.parentSessionId
       }
@@ -1035,6 +1065,9 @@ export class TelemetryStore {
     if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
     if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
     const step = matches[0]
+    if (step.identityConflict === true) {
+      return { ok: false, reason: 'IDENTITY_CONFLICT' }
+    }
     if (step.admissionIdConflict === true || (step.admissionId && step.admissionId !== admissionId)) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
     }
@@ -1046,7 +1079,7 @@ export class TelemetryStore {
 
   /**
    * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
-   * Refuses conflicted or ambiguous targets WITHOUT writing back any identity fields.
+   * Validates the entire `(admissionId, reservationId)` pair atomically BEFORE mutating either field.
    */
   linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
@@ -1055,40 +1088,60 @@ export class TelemetryStore {
     if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     }
+    const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
     if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
     if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
     const step = matches[0]
+    if (step.identityConflict === true) {
+      return { ok: false, reason: 'IDENTITY_CONFLICT', sessionId, seq, admissionId: null, reservationId: null }
+    }
     if (step.admissionIdConflict === true) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT', sessionId, seq, admissionId: null, reservationId: step.reservationId || null }
     }
     if (step.reservationIdConflict === true) {
       return { ok: false, reason: 'RESERVATION_ID_CONFLICT', sessionId, seq, admissionId: step.admissionId || null, reservationId: null }
     }
+    const admConflict = Boolean(step.admissionId && step.admissionId !== admissionId)
+    const resConflict = Boolean(cleanRid && step.reservationId && step.reservationId !== cleanRid)
+    if (admConflict || resConflict) {
+      const patch = {}
+      if (admConflict) {
+        delete step.admissionId
+        step.admissionIdConflict = true
+        patch.admissionIdConflict = true
+        this.walConflicts.push({ sid: sessionId, key: `admission:${sessionId}:${seq}` })
+      }
+      if (resConflict) {
+        delete step.reservationId
+        step.reservationIdConflict = true
+        patch.reservationIdConflict = true
+        this.walConflicts.push({ sid: sessionId, key: `reservation:${sessionId}:${seq}` })
+      }
+      rec.cumulativeIncomplete = true
+      this._summaryCache.delete(sessionId)
+      if (!this.newerVersionDetected) {
+        this._enqueueWalAppend(`${JSON.stringify({ type: 'enrich', sid: sessionId, seq, patch })}\n`)
+      }
+      this.scheduleSave()
+      return {
+        ok: false,
+        reason: admConflict ? 'ADMISSION_ID_CONFLICT' : 'RESERVATION_ID_CONFLICT',
+        sessionId,
+        seq,
+        admissionId: step.admissionId || null,
+        reservationId: step.reservationId || null,
+      }
+    }
     const patch = {}
     if (!step.admissionId) {
       step.admissionId = admissionId
       patch.admissionId = admissionId
-    } else if (step.admissionId !== admissionId) {
-      delete step.admissionId
-      step.admissionIdConflict = true
-      patch.admissionIdConflict = true
-      rec.cumulativeIncomplete = true
-      this.walConflicts.push({ sid: sessionId, key: `admission:${sessionId}:${seq}` })
     }
-    if (typeof reservationId === 'string' && reservationId.trim()) {
-      const rid = reservationId.trim()
-      if (!step.reservationId) {
-        step.reservationId = rid
-        patch.reservationId = rid
-      } else if (step.reservationId !== rid) {
-        delete step.reservationId
-        step.reservationIdConflict = true
-        patch.reservationIdConflict = true
-        rec.cumulativeIncomplete = true
-        this.walConflicts.push({ sid: sessionId, key: `reservation:${sessionId}:${seq}` })
-      }
+    if (cleanRid && !step.reservationId) {
+      step.reservationId = cleanRid
+      patch.reservationId = cleanRid
     }
     if (Object.keys(patch).length > 0) {
       this._summaryCache.delete(sessionId)
@@ -1098,7 +1151,7 @@ export class TelemetryStore {
       this.scheduleSave()
     }
     return {
-      ok: !step.admissionIdConflict && !step.reservationIdConflict,
+      ok: true,
       sessionId,
       seq,
       admissionId: step.admissionId || null,
@@ -1250,7 +1303,8 @@ export class TelemetryStore {
     if (meta && typeof meta.workerKind === 'string' && meta.workerKind) {
       rec.workerKind = meta.workerKind
     }
-    const entryKey = this._stepDedupKey(sessionId, entry)
+    const entryKeys = stepIdentityKeys(sessionId, entry)
+    const entryKey = entryKeys[0]
     const legacyKey = legacyStepDedupKey(sessionId, entry)
     const entrySig = stepPayloadSignature(entry)
     if (entry.eventId || entry.seq !== undefined) {
@@ -1258,24 +1312,35 @@ export class TelemetryStore {
         ? container.foldedWalSignatures[k]
         : null)
       const lookupKey = (container, k) => Boolean(Array.isArray(container?.foldedWalKeys) && container.foldedWalKeys.includes(k))
-      const existingMatch = rec.steps.find((st) => this._stepDedupKey(sessionId, st) === entryKey)
+      const existingMatch = rec.steps.find((st) => stepIdentityKeys(sessionId, st).some((k) => entryKeys.includes(k)))
       const arch = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
         ? this.data.archivedLedgers[sessionId]
         : null
+      const candidateKeys = [...new Set([...entryKeys, legacyKey])]
       const matchSig = existingMatch
         ? stepPayloadSignature(existingMatch)
-        : (lookupSig(rec, entryKey)
-          ?? lookupSig(arch, entryKey)
-          ?? (legacyKey !== entryKey ? (lookupSig(rec, legacyKey) ?? lookupSig(arch, legacyKey)) : null))
+        : candidateKeys.map((k) => lookupSig(rec, k) ?? lookupSig(arch, k)).find((v) => v !== null) ?? null
       const hasKnownKey = Boolean(existingMatch)
         || matchSig !== null
-        || lookupKey(rec, entryKey)
-        || lookupKey(arch, entryKey)
-        || (legacyKey !== entryKey && (lookupKey(rec, legacyKey) || lookupKey(arch, legacyKey)))
+        || candidateKeys.some((k) => lookupKey(rec, k) || lookupKey(arch, k))
       if (hasKnownKey) {
-        if (matchSig !== null && !signaturesMatch(matchSig, entrySig, entry)) {
+        if (existingMatch && areStepsCompatibleSameEvent(existingMatch, entry)) {
+          let enriched = false
+          for (const field of ['eventId', 'reasoningEffort', 'requestId', 'retryOfRequestId', 'providerRequestId', 'providerTraceId', 'providerBillingId', 'admissionId', 'reservationId']) {
+            const val = typeof entry[field] === 'string' && entry[field].trim() ? entry[field].trim() : null
+            if (val && !existingMatch[field]) {
+              existingMatch[field] = val
+              enriched = true
+            }
+          }
+          if (enriched) {
+            this._summaryCache.delete(sessionId)
+            this.scheduleSave()
+          }
+        } else if (matchSig !== null && !signaturesMatch(matchSig, entrySig, entry)) {
           if (!Array.isArray(this.walConflicts)) this.walConflicts = []
           this.walConflicts.push({ sid: sessionId, key: entryKey })
+          if (existingMatch) clearDisputedStepAttribution(existingMatch, entry)
           rec.cumulativeIncomplete = true
           if (arch) arch.cumulativeIncomplete = true
           if (arch && !hadActiveSession) delete this.data.sessions[sessionId]

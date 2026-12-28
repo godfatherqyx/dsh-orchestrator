@@ -505,6 +505,7 @@ export class OrchestratorController {
   _dispatchWorkerNotice(pid, w, parentAgent, subagents, { kind, text }) {
     if (!parentAgent || !subagents || typeof subagents.sendMessage !== 'function') return
     if (!w?.workerId) return
+    if (this._checkControlledDispatchAllowed?.(pid)?.ok === false) return
     let ac = this._workerNoticeControllers.get(w.workerId)
     if (!ac || ac.signal.aborted) {
       ac = new AbortController()
@@ -1290,6 +1291,10 @@ export class OrchestratorController {
     if (this._inactiveAgent(agent) || this.runtime.get(agent.id)?.guardStop) return { kind: 'reject', reason: 'inactive_turn' }
 
     const sessionId = agent.id
+    const controlledGate = this._checkControlledDispatchAllowed?.(sessionId)
+    if (controlledGate && controlledGate.ok === false) {
+      return { kind: 'reject', reason: controlledGate.code || 'ORCHESTRATOR_REQUEST_LIMIT' }
+    }
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) return decision
 
@@ -1672,6 +1677,9 @@ export class OrchestratorController {
       const state = this.store.getSession(sessionId)
       const callId = event.data?.callId ?? event.data?.toolCallId
       const name = String(event.data?.name || '')
+      if (rt.currentStepToolCalls instanceof Map && name) {
+        rt.currentStepToolCalls.set(callId || `anon:${rt.currentStepToolCalls.size}`, name)
+      }
       const rawArgs = event.data?.arguments ?? event.data?.args
       if ((!state || state.phase === 'planning') && !rt.plannerSelfExecuting) {
         const parsedArgs = typeof rawArgs === 'string'
@@ -1791,7 +1799,16 @@ export class OrchestratorController {
     }
     if (event.type === 'assistant/message') {
       rt.lastAssistantMessageStep = event.data?.step ?? null
+      rt.observedAssistantMessagesInTurn = (rt.observedAssistantMessagesInTurn || 0) + 1
       const state = this.store.getSession(sessionId)
+      const msgContent = event.data?.message?.content
+      const hasVisibleText = typeof msgContent === 'string'
+        ? msgContent.trim().length > 0
+        : (Array.isArray(msgContent) && msgContent.some((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim().length > 0))
+      const msgHasToolCalls = Array.isArray(msgContent) && msgContent.some((b) => typeof b?.type === 'string' && /tool/i.test(b.type))
+      if (hasVisibleText && !msgHasToolCalls && rt.contract && (state?.phase === 'executing' || rt.plannerSelfExecuting)) {
+        rt.visibleDeliveryWorkRev = rt.contract.workRev
+      }
       if (!state || state.phase === 'planning') {
         rt.lastPlannerStepTs = Date.now()
         const src = event.data?.message?.source
@@ -2087,6 +2104,7 @@ export class OrchestratorController {
     }
 
     if (event.type !== 'step/end') return
+    rt.currentStepToolCalls?.clear()
     if (this.isContractExecutionActive(sessionId) && !rt.contractCancelled) {
       this.contractRuntime.onStepEnd(sessionId, effective, rt, event.data?.step ?? null)
     }
@@ -2810,6 +2828,10 @@ export class OrchestratorController {
     if (this._inactiveAgent(exec?.agent) || this.runtime.get(exec?.agent?.id)?.guardStop) {
       return Promise.resolve({ ok: false, action: args?.action, error: 'Inactive turn; no contract action allowed.' })
     }
+    const controlledGate = this._checkControlledDispatchAllowed?.(exec?.agent?.id)
+    if (controlledGate && controlledGate.ok === false) {
+      return Promise.resolve({ ok: false, action: args?.action, error: controlledGate.code || 'ORCHESTRATOR_REQUEST_LIMIT' })
+    }
     if (args?.action === 'submit') this._deliveries.delete(this.runtime.get(exec?.agent?.id))
     return this.contractRuntime.executeContract(args, exec)
   }
@@ -2835,6 +2857,10 @@ export class OrchestratorController {
   }
 
   async #runHandoff(args, exec, agent, sessionId) {
+    const controlledGate = this._checkControlledDispatchAllowed?.(sessionId)
+    if (controlledGate && controlledGate.ok === false) {
+      throw Object.assign(new Error('ORCHESTRATOR_REQUEST_LIMIT: host model attempt limit reached.'), { code: 'ORCHESTRATOR_REQUEST_LIMIT' })
+    }
     const effective = this.store.getEffective(sessionId)
     if (!this.isReady(effective)) {
       throw new Error('DSH Orchestrator is not enabled or Planner/Executor models are not configured.')

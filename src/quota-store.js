@@ -58,6 +58,51 @@ function sanitizeAdmissions(admissions) {
   return out.slice(-20)
 }
 
+function sanitizeIdList(list, maxLen = 200) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const raw of list) {
+    if (typeof raw !== 'string') continue
+    const id = raw.trim()
+    if (!id || !ADMISSION_HEX_RE.test(id) || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out.slice(-maxLen)
+}
+
+export function sanitizeControlledSessions(raw) {
+  const out = Object.create(null)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
+  for (const [sid, val] of Object.entries(raw)) {
+    if (typeof sid !== 'string' || !sid.trim() || sid.length > 128 || unsafe.has(sid)) continue
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue
+    const entry = {
+      sessionId: sid,
+      locked: Boolean(val.locked),
+      coldStartLocked: Boolean(val.coldStartLocked),
+      lockReason: typeof val.lockReason === 'string' && val.lockReason.trim() ? val.lockReason.trim().slice(0, 128) : null,
+      faulted: Boolean(val.faulted),
+      externalTransportStopConfirmed: val.externalTransportStopConfirmed === true
+        ? true
+        : (val.externalTransportStopConfirmed === false ? false : null),
+      admissionIds: sanitizeIdList(val.admissionIds),
+      pendingAdmissionIds: sanitizeIdList(val.pendingAdmissionIds),
+      updatedAt: typeof val.updatedAt === 'number' && Number.isFinite(val.updatedAt) ? val.updatedAt : Date.now(),
+    }
+    if (typeof val.recoveredAt === 'number' && Number.isFinite(val.recoveredAt)) {
+      entry.recoveredAt = val.recoveredAt
+    }
+    if (typeof val.recoveryReason === 'string' && val.recoveryReason.trim()) {
+      entry.recoveryReason = val.recoveryReason.trim().slice(0, 240)
+    }
+    out[sid] = entry
+  }
+  return out
+}
+
 /**
  * Persistent host-wide `maxHostModelAttempts` counter (`<storageDir>/host-quota.json`).
  * Atomic writes via temp file + rename.
@@ -232,6 +277,7 @@ export class HostQuotaStore {
       }
       this.writeFault = Boolean(parsed.writeFault)
       this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
+      const controlledSessions = sanitizeControlledSessions(parsed.controlledSessions)
       if (!this.writeFault) this._recordTrustedIdentity(parsed.used)
       return {
         corrupt: false,
@@ -244,6 +290,7 @@ export class HostQuotaStore {
         blocked: parsed.blocked,
         events: sanitizeEvents(parsed.events),
         admissions: sanitizeAdmissions(parsed.admissions),
+        controlledSessions,
       }
     } catch {
       this.corrupt = true
@@ -356,7 +403,7 @@ export class HostQuotaStore {
   }
 
   /** Synchronously persist quota state before upstream dispatch (crash-safe). */
-  saveSync({ used, blocked, events, admissions = [], writeFault = false, writeFaultReason = null }) {
+  saveSync({ used, blocked, events, admissions = [], controlledSessions = null, writeFault = false, writeFaultReason = null }) {
     if (this.protectDiskLedger) {
       this.saveSidecarFaultSync({ blocked, reason: writeFaultReason || this.writeFaultReason || 'PROTECTED', usedFloor: used })
       return
@@ -370,6 +417,8 @@ export class HostQuotaStore {
       this.writeFaultReason = null
     }
     const safeAdmissions = sanitizeAdmissions(admissions)
+    const safeControlled = controlledSessions ? sanitizeControlledSessions(controlledSessions) : null
+    const hasControlled = Boolean(safeControlled && Object.keys(safeControlled).length > 0)
     const payload = this.corrupt
       ? JSON.stringify({
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -385,16 +434,19 @@ export class HostQuotaStore {
           blocked: safeBlocked,
           events: sanitizeEvents(events),
           ...(safeAdmissions.length > 0 ? { admissions: safeAdmissions } : {}),
+          ...(hasControlled ? { controlledSessions: safeControlled } : {}),
           ...(this.writeFault ? { writeFault: true, writeFaultReason: this.writeFaultReason } : {}),
           updatedAt: Date.now(),
         }, null, 2)
     this._atomicWriteSync(payload)
   }
 
-  scheduleSave({ used, blocked, events, writeFault = false, writeFaultReason = null }) {
+  scheduleSave({ used, blocked, events, controlledSessions = null, writeFault = false, writeFaultReason = null }) {
     const safeBlocked = Number.isSafeInteger(blocked) && blocked >= 0 ? blocked : 0
     const nextFault = Boolean(writeFault || this.writeFault)
     const nextReason = nextFault ? (typeof writeFaultReason === 'string' ? writeFaultReason : (this.writeFaultReason || 'WRITE_FAILED')) : null
+    const safeControlled = controlledSessions ? sanitizeControlledSessions(controlledSessions) : null
+    const hasControlled = Boolean(safeControlled && Object.keys(safeControlled).length > 0)
     const payload = this.corrupt
       ? JSON.stringify({
           schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -408,6 +460,7 @@ export class HostQuotaStore {
           used: Number.isSafeInteger(used) && used >= 0 ? used : 0,
           blocked: safeBlocked,
           events: sanitizeEvents(events),
+          ...(hasControlled ? { controlledSessions: safeControlled } : {}),
           ...(nextFault ? { writeFault: true, writeFaultReason: nextReason } : {}),
           updatedAt: Date.now(),
         }, null, 2)
@@ -465,6 +518,7 @@ export class HostQuotaStore {
     let diskUsed = 0
     let diskBlocked = 0
     let diskAdmissions = []
+    let diskControlledSessions = Object.create(null)
     let needsBackup = false
     try {
       diskRaw = await readFile(this.filePath, 'utf8')
@@ -478,6 +532,7 @@ export class HostQuotaStore {
             diskUsed = Number.isSafeInteger(parsed.used) && parsed.used >= 0 ? parsed.used : this._extractUsedFloor(diskRaw)
             diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
             diskAdmissions = sanitizeAdmissions(parsed.admissions)
+            diskControlledSessions = sanitizeControlledSessions(parsed.controlledSessions)
           }
           if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION || (parsed.corruptLocked !== true && (!Number.isSafeInteger(parsed.used) || !Array.isArray(parsed.events)))) {
             needsBackup = true
@@ -556,12 +611,14 @@ export class HostQuotaStore {
       ...diskAdmissions,
       ...(Array.isArray(inMemoryAdmissions) ? inMemoryAdmissions : []),
     ])
+    const hasDiskControlled = Object.keys(diskControlledSessions).length > 0
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
       used: preservedUsed,
       blocked: preservedBlocked,
       events: synthEvents,
       ...(preservedAdmissions.length > 0 ? { admissions: preservedAdmissions } : {}),
+      ...(hasDiskControlled ? { controlledSessions: diskControlledSessions } : {}),
       updatedAt: Date.now(),
     }, null, 2)
     await this._atomicWrite(payload)
@@ -625,6 +682,30 @@ export class HostQuotaStore {
       this.lastAuditError = err instanceof Error ? err.message : String(err)
       return { ok: false, error: this.lastAuditError }
     }
+  }
+
+  /** Synchronously read all admission IDs recorded in the append-only audit log. */
+  readAuditAdmissionIdsSync() {
+    const ids = new Set()
+    let readFault = false
+    try {
+      const raw = readFileSync(this.auditFilePath, 'utf8')
+      for (const line of raw.split('\n')) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const parsed = JSON.parse(trimmed)
+          if (typeof parsed?.admissionId === 'string' && ADMISSION_HEX_RE.test(parsed.admissionId.trim())) {
+            ids.add(parsed.admissionId.trim())
+          }
+        } catch {
+          readFault = true
+        }
+      }
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') readFault = true
+    }
+    return { ids, readFault }
   }
 
   async flush() {

@@ -127,6 +127,10 @@ export function createContractRuntimeFields() {
     contractWriteLocked: false,
     contractEscalation: null,
     contractAwaitingReview: false,
+    observedAssistantMessagesInTurn: 0,
+    visibleDeliveryWorkRev: null,
+    lastReviewConclusion: null,
+    currentStepToolCalls: new Map(),
     contractToolCallBindings: new Map(),
     contractCheckCallMap: new Map(),
     contractCallOwners: new Map(),
@@ -177,6 +181,10 @@ export function resetContractRuntimeFields(rt) {
   rt.contractWriteLocked = false
   rt.contractEscalation = null
   rt.contractAwaitingReview = false
+  rt.observedAssistantMessagesInTurn = 0
+  rt.visibleDeliveryWorkRev = null
+  rt.lastReviewConclusion = null
+  rt.currentStepToolCalls?.clear()
   rt.contractCheckCallMap?.clear()
   rt.contractCallOwners?.clear()
 }
@@ -1166,6 +1174,11 @@ export class ContractRuntime {
         startInputDigests: mapped.startInputDigests || null,
         inputDigests: currentTargetDigests,
         cwd: resolvedResultCwd,
+        callCwd,
+        reportedCwd: structCwd,
+        explicitCallWorkdir: Boolean(mapped.explicitCallWorkdir),
+        requireTrustedCwd: true,
+        strictMode: Boolean(this.controller?.isStrictAgent?.(this.controller?._agents?.get?.(rt.contract.sessionId || event?.sessionId || ''))),
         workspaceRoot: rt.workspaceRoot || '',
       })
       if (res?.inputDrift) {
@@ -1255,6 +1268,112 @@ export class ContractRuntime {
     if (rt?.guardStop) return false
     if (!this.contracts || !rt?.contract || !rt?.contractTracker) return true
     return this.contracts.saveSession(sessionId, this.stateRecord(rt, extra))
+  }
+
+  /**
+   * Pure read-only pre-check deciding whether an approved review may hand the
+   * turn back to the host via `exec.concludeTurn()`. Never writes `done/verified`
+   * and never calls `runTurnStopping`; the host's natural `agent/turn-stopping`
+   * re-validates and commits. Any uncertainty returns a reason (no conclusion).
+   */
+  async evaluateReviewTurnConclusion({ agent, exec, rt, sessionId, contract, window }) {
+    if (typeof exec?.concludeTurn !== 'function') return { ok: false, reason: 'host_conclude_unsupported' }
+    const effective = this.store.getEffective(sessionId)
+    if ((effective?.contractMode || 'off') !== 'on') return { ok: false, reason: 'contract_mode_not_on' }
+    const live = () => !exec?.signal?.aborted && !rt.contractCancelled && this.reviewCurrent(agent, rt, window)
+      && rt.contract === contract && window.approval === rt.contractLatestReview
+      && rt.contractLatestReview?.verdict === 'approved'
+      && rt.contractLatestReview.contractRev === contract.contractRev && rt.contractLatestReview.workRev === contract.workRev
+    if (!live()) return { ok: false, reason: 'review_not_current' }
+    if (Array.isArray(agent?.inbox?.nextStep) && agent.inbox.nextStep.length > 0) return { ok: false, reason: 'pending_input' }
+    if (rt.contractPendingActionId) return { ok: false, reason: 'pending_action' }
+    const tracker = rt.contractTracker
+    if (!tracker) return { ok: false, reason: 'no_tracker' }
+    const activeWriters = this.workers.countRunning(sessionId)
+      + (this.controller._hasUnmanagedRunningSubagent?.(sessionId, rt) ? 1 : 0)
+    if (activeWriters > 0) return { ok: false, reason: 'active_workers' }
+    if (rt.contractUnknownSideEffects || (rt.contractBackgroundChecks?.size || 0) > 0) return { ok: false, reason: 'unknown_side_effects' }
+    if ((rt.verifyPendingCalls?.size || 0) > 0 || (rt.contractPendingWriteCalls?.size || 0) > 0) return { ok: false, reason: 'in_flight' }
+    // The review call must be the ONLY tool call in its batch.
+    const calls = rt.currentStepToolCalls instanceof Map ? [...rt.currentStepToolCalls.values()] : []
+    if (calls.length !== 1 || calls[0] !== CONTRACT_TOOL) return { ok: false, reason: 'sibling_tool_calls' }
+    if (rt.visibleDeliveryWorkRev !== contract.workRev) return { ok: false, reason: 'no_visible_delivery' }
+    let summary = tracker.summarize({ latestReview: rt.contractLatestReview, contractRev: contract.contractRev, workRev: contract.workRev })
+    if (summary.inFlightCount > 0) return { ok: false, reason: 'in_flight' }
+    if (!sameReviewFiles(window.files, captureReviewFiles(rt.workspaceRoot, contract))) return { ok: false, reason: 'review_evidence_changed' }
+    if ((contract.writeTargets || []).length > 0 && rt.workspaceRoot) {
+      const digests = await checkInputDigests(rt.workspaceRoot, contract)
+      if (!live()) return { ok: false, reason: 'review_not_current' }
+      if (!digests.ok) return { ok: false, reason: 'input_unconfirmed' }
+      const passed = [
+        ...[...tracker.checks.values()].filter((c) => c.when !== 'before' && c.status === EVIDENCE_STATUS.PASSED),
+        ...(tracker.regression?.status === EVIDENCE_STATUS.PASSED ? [tracker.regression] : []),
+      ]
+      for (const c of passed) {
+        const expected = rt.contractCheckVerifiedDigests?.get(c.id) || rt.contractLastVerifiedDigests
+        if (expected && !digestsEqual(expected, digests.digests)) return { ok: false, reason: 'external_file_modified' }
+      }
+    }
+    const modFiles = [...(rt.modifiedFiles || []), ...(rt.plannerSelfModifiedFiles || [])]
+    const cov = analyzePlanCoverage(contract.writeTargets, modFiles, rt.workspaceRoot)
+    const oobFiles = this.controller._filterExistingOutOfBounds(cov.outOfBoundsFiles, rt.workspaceRoot)
+    const current = await scanFilesystemArtifactDigests(rt.workspaceRoot)
+    if (!live()) return { ok: false, reason: 'review_not_current' }
+    const artifactVerdict = evaluateRequestedDeliverables({
+      requested: contract.requestedArtifacts, baseline: contract.artifactBaseline, current, plan: contract.executionPlan,
+    })
+    if (artifactVerdict.state !== 'satisfied') return { ok: false, reason: 'artifact_unsatisfied' }
+    const boundsViolation = oobFiles.length > 0 || artifactVerdict.reasons.includes('untracked_test_artifacts')
+    const testAudit = detectTouchedTestFiles(modFiles, contract.writeTargets, rt.workspaceRoot)
+    const risksEval = evaluateContractRisks({
+      outOfBounds: boundsViolation,
+      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
+      userEditConflict: tracker.userEditConflict,
+    })
+    const spin = evaluateContractSpin({ stepsWithoutProgress: rt.contractStepsWithoutProgress || 0 })
+    const reviewerRoute = effective.reviewer || null
+    const reviewerAvail = reviewerRoute ? validateRouteAvailable(this.llm, reviewerRoute) : { ok: false }
+    summary = tracker.summarize({ latestReview: rt.contractLatestReview, contractRev: contract.contractRev, workRev: contract.workRev })
+    const decision = decide({
+      owner: contract.owner,
+      checks: [...tracker.checks.values()],
+      itemStates: summary.itemStates,
+      regressionStatus: summary.regressionStatus,
+      hasRegressionCommand: Boolean(tracker.regression?.command),
+      inFlightCalls: summary.inFlightCount,
+      unknownSideEffects: false,
+      userEditConflict: tracker.userEditConflict,
+      cancelled: false,
+      reviewFailure: window?.failure,
+      approvalInvalid: rt.contractApprovalInvalid || rt.checkPlanGate?.isolationUnavailable,
+      singleUsePlanConsumed: !!contract.executionPlan && rt.checkDispatch?.state === 'result',
+      permissionDenied: rt.contractPermissionDenied,
+      missingCredentials: rt.contractMissingCreds,
+      envBlocked: (summary.envBlockedCheckIds?.length || 0) > 0 || Boolean(summary.regressionEnvBlocked),
+      regressionEnvBlocked: Boolean(summary.regressionEnvBlocked),
+      transientInfraError: rt.contractTransientInfraError,
+      outOfBounds: boundsViolation,
+      artifactVerdict,
+      suspiciousTestWeakening: testAudit.undeclaredTestFiles.length > 0,
+      unresolvedRisks: risksEval.unresolved,
+      remainingActions: rt.contractQuotas,
+      dedupedFailures: rt.contractDedupedFailures,
+      adjudicationDone: rt.contractAdjudicationDone,
+      spinEscalated: spin.state === 'escalate',
+      latestReview: rt.contractLatestReview,
+      workRev: contract.workRev,
+      contractRev: contract.contractRev,
+      finalReviewPolicy: effective.finalReview,
+      contractReviewHint: contract.reviewHint,
+      userRequestedReview: Boolean(rt.contractUserRequestedReview || contract.userRequestedReview),
+      dedicatedReviewerConfigured: Boolean(reviewerRoute),
+      dedicatedReviewerAvailable: Boolean(reviewerRoute && reviewerAvail.ok),
+      reviewRoundsUsed: rt.reviewRoundsInTurn || 0,
+      existingReviewCap: this.controller.maxFinalReviewRounds,
+    })
+    if (decision?.action !== 'deliver_done') return { ok: false, reason: `decision_${decision?.action || 'unknown'}` }
+    if (!live()) return { ok: false, reason: 'review_not_current' }
+    return { ok: true }
   }
 
   stateRecord(rt, extra) {
@@ -2362,7 +2481,10 @@ export class ContractRuntime {
       }
       if (!current()) return fail('review_expired')
       if (!unchanged()) return fail('review_evidence_changed')
-      window.saving = this.persistState(sessionId, { ...rt, contractLatestReview: res.reviewRecord }).catch(() => false)
+      window.saving = this.persistState(sessionId, { ...rt, contractLatestReview: res.reviewRecord }, {
+        workStatus: 'reviewing',
+        verificationStatus: 'pending_review',
+      }).catch(() => false)
       const saved = await window.saving
       window.saving = null
       if (saved !== true) return fail('review_persist_failed')
@@ -2373,7 +2495,26 @@ export class ContractRuntime {
       rt.contractStepHadProgress = true
       if (res.reviewRecord.verdict === 'changes_requested') {
         rt.hadReviewReworkInTurn = true
+        rt.visibleDeliveryWorkRev = null
         if (window.files) returnedFiles.set(rt, { files: window.files, writes: new Set() })
+      }
+      let turnConcluded = false
+      if (res.reviewRecord.verdict === 'approved') {
+        let verdict
+        try {
+          verdict = await this.evaluateReviewTurnConclusion({ agent, exec, rt, sessionId, contract, window })
+        } catch {
+          verdict = { ok: false, reason: 'conclusion_check_failed' }
+        }
+        if (verdict.ok) {
+          try {
+            exec.concludeTurn()
+            turnConcluded = true
+          } catch {
+            turnConcluded = false
+          }
+        }
+        rt.lastReviewConclusion = { concluded: turnConcluded, reason: verdict.ok ? null : verdict.reason }
       }
       return {
         ok: true,
@@ -2381,7 +2522,7 @@ export class ContractRuntime {
         taskId: rt.contract.taskId,
         contractRev: rt.contract.contractRev,
         workRev: rt.contract.workRev,
-        summary: `Review ${res.reviewRecord.verdict}`,
+        summary: `Review ${res.reviewRecord.verdict}${turnConcluded ? ' (turn concluded)' : ''}`,
       }
     }
 

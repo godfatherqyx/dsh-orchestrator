@@ -45,6 +45,71 @@ export function stepDedupKey(sessionId, entry) {
   ])
 }
 
+export function stepIdentityKeys(sessionId, entry) {
+  const sid = String(sessionId || '')
+  const keys = []
+  if (entry && typeof entry === 'object') {
+    const gid = typeof entry.eventId === 'string' && entry.eventId.trim()
+      ? entry.eventId.trim()
+      : (typeof entry.id === 'string' && entry.id.trim() ? entry.id.trim() : null)
+    if (gid !== null) keys.push(JSON.stringify(['gid', sid, gid]))
+    if (typeof entry.seq === 'number' && Number.isSafeInteger(entry.seq) && entry.seq >= 0) {
+      keys.push(JSON.stringify(['seq', sid, entry.seq]))
+    }
+  }
+  if (keys.length === 0) keys.push(stepDedupKey(sessionId, entry))
+  return keys
+}
+
+export function areStepsCompatibleSameEvent(existing, incoming) {
+  if (!existing || !incoming || typeof existing !== 'object' || typeof incoming !== 'object') return false
+  const cleanStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const roleA = existing.role === 'planner' || existing.role === 'executor' || existing.role === 'reviewer' ? existing.role : 'single'
+  const roleB = incoming.role === 'planner' || incoming.role === 'executor' || incoming.role === 'reviewer' ? incoming.role : 'single'
+  if (roleA !== roleB) return false
+  if (String(existing.provider || '') !== String(incoming.provider || '')) return false
+  if (String(existing.model || '') !== String(incoming.model || '')) return false
+  if ((ledgerNum(existing.turn) || 1) !== (ledgerNum(incoming.turn) || 1)) return false
+  if ((ledgerNum(existing.step) || 1) !== (ledgerNum(incoming.step) || 1)) return false
+  if (Boolean(existing.isAttempt) !== Boolean(incoming.isAttempt)) return false
+  const uiA = ledgerNum(existing.uncachedInput)
+  const uiB = ledgerNum(incoming.uncachedInput)
+  const crA = ledgerNum(existing.cacheRead)
+  const crB = ledgerNum(incoming.cacheRead)
+  const cwA = ledgerNum(existing.cacheWrite)
+  const cwB = ledgerNum(incoming.cacheWrite)
+  const biA = ledgerNum(existing.billedInput ?? (uiA + crA + cwA))
+  const biB = ledgerNum(incoming.billedInput ?? (uiB + crB + cwB))
+  if (uiA !== uiB || crA !== crB || cwA !== cwB || biA !== biB) return false
+  if (ledgerNum(existing.output) !== ledgerNum(incoming.output)) return false
+  if (ledgerNum(existing.reasoningTokens) !== ledgerNum(incoming.reasoningTokens)) return false
+  for (const field of ['eventId', 'reasoningEffort', 'requestId', 'retryOfRequestId', 'providerRequestId', 'providerTraceId', 'providerBillingId', 'admissionId', 'reservationId']) {
+    const a = cleanStr(existing[field])
+    const b = cleanStr(incoming[field])
+    if (a !== null && b !== null && a !== b) return false
+  }
+  const idxA = typeof existing.attemptIndex === 'number' && Number.isSafeInteger(existing.attemptIndex) && existing.attemptIndex > 0 ? existing.attemptIndex : null
+  const idxB = typeof incoming.attemptIndex === 'number' && Number.isSafeInteger(incoming.attemptIndex) && incoming.attemptIndex > 0 ? incoming.attemptIndex : null
+  if (idxA !== null && idxB !== null && idxA !== idxB) return false
+  return true
+}
+
+export function clearDisputedStepAttribution(step, incoming = null) {
+  if (!step || typeof step !== 'object') return
+  step.identityConflict = true
+  const cleanStr = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  for (const field of ['eventId', 'admissionId', 'reservationId', 'providerRequestId', 'providerTraceId', 'reasoningEffort']) {
+    if (incoming && typeof incoming === 'object') {
+      const a = cleanStr(step[field])
+      const b = cleanStr(incoming[field])
+      if (a !== b && (a !== null || b !== null)) {
+        step[`${field}Conflict`] = true
+      }
+    }
+    if (field in step) delete step[field]
+  }
+}
+
 export function legacyStepDedupKey(sessionId, entry) {
   const eid = extractStableEventId(entry)
   if (eid !== null) {
@@ -255,7 +320,12 @@ export function foldOverflowSteps(rec, maxSteps, { sessionId = '', extraThreshol
   for (const s of overflow) {
     foldStepIntoBuckets(rec.prunedBuckets, s, extraThresholds)
     rec.prunedStepCount = ledgerNum(rec.prunedStepCount) + 1
-    if (sessionId) recordFoldedWalKey(rec, stepDedupKey(sessionId, s), stepPayloadSignature(s))
+    if (sessionId) {
+      const sig = stepPayloadSignature(s)
+      for (const dk of stepIdentityKeys(sessionId, s)) {
+        recordFoldedWalKey(rec, dk, sig)
+      }
+    }
   }
 }
 
@@ -334,9 +404,11 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         foldStepIntoBuckets(ledgerBuckets, s, extraThresholds)
         if (parentFolded) foldStepIntoBuckets(postLegacyBuckets, s, extraThresholds)
         prunedStepCount += 1
-        const dk = stepDedupKey(k, s)
-        if (!foldedWalKeys.includes(dk)) foldedWalKeys.push(dk)
-        foldedWalSignatures[dk] = stepPayloadSignature(s)
+        const sig = stepPayloadSignature(s)
+        for (const dk of stepIdentityKeys(k, s)) {
+          if (!foldedWalKeys.includes(dk)) foldedWalKeys.push(dk)
+          foldedWalSignatures[dk] = sig
+        }
       }
       const foldedChildIds = Array.isArray(evicted.foldedChildIds) ? evicted.foldedChildIds.slice() : []
       if (prevArch) {

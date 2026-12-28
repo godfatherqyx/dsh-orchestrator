@@ -1,4 +1,5 @@
 import { formatRoute } from './catalog.js'
+import { normalizeEffectiveCheckCwd } from './contract.js'
 
 export const CONTRACT_APPROVAL_QUESTION_ID = 'orchestrator-plan-review'
 export const CONTRACT_APPROVE_LABEL = 'Approve'
@@ -31,7 +32,7 @@ export function formatContractApprovalDetail(contract, planText = '') {
     : ''
   const checks = Array.isArray(contract?.checks) ? contract.checks : []
   const checkParts = checks.map((c) => {
-    const cwdPart = `cwd: ${c.cwd || '.'}`
+    const cwdPart = `cwd: ${normalizeEffectiveCheckCwd(c.cwd)}`
     const cmdPart = c.command ? `: ${c.command}` : ' [late-bind pending]'
     return `${c.id}(${c.when}, ${cwdPart})${cmdPart}`
   })

@@ -92,6 +92,8 @@ export const HOST_FIELDS = Object.freeze([
   { key: 'overridePersisted', kind: 'boolean', defaultValue: false, doc: 'Let host config override persisted global settings.' },
   { key: 'maxHostModelAttempts', kind: 'int', min: 1, max: Number.MAX_SAFE_INTEGER, doc: 'Dedicated host only: shared llm/stream attempt cap per plugin lifetime, including retries and auxiliary calls. Omit for no cap.' },
   { key: 'persistHostQuota', kind: 'boolean', defaultValue: false, doc: 'Persist maxHostModelAttempts usage across restarts in storageDir/host-quota.json.' },
+  { key: 'strictAdmissionGate', kind: 'boolean', defaultValue: false, doc: 'Dedicated host only: fail closed and lock the controlled session if quota, audit, receipt, or pre-dispatch persistence fails or on cold restart with unresolved records.' },
+  { key: 'controlledSessionId', kind: 'string', optional: true, doc: 'Dedicated host only: optional session ID bound to strictAdmissionGate cold-start lock and pre-dispatch admission persistence.' },
   { key: 'createOnlyTarget', kind: 'string', optional: true, doc: 'Dedicated single-task native host only: canonical local absolute path for exclusive creation. Omit to keep ordinary tool policy.' },
   { key: 'storageDir', kind: 'string', doc: 'Override the JSON storage directory (defaults to $DSH_HOME/storages/dsh-orchestrator).' },
 ])

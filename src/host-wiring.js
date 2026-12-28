@@ -446,8 +446,16 @@ function extractRouteFromModel(modelLike) {
   return effort ? { provider, model, reasoningEffort: effort } : { provider, model }
 }
 
+function isSyncConfirmedOk(res) {
+  return Boolean(res && typeof res === 'object' && typeof res.then !== 'function' && res.ok === true)
+}
+
 // One dedicated host, one plugin lifetime. Cordis owns this listener, not any Agent.
 function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
+  const strictAdmissionGate = quotaPersistence?.strictAdmissionGate === true
+  const controlledSessionId = typeof quotaPersistence?.controlledSessionId === 'string' && quotaPersistence.controlledSessionId.trim()
+    ? quotaPersistence.controlledSessionId.trim().slice(0, 128)
+    : null
   // Optional Schemastery fields preserve explicit null; only omission disables the cap.
   const enabled = limit !== undefined
   if (enabled && (!Number.isSafeInteger(limit) || limit < 1)) {
@@ -468,7 +476,79 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   let uncommittedFault = false
   let protectDiskLedger = Boolean(enabled && quotaPersistence?.protectDiskLedger)
   let live = true
-  const currentRemaining = () => (corruptLocked || readFaultLocked || writeFault) ? 0 : Math.max(0, limit - used)
+  const currentRemaining = () => (corruptLocked || readFaultLocked || writeFault) ? 0 : Math.max(0, (limit ?? 0) - used)
+  const controlledSessions = new Map()
+  if (quotaPersistence?.controlledSessions && typeof quotaPersistence.controlledSessions === 'object') {
+    for (const [sid, val] of Object.entries(quotaPersistence.controlledSessions)) {
+      if (!sid || !val || typeof val !== 'object') continue
+      const entry = {
+        sessionId: sid,
+        locked: Boolean(val.locked),
+        coldStartLocked: Boolean(val.coldStartLocked),
+        lockReason: typeof val.lockReason === 'string' && val.lockReason ? val.lockReason : null,
+        faulted: Boolean(val.faulted),
+        externalTransportStopConfirmed: val.externalTransportStopConfirmed === true
+          ? true
+          : (val.externalTransportStopConfirmed === false ? false : null),
+        admissionIds: Array.isArray(val.admissionIds) ? [...val.admissionIds] : [],
+        pendingAdmissionIds: Array.isArray(val.pendingAdmissionIds) ? [...val.pendingAdmissionIds] : [],
+        updatedAt: typeof val.updatedAt === 'number' ? val.updatedAt : Date.now(),
+        ...(typeof val.recoveredAt === 'number' ? { recoveredAt: val.recoveredAt } : {}),
+        ...(typeof val.recoveryReason === 'string' ? { recoveryReason: val.recoveryReason } : {}),
+      }
+      if (strictAdmissionGate && controlledSessionId && sid === controlledSessionId) {
+        entry.coldStartLocked = true
+        entry.locked = true
+        entry.lockReason = entry.lockReason || 'COLD_START_LOCKED'
+      }
+      controlledSessions.set(sid, entry)
+    }
+  }
+  const activeStreams = new Map() // admissionId -> { sessionId, status, cancelRequestedAt, closedAt, lateReceipts }
+  const getOrCreateControlled = (sid) => {
+    let entry = controlledSessions.get(sid)
+    if (!entry) {
+      entry = {
+        sessionId: sid,
+        locked: false,
+        coldStartLocked: false,
+        lockReason: null,
+        faulted: false,
+        externalTransportStopConfirmed: null,
+        admissionIds: [],
+        pendingAdmissionIds: [],
+        updatedAt: Date.now(),
+      }
+      controlledSessions.set(sid, entry)
+    }
+    return entry
+  }
+  const serializeControlledSessions = () => {
+    const out = Object.create(null)
+    for (const [sid, entry] of controlledSessions.entries()) {
+      out[sid] = {
+        ...entry,
+        admissionIds: [...entry.admissionIds],
+        pendingAdmissionIds: [...entry.pendingAdmissionIds],
+      }
+    }
+    return out
+  }
+  const lifecycleBuckets = (sid = controlledSessionId) => {
+    const buckets = { inFlight: [], cancelRequested: [], terminal: [], lateReceipts: [] }
+    for (const [aid, rec] of activeStreams.entries()) {
+      if (sid && rec.sessionId && rec.sessionId !== sid) continue
+      if (rec.status === 'terminal') {
+        buckets.terminal.push(aid)
+        if (rec.lateReceipts > 0) buckets.lateReceipts.push(aid)
+      } else if (rec.status === 'cancelRequested') {
+        buckets.cancelRequested.push(aid)
+      } else {
+        buckets.inFlight.push(aid)
+      }
+    }
+    return buckets
+  }
   const events = enabled && quotaPersistence && Array.isArray(quotaPersistence.events)
     ? quotaPersistence.events
         .filter((e) => e && (e.code === 'ADMITTED' || e.code === 'LIMIT_REJECTED') && Number.isSafeInteger(e.used) && e.used >= 0 && Number.isSafeInteger(e.blocked) && e.blocked >= 0)
@@ -524,6 +604,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   function persistCurrent(strictThrow = false) {
     if (!quotaPersistence?.onUpdate) return { ok: true }
     try {
+      const controlledObj = controlledSessions.size > 0 ? serializeControlledSessions() : null
       quotaPersistence.onUpdate({
         used,
         blocked,
@@ -531,6 +612,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         writeFaultReason,
         events: events.map((e) => ({ code: e.code, used: e.used, remaining: e.remaining, blocked: e.blocked })),
         ...(admissions.length > 0 ? { admissions: admissions.map((a) => ({ ...a })) } : {}),
+        ...(controlledObj ? { controlledSessions: controlledObj } : {}),
       })
       return { ok: true }
     } catch (err) {
@@ -546,7 +628,45 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   let recoverQueue = Promise.resolve()
   let strictAdmissionFaultLocked = false
   let strictAdmissionFaultReason = null
-  const strictAdmissionGate = quotaPersistence?.strictAdmissionGate === true
+  if (strictAdmissionGate) {
+    const missingPrecondition = typeof quotaPersistence?.initFaultReason === 'string' && quotaPersistence.initFaultReason
+      ? quotaPersistence.initFaultReason
+      : (!enabled ? 'STRICT_MISSING_ATTEMPT_LIMIT'
+        : (quotaPersistence?.hasPersistHostQuota !== true ? 'STRICT_MISSING_QUOTA_PERSISTENCE'
+          : (typeof quotaPersistence?.onUpdate !== 'function' ? 'STRICT_MISSING_UPDATE_CALLBACK'
+            : (typeof quotaPersistence?.onAdmission !== 'function' ? 'STRICT_MISSING_ADMISSION_CALLBACK'
+              : (typeof quotaPersistence?.onAdmissionHandoff !== 'function' ? 'STRICT_MISSING_HANDOFF_CALLBACK'
+                : (corruptLocked || readFaultLocked || writeFault ? 'STRICT_LOAD_FAULT' : null))))))
+    if (missingPrecondition) {
+      strictAdmissionFaultLocked = true
+      strictAdmissionFaultReason = missingPrecondition
+    }
+  }
+  const lockControlledSession = (sid, reason = 'FAULT_LOCKED', { faulted = true, coldStartLocked = false, persist = true } = {}) => {
+    const targetSid = typeof sid === 'string' && sid.trim() ? sid.trim().slice(0, 128) : controlledSessionId
+    if (!targetSid) return null
+    const entry = getOrCreateControlled(targetSid)
+    entry.locked = true
+    entry.lockReason = reason
+    if (faulted) entry.faulted = true
+    if (coldStartLocked) entry.coldStartLocked = true
+    entry.updatedAt = Date.now()
+    if (persist) persistCurrent(false)
+    return entry
+  }
+  const checkControlledDispatchAllowed = (sid) => {
+    if (!strictAdmissionGate) return { ok: true }
+    if (strictAdmissionFaultLocked) {
+      return { ok: false, code: 'ORCHESTRATOR_REQUEST_LIMIT', reason: strictAdmissionFaultReason || 'STRICT_GATE_LOCKED' }
+    }
+    const targetSid = typeof sid === 'string' && sid.trim() ? sid.trim() : null
+    if (!targetSid) return { ok: true }
+    const entry = controlledSessions.get(targetSid)
+    if (entry && (entry.locked || entry.coldStartLocked || entry.faulted)) {
+      return { ok: false, code: 'ORCHESTRATOR_REQUEST_LIMIT', reason: entry.lockReason || (entry.coldStartLocked ? 'COLD_START_LOCKED' : 'CONTROLLED_SESSION_LOCKED') }
+    }
+    return { ok: true }
+  }
   const admissionAls = new AsyncLocalStorage()
   function wrapAsyncIterable(result, scopedReceipt) {
     if (!result || typeof result[Symbol.asyncIterator] !== 'function') return result
@@ -562,10 +682,19 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     }
   }
   function admit(options, next) {
+    const reqSid = typeof options?.sessionId === 'string' && options.sessionId.trim() ? options.sessionId.trim() : null
     if (recoverDepth > 0 || strictAdmissionFaultLocked) {
       blocked++
       record('LIMIT_REJECTED', 0)
       throw limitError()
+    }
+    if (strictAdmissionGate && reqSid) {
+      const gateCheck = checkControlledDispatchAllowed(reqSid)
+      if (!gateCheck.ok) {
+        blocked++
+        record('LIMIT_REJECTED', 0)
+        throw limitError()
+      }
     }
     if (corruptLocked || readFaultLocked) {
       blocked++
@@ -615,10 +744,31 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     const prevFirst = events.length === 20 ? events[0] : null
     const prevAdmLen = admissions.length
     const prevAdmFirst = admissions.length === 20 ? admissions[0] : null
+    const trackedControlledSid = strictAdmissionGate ? (reqSid === controlledSessionId ? controlledSessionId : (reqSid || controlledSessionId)) : null
+    const prevControlledExisted = trackedControlledSid ? controlledSessions.has(trackedControlledSid) : false
+    const prevControlledSnapshot = (trackedControlledSid && prevControlledExisted)
+      ? {
+          ...controlledSessions.get(trackedControlledSid),
+          admissionIds: [...controlledSessions.get(trackedControlledSid).admissionIds],
+          pendingAdmissionIds: [...controlledSessions.get(trackedControlledSid).pendingAdmissionIds],
+        }
+      : null
     used++
     const nextRemaining = Math.max(0, limit - used)
     record('ADMITTED', nextRemaining)
     recordAdmission(admissionId, callerRequestId, nextRemaining)
+    if (trackedControlledSid) {
+      const ce = getOrCreateControlled(trackedControlledSid)
+      if (!ce.admissionIds.includes(admissionId)) {
+        ce.admissionIds.push(admissionId)
+        if (ce.admissionIds.length > 200) ce.admissionIds.shift()
+      }
+      if (!ce.pendingAdmissionIds.includes(admissionId)) {
+        ce.pendingAdmissionIds.push(admissionId)
+        if (ce.pendingAdmissionIds.length > 200) ce.pendingAdmissionIds.shift()
+      }
+      ce.updatedAt = Date.now()
+    }
     const saved = persistCurrent(true)
     if (!saved.ok) {
       // Fail closed without inflating `used` when persistence fails before upstream dispatch.
@@ -634,11 +784,22 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       } else {
         admissions.length = prevAdmLen
       }
+      if (trackedControlledSid) {
+        if (prevControlledExisted && prevControlledSnapshot) {
+          controlledSessions.set(trackedControlledSid, prevControlledSnapshot)
+        } else {
+          controlledSessions.delete(trackedControlledSid)
+        }
+      }
       used = prevUsed
       writeFault = true
       const rawCode = saved.err?.code
       writeFaultReason = typeof rawCode === 'string' && /^[A-Z_]+$/.test(rawCode) ? rawCode : 'WRITE_FAILED'
       uncommittedFault = Boolean(saved.err?.quotaUncommitted === true && typeof quotaPersistence?.verifyPersisted === 'function')
+      if (strictAdmissionGate) {
+        strictAdmissionFaultLocked = true
+        strictAdmissionFaultReason = 'QUOTA_PERSIST_FAILED'
+      }
       blocked++
       record('LIMIT_REJECTED', 0)
       throw limitError()
@@ -665,7 +826,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       let auditPersisted = false
       try {
         const auditRes = quotaPersistence.onAdmission(receipt)
-        auditPersisted = Boolean(auditRes && auditRes.ok === true)
+        auditPersisted = isSyncConfirmedOk(auditRes)
       } catch {
         auditPersisted = false
       }
@@ -674,7 +835,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       if (typeof quotaPersistence?.onAdmissionHandoff === 'function') {
         try {
           const handoffRes = quotaPersistence.onAdmissionHandoff(scopedReceipt)
-          handoffOk = handoffRes === undefined ? true : Boolean(handoffRes && handoffRes.ok !== false)
+          handoffOk = isSyncConfirmedOk(handoffRes)
         } catch {
           handoffOk = false
         }
@@ -682,13 +843,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       if (strictAdmissionGate && (!auditPersisted || !handoffOk)) {
         strictAdmissionFaultLocked = true
         strictAdmissionFaultReason = !auditPersisted ? 'AUDIT_PERSIST_FAILED' : 'RECEIPT_PERSIST_FAILED'
+        if (trackedControlledSid) {
+          lockControlledSession(trackedControlledSid, strictAdmissionFaultReason, { faulted: true, persist: true })
+        }
         blocked++
         record('LIMIT_REJECTED', 0)
-        throw Object.assign(new Error(`ORCHESTRATOR_REQUEST_LIMIT: ${strictAdmissionFaultReason}`), {
+        throw Object.assign(new Error('ORCHESTRATOR_REQUEST_LIMIT: host model attempt limit reached.'), {
           code: 'ORCHESTRATOR_REQUEST_LIMIT',
           reason: strictAdmissionFaultReason,
         })
       }
+      activeStreams.set(admissionId, {
+        sessionId: sessionId || trackedControlledSid || null,
+        status: 'inFlight',
+        cancelRequestedAt: null,
+        closedAt: null,
+        lateReceipts: 0,
+      })
       return admissionAls.run(scopedReceipt, () => {
         const out = next()
         return wrapAsyncIterable(out, scopedReceipt)
@@ -718,7 +889,97 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       return admissionAls.getStore() || null
     },
     getAdmissionFaultState() {
-      return { locked: strictAdmissionFaultLocked, reason: strictAdmissionFaultReason }
+      return {
+        locked: strictAdmissionFaultLocked,
+        reason: strictAdmissionFaultReason,
+        strictAdmissionGate,
+        controlledSessionId,
+      }
+    },
+    getControlledSessionState(sid = controlledSessionId) {
+      const targetSid = typeof sid === 'string' && sid.trim() ? sid.trim() : controlledSessionId
+      const entry = targetSid ? controlledSessions.get(targetSid) : null
+      return {
+        sessionId: targetSid || null,
+        strictAdmissionGate,
+        locked: Boolean(strictAdmissionFaultLocked || entry?.locked || entry?.coldStartLocked),
+        coldStartLocked: Boolean(entry?.coldStartLocked),
+        faulted: Boolean(strictAdmissionFaultLocked || entry?.faulted),
+        lockReason: strictAdmissionFaultLocked ? strictAdmissionFaultReason : (entry?.lockReason || null),
+        externalTransportStopConfirmed: entry?.externalTransportStopConfirmed ?? null,
+        admissionIds: entry ? [...entry.admissionIds] : [],
+        pendingAdmissionIds: entry ? [...entry.pendingAdmissionIds] : [],
+        lifecycle: lifecycleBuckets(targetSid),
+      }
+    },
+    checkControlledDispatchAllowed,
+    lockControlledSession,
+    notifyAdmissionAttempt({ admissionId, sessionId = null } = {}) {
+      if (typeof admissionId !== 'string' || !admissionId) return
+      const existing = activeStreams.get(admissionId)
+      if (!existing) {
+        activeStreams.set(admissionId, {
+          sessionId: sessionId || controlledSessionId || null,
+          status: 'inFlight',
+          cancelRequestedAt: null,
+          closedAt: null,
+          lateReceipts: 0,
+        })
+      } else if (existing.status === 'terminal') {
+        existing.lateReceipts += 1
+      }
+    },
+    notifyAdmissionClosed({ admissionId, cancelRequested = false, externalTransportStopConfirmed = null } = {}) {
+      if (typeof admissionId !== 'string' || !admissionId) return
+      const rec = activeStreams.get(admissionId)
+      if (rec) {
+        if (cancelRequested && rec.status === 'inFlight') {
+          rec.status = 'cancelRequested'
+          rec.cancelRequestedAt = Date.now()
+        } else {
+          rec.status = 'terminal'
+          rec.closedAt = Date.now()
+        }
+      }
+      const sid = rec?.sessionId || controlledSessionId
+      if (sid && controlledSessions.has(sid)) {
+        const ce = controlledSessions.get(sid)
+        if (!cancelRequested) {
+          ce.pendingAdmissionIds = ce.pendingAdmissionIds.filter((id) => id !== admissionId)
+        }
+        if (externalTransportStopConfirmed === true || externalTransportStopConfirmed === false) {
+          ce.externalTransportStopConfirmed = externalTransportStopConfirmed
+        }
+        ce.updatedAt = Date.now()
+        persistCurrent(false)
+      }
+    },
+    recoverControlledSession({ sessionId = controlledSessionId, reason = '', confirmExternalStop = false } = {}) {
+      const targetSid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : controlledSessionId
+      const cleanReason = typeof reason === 'string' ? reason.trim() : ''
+      if (!targetSid) return { ok: false, error: 'Controlled session ID is required.' }
+      if (cleanReason.length < 3) return { ok: false, error: 'Recovery reason is required.' }
+      const entry = controlledSessions.get(targetSid)
+      if (entry?.pendingAdmissionIds?.length > 0 && confirmExternalStop !== true) {
+        return { ok: false, error: 'Pending admissions remain; confirm external stop before recovering.' }
+      }
+      if (entry) {
+        entry.locked = false
+        entry.coldStartLocked = false
+        entry.faulted = false
+        entry.lockReason = null
+        if (confirmExternalStop === true) entry.externalTransportStopConfirmed = true
+        entry.pendingAdmissionIds = []
+        entry.recoveredAt = Date.now()
+        entry.recoveryReason = cleanReason.slice(0, 240)
+        entry.updatedAt = Date.now()
+        persistCurrent(false)
+      }
+      if (strictAdmissionFaultLocked && strictAdmissionFaultReason && !strictAdmissionFaultReason.startsWith('STRICT_MISSING_')) {
+        strictAdmissionFaultLocked = false
+        strictAdmissionFaultReason = null
+      }
+      return { ok: true, state: this.getControlledSessionState(targetSid) }
     },
     readHostAdmissions() {
       if (live) return admissions.map(adm => ({ ...adm }))
@@ -1003,6 +1264,13 @@ export function wireOrchestratorHost({ ctx, controller, store, telemetry, observ
       const code = 'ORCHESTRATOR_GUARD_VIOLATION'
       return { isError: true, error: { message: code, info: { name: 'OrchestratorGuard', code } },
         content: [{ type: 'text', text: code }] }
+    }
+    if (exec?.agent?.id && exec?.name) {
+      const sid = controller.resolveParentSessionId?.(exec.agent) || exec.agent.id
+      const rt = controller.runtime?.get?.(sid)
+      if (rt?.currentStepToolCalls instanceof Map) {
+        rt.currentStepToolCalls.set(exec.callId || `exec:${rt.currentStepToolCalls.size}`, String(exec.name))
+      }
     }
     const turnSignal = !strict ? controller.getTurnDispatchSignal?.(exec?.agent) : null
     const runNext = () => {

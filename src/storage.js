@@ -255,6 +255,7 @@ export class OrchestratorStore {
     this._persistedFileExists = false
     this.corruptBackupPath = null
     this.newerVersionDetected = false
+    this.readFault = false
     this.writeFailures = 0
     this.lastWriteError = null
   }
@@ -263,6 +264,7 @@ export class OrchestratorStore {
     return {
       corruptBackupPath: this.corruptBackupPath,
       newerVersionDetected: this.newerVersionDetected,
+      readFault: this.readFault,
       writeFailures: this.writeFailures,
       lastWriteError: this.lastWriteError,
     }
@@ -272,6 +274,7 @@ export class OrchestratorStore {
     let migrated = false
     this.corruptBackupPath = null
     this.newerVersionDetected = false
+    this.readFault = false
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw)
@@ -313,6 +316,7 @@ export class OrchestratorStore {
       this._persistedFileExists = true
     } catch (err) {
       if (err && err.code !== 'ENOENT') {
+        this.readFault = true
         const backupPath = `${this.filePath}.corrupt-${Date.now()}`
         try {
           await rename(this.filePath, backupPath)

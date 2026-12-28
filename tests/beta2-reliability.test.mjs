@@ -228,6 +228,8 @@ test('Beta.2 R2 round-2 P0-1b: strictAdmissionGate blocks first and subsequent c
       quotaPersistence: {
         used: 0, blocked: 0, events: [], admissions: [],
         strictAdmissionGate,
+        hasPersistHostQuota: true,
+        controlledSessionId: 's1',
         onUpdate: () => {},
         onAdmission: () => (auditOk ? { ok: true } : { ok: false, error: 'EIO' }),
         onAdmissionHandoff: () => (handoffOk ? { ok: true } : { ok: false, error: 'EIO' }),

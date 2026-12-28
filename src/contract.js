@@ -33,6 +33,13 @@ function normTextForQuote(s) {
     .toLowerCase()
 }
 
+/** Normalize an effective check working directory; omitted/empty defaults to repo root `.`. */
+export function normalizeEffectiveCheckCwd(rawCwd) {
+  if (typeof rawCwd !== 'string') return '.'
+  const trimmed = rawCwd.trim()
+  return trimmed || '.'
+}
+
 /** Return true when `executionMode` supports `contractMode: "on"`. */
 export function isContractExecutionModeSupported(executionMode) {
   return ['auto', 'inline'].includes(executionMode || 'auto')

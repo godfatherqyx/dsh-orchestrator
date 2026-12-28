@@ -107,10 +107,15 @@ export default class OrchestratorService extends Service {
     })
     this.observations = new ObservationStore({ storageDir: config.storageDir, logger: ctx.logger })
     this.contracts = new ContractStore({ storageDir: config.storageDir, logger: ctx.logger })
-    this.quotaStore = config.persistHostQuota ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger }) : null
+    this.quotaStore = (config.persistHostQuota || config.strictAdmissionGate)
+      ? new HostQuotaStore({ storageDir: config.storageDir, logger: ctx.logger })
+      : null
     this.admissionReceipts = new AdmissionReceiptLedger({ storageDir: config.storageDir, logger: ctx.logger })
     // Bind through a closure so Cordis Proxy receivers never fail private-field brand checks.
     this.getCurrentAdmissionReceipt = () => this.#hostStreams?.getCurrentAdmissionReceipt?.() || null
+    this.getAdmissionFaultState = () => this.#hostStreams?.getAdmissionFaultState?.() || { locked: false, reason: null, strictAdmissionGate: Boolean(config.strictAdmissionGate), controlledSessionId: config.controlledSessionId || null }
+    this.getControlledSessionState = (sid) => this.#hostStreams?.getControlledSessionState?.(sid) || null
+    this.recoverControlledSession = (opts) => this.#hostStreams?.recoverControlledSession?.(opts) || { ok: false, error: 'Host stream gate is not initialized.' }
     // Background lifecycle hooks are local, never a substitute for Remote identity.
     this._localSessionAccess = createSessionAccessCheck(ctx)
     this.controller = new OrchestratorController({
@@ -167,26 +172,42 @@ export default class OrchestratorService extends Service {
       try { isAgentLoopRequest = (await import('@deepseek-ai/dsh-llm')).isAgentLoopRequest }
       catch { /* the strict pre-step gate will reject */ }
     }
+    const strictAdmissionGate = this.config.strictAdmissionGate === true
+    const controlledSessionId = typeof this.config.controlledSessionId === 'string' && this.config.controlledSessionId.trim()
+      ? this.config.controlledSessionId.trim()
+      : null
     let quotaPersistence = null
-    if (this.quotaStore && this.config.maxHostModelAttempts !== undefined) {
-      const initialQuota = await this.quotaStore.load()
+    if (strictAdmissionGate || (this.quotaStore && this.config.maxHostModelAttempts !== undefined)) {
+      const initialQuota = this.quotaStore ? await this.quotaStore.load() : {}
+      const initFaultReason = strictAdmissionGate
+        ? (!this.config.persistHostQuota ? 'STRICT_MISSING_QUOTA_PERSISTENCE'
+          : (this.config.maxHostModelAttempts === undefined ? 'STRICT_MISSING_ATTEMPT_LIMIT'
+            : (this.store.readFault ? 'STRICT_STATE_READ_FAULT'
+              : (this.telemetry.walReadFault ? 'STRICT_TELEMETRY_WAL_READ_FAULT'
+                : (this.admissionReceipts.readFault ? 'STRICT_RECEIPT_READ_FAULT' : null)))))
+        : null
       quotaPersistence = {
         ...initialQuota,
-        onUpdate: (snapshot) => { this.quotaStore.saveSync(snapshot) },
-        onAdmission: (receipt) => this.quotaStore.appendAdmissionAuditSync(receipt),
+        strictAdmissionGate,
+        controlledSessionId,
+        hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
+        ...(initFaultReason ? { initFaultReason } : {}),
+        onUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSync(snapshot) } : undefined,
+        onAdmission: this.quotaStore ? (receipt) => this.quotaStore.appendAdmissionAuditSync(receipt) : undefined,
         onAdmissionHandoff: (handoff) => this.admissionReceipts.recordAdmission(handoff),
-        onSidecarFaultUpdate: (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) },
-        verifyPersisted: (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed),
-        recoverLock: (opts) => this.quotaStore.recoverLock(opts),
-        onRecover: () => {
+        onSidecarFaultUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) } : undefined,
+        verifyPersisted: this.quotaStore ? (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed) : undefined,
+        recoverLock: this.quotaStore ? (opts) => this.quotaStore.recoverLock(opts) : undefined,
+        onRecover: this.quotaStore ? () => {
           this.quotaStore.writeFault = false
           this.quotaStore.writeFaultReason = null
           this.quotaStore.readFault = false
           this.quotaStore.protectDiskLedger = false
-        },
-        flush: () => this.quotaStore.flush(),
+        } : undefined,
+        flush: () => (this.quotaStore ? this.quotaStore.flush() : Promise.resolve()),
       }
     }
+    this.controller._checkControlledDispatchAllowed = (sid) => this.#hostStreams?.checkControlledDispatchAllowed?.(sid) ?? { ok: true }
     this.#hostStreams = wireOrchestratorHost({
       ctx: this.ctx,
       maxHostModelAttempts: this.config.maxHostModelAttempts,
@@ -256,7 +277,11 @@ export default class OrchestratorService extends Service {
   }
 
   recordAdmissionAttempt(payload) {
-    return this.admissionReceipts.recordTransportAttempt(payload)
+    const res = this.admissionReceipts.recordTransportAttempt(payload)
+    if (res?.ok && payload?.admissionId) {
+      this.#hostStreams?.notifyAdmissionAttempt?.({ admissionId: payload.admissionId, sessionId: payload.sessionId || null })
+    }
+    return res
   }
 
   closeAdmissionStream(payload) {
@@ -269,6 +294,13 @@ export default class OrchestratorService extends Service {
       },
     })
     if (!res.ok) return res
+    if (payload?.admissionId) {
+      this.#hostStreams?.notifyAdmissionClosed?.({
+        admissionId: payload.admissionId,
+        cancelRequested: Boolean(payload.cancelRequested),
+        externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
+      })
+    }
     if (res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)) {
       const linkRes = this.telemetry.linkAdmissionToStep({
         sessionId: res.entry.sessionId,

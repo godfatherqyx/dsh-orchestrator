@@ -35,6 +35,27 @@ function stepDedupKey(sessionId, step, idx) {
   return JSON.stringify(['idx', String(sessionId), idx])
 }
 
+function stepIdentityKeys(sessionId, step, idx) {
+  const keys = []
+  const globalId = extractExplicitGlobalEventId(step)
+  if (globalId !== null) keys.push(JSON.stringify(['gid', globalId]))
+  if (typeof step?.seq === 'number' && Number.isSafeInteger(step.seq) && step.seq >= 0) {
+    keys.push(JSON.stringify(['seq', String(sessionId), step.seq]))
+  }
+  if (keys.length === 0) keys.push(stepDedupKey(sessionId, step, idx))
+  return keys
+}
+
+function areBenchmarkStepsCompatible(a, b, ownerA, ownerB) {
+  const sigA = stepContentSignature(a, ownerA)
+  const sigB = stepContentSignature(b, ownerB)
+  if (sigA !== sigB) return false
+  const gidA = extractExplicitGlobalEventId(a)
+  const gidB = extractExplicitGlobalEventId(b)
+  if (gidA !== null && gidB !== null && gidA !== gidB) return false
+  return true
+}
+
 function stepContentSignature(step, fallbackOwner = null) {
   const effectiveSid = step?.sessionId ?? fallbackOwner?.sid ?? null
   const effectiveParentSid = step?.parentSessionId !== undefined
@@ -251,36 +272,40 @@ export function evaluateTaskCohort({
           ? String(st.sessionId).trim()
           : group.sid
         const globalId = extractExplicitGlobalEventId(st)
-        const dk = stepDedupKey(effectiveSid, st, i)
+        const idKeys = stepIdentityKeys(effectiveSid, st, i)
+        const dk = idKeys[0]
         const hasSidMismatch = group.explicitSid && st?.sessionId != null && String(st.sessionId) !== String(group.sid)
         const hasParentMismatch = group.explicitParent && st?.parentSessionId !== undefined && (st.parentSessionId ?? null) !== (group.parentSessionId ?? null)
         if (hasSidMismatch || hasParentMismatch) {
           eventConflictCount += 1
           eventConflicts.push(globalId || dk)
-          disputedKeys.add(dk)
+          for (const k of idKeys) disputedKeys.add(k)
           continue
         }
         const sig = stepContentSignature(st, group)
         if (globalId !== null && cohortDisputedGlobalIds.has(globalId)) {
           eventConflictCount += 1
           eventConflicts.push(globalId)
-          disputedKeys.add(dk)
+          for (const k of idKeys) disputedKeys.add(k)
           continue
         }
-        if (seenById.has(dk)) {
-          if (seenById.get(dk) !== sig) {
+        const matchedKey = idKeys.find((k) => seenById.has(k))
+        if (matchedKey !== undefined) {
+          const prev = seenById.get(matchedKey)
+          if (!areBenchmarkStepsCompatible(prev.st, st, prev.group, group)) {
             eventConflictCount += 1
-            eventConflicts.push(globalId || dk)
-            disputedKeys.add(dk)
+            eventConflicts.push(globalId || matchedKey)
+            for (const k of [...prev.idKeys, ...idKeys]) disputedKeys.add(k)
           }
           continue
         }
-        seenById.set(dk, sig)
-        stepEntries.push({ dk, st })
+        const record = { idKeys, st, group, sig }
+        for (const k of idKeys) seenById.set(k, record)
+        stepEntries.push({ idKeys, st })
       }
     }
     // Exclude disputed keys completely from both exact spend and undisputed floor (order-independent).
-    const uniqueSteps = stepEntries.filter((item) => !disputedKeys.has(item.dk)).map((item) => item.st)
+    const uniqueSteps = stepEntries.filter((item) => !item.idKeys.some((k) => disputedKeys.has(k))).map((item) => item.st)
 
     const started = sortedRuns.some((r) => r && r.started !== false && r.unstartedReason !== 'budget_exhausted')
     const claimObserved = started && (finalRun.claimedDone !== null && finalRun.claimedDone !== undefined
