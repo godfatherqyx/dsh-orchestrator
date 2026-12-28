@@ -2,7 +2,7 @@ import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkS
 import { appendFile, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { dirname, join } from 'node:path'
-import { defaultStorageDir } from './storage.js'
+import { defaultStorageDir, isValidSessionId } from './storage.js'
 
 export const HOST_QUOTA_SCHEMA_VERSION = 1
 
@@ -69,15 +69,14 @@ function sanitizeIdList(list, maxLen = 200) {
     seen.add(id)
     out.push(id)
   }
-  return out.slice(-maxLen)
+  return maxLen > 0 ? out.slice(-maxLen) : out
 }
 
 export function sanitizeControlledSessions(raw) {
   const out = Object.create(null)
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
-  const unsafe = new Set(['__proto__', 'constructor', 'prototype'])
   for (const [sid, val] of Object.entries(raw)) {
-    if (typeof sid !== 'string' || !sid.trim() || sid.length > 128 || unsafe.has(sid)) continue
+    if (!isValidSessionId(sid)) continue
     if (!val || typeof val !== 'object' || Array.isArray(val)) continue
     const entry = {
       sessionId: sid,
@@ -88,8 +87,9 @@ export function sanitizeControlledSessions(raw) {
       externalTransportStopConfirmed: val.externalTransportStopConfirmed === true
         ? true
         : (val.externalTransportStopConfirmed === false ? false : null),
-      admissionIds: sanitizeIdList(val.admissionIds),
-      pendingAdmissionIds: sanitizeIdList(val.pendingAdmissionIds),
+      admissionIds: sanitizeIdList(val.admissionIds, 200),
+      // Never silently truncate unsettled pending admissions!
+      pendingAdmissionIds: sanitizeIdList(val.pendingAdmissionIds, 0),
       updatedAt: typeof val.updatedAt === 'number' && Number.isFinite(val.updatedAt) ? val.updatedAt : Date.now(),
     }
     if (typeof val.recoveredAt === 'number' && Number.isFinite(val.recoveredAt)) {
@@ -509,7 +509,7 @@ export class HostQuotaStore {
    * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
    * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
    */
-  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], floorUsed = 0, limit = null } = {}) {
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null } = {}) {
     const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
     if (cleanReason.length < 3) {
       return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
@@ -611,14 +611,35 @@ export class HostQuotaStore {
       ...diskAdmissions,
       ...(Array.isArray(inMemoryAdmissions) ? inMemoryAdmissions : []),
     ])
-    const hasDiskControlled = Object.keys(diskControlledSessions).length > 0
+    const memControlled = sanitizeControlledSessions(inMemoryControlledSessions)
+    const mergedControlled = sanitizeControlledSessions(diskControlledSessions)
+    for (const [sid, memEntry] of Object.entries(memControlled)) {
+      const prev = mergedControlled[sid]
+      if (!prev) {
+        mergedControlled[sid] = memEntry
+      } else {
+        const unionAdm = sanitizeIdList([...prev.admissionIds, ...memEntry.admissionIds], 200)
+        const unionPending = sanitizeIdList([...prev.pendingAdmissionIds, ...memEntry.pendingAdmissionIds], 0)
+        mergedControlled[sid] = {
+          ...prev,
+          locked: Boolean(prev.locked || memEntry.locked),
+          coldStartLocked: Boolean(prev.coldStartLocked || memEntry.coldStartLocked),
+          faulted: Boolean(prev.faulted || memEntry.faulted),
+          lockReason: prev.lockReason || memEntry.lockReason || null,
+          admissionIds: unionAdm,
+          pendingAdmissionIds: unionPending,
+          updatedAt: Math.max(prev.updatedAt || 0, memEntry.updatedAt || 0),
+        }
+      }
+    }
+    const hasMergedControlled = Object.keys(mergedControlled).length > 0
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
       used: preservedUsed,
       blocked: preservedBlocked,
       events: synthEvents,
       ...(preservedAdmissions.length > 0 ? { admissions: preservedAdmissions } : {}),
-      ...(hasDiskControlled ? { controlledSessions: diskControlledSessions } : {}),
+      ...(hasMergedControlled ? { controlledSessions: mergedControlled } : {}),
       updatedAt: Date.now(),
     }, null, 2)
     await this._atomicWrite(payload)
@@ -646,7 +667,7 @@ export class HostQuotaStore {
       await mkdir(dirname(this.auditFilePath), { recursive: true })
       await appendFile(this.auditFilePath, `${JSON.stringify(auditRecord)}\n`, 'utf8')
     } catch { /* audit best-effort */ }
-    return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, admissions: preservedAdmissions, audit: auditRecord }
+    return { ok: true, used: preservedUsed, blocked: preservedBlocked, events: synthEvents, admissions: preservedAdmissions, controlledSessions: mergedControlled, audit: auditRecord }
   }
 
   /**

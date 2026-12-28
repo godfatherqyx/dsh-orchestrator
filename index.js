@@ -4,6 +4,7 @@ import { bindTypertRemote } from '@deepseek-ai/dsh-typert-protocol'
 import z from '@deepseek-ai/schemastery'
 import { buildSchemasteryShape } from './src/config-fields.js'
 import { createSessionAccessCheck, createSessionUsdReader, wireOrchestratorHost } from './src/host-wiring.js'
+import { isValidSessionId } from './src/storage.js'
 import { createOrchestratorRemote } from './src/remote.js'
 import { OrchestratorController } from './src/state-machine.js'
 import { OrchestratorStore } from './src/storage.js'
@@ -174,27 +175,38 @@ export default class OrchestratorService extends Service {
       catch { /* the strict pre-step gate will reject */ }
     }
     const strictAdmissionGate = this.config.strictAdmissionGate === true
-    const controlledSessionId = typeof this.config.controlledSessionId === 'string' && this.config.controlledSessionId.trim()
-      ? this.config.controlledSessionId.trim()
+    const rawControlledSid = this.config.controlledSessionId
+    const hasControlledSidConfig = Object.hasOwn(this.config, 'controlledSessionId') && rawControlledSid !== undefined && rawControlledSid !== ''
+    const controlledSessionId = hasControlledSidConfig && isValidSessionId(rawControlledSid)
+      ? rawControlledSid
       : null
     let quotaPersistence = null
     if (strictAdmissionGate || (this.quotaStore && this.config.maxHostModelAttempts !== undefined)) {
       const initialQuota = this.quotaStore ? await this.quotaStore.load() : {}
-      const initFaultReason = strictAdmissionGate
-        ? (!this.config.persistHostQuota ? 'STRICT_MISSING_QUOTA_PERSISTENCE'
-          : (this.config.maxHostModelAttempts === undefined ? 'STRICT_MISSING_ATTEMPT_LIMIT'
-            : (this.store.readFault ? 'STRICT_STATE_READ_FAULT'
-              : (this.telemetry.walReadFault ? 'STRICT_TELEMETRY_WAL_READ_FAULT'
-                : (receiptLoadFailed ? 'STRICT_RECEIPT_READ_FAULT' : null)))))
-        : null
+      const initFaults = []
+      if (strictAdmissionGate) {
+        if (!this.config.persistHostQuota) initFaults.push('STRICT_MISSING_QUOTA_PERSISTENCE')
+        if (this.config.maxHostModelAttempts === undefined) initFaults.push('STRICT_MISSING_ATTEMPT_LIMIT')
+        if (hasControlledSidConfig && !controlledSessionId) initFaults.push('STRICT_INVALID_CONTROLLED_SESSION_ID')
+        if (this.store.readFault) initFaults.push('STRICT_STATE_READ_FAULT')
+        if (this.telemetry.walReadFault) initFaults.push('STRICT_TELEMETRY_WAL_READ_FAULT')
+        if (receiptLoadFailed) initFaults.push('STRICT_RECEIPT_READ_FAULT')
+      }
+      const initFaultReason = initFaults[0] || null
       quotaPersistence = {
         ...initialQuota,
         strictAdmissionGate,
         controlledSessionId,
         receiptLoadFailed,
+        initFaults,
         hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
         ...(initFaultReason ? { initFaultReason } : {}),
-        onUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSync(snapshot) } : undefined,
+        onUpdate: this.quotaStore ? (snapshot) => {
+          if (strictAdmissionGate && this.quotaStore.protectDiskLedger) {
+            throw Object.assign(new Error('Main quota ledger is protected; refusing sidecar-only write.'), { code: 'QUOTA_LEDGER_PROTECTED' })
+          }
+          this.quotaStore.saveSync(snapshot)
+        } : undefined,
         onAdmission: this.quotaStore ? (receipt) => this.quotaStore.appendAdmissionAuditSync(receipt) : undefined,
         onAdmissionHandoff: (handoff) => this.admissionReceipts.recordAdmission(handoff),
         onSidecarFaultUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) } : undefined,
@@ -279,14 +291,34 @@ export default class OrchestratorService extends Service {
   }
 
   recordAdmissionAttempt(payload) {
+    const owner = payload?.admissionId ? this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) : null
+    if (owner && payload?.sessionId && payload.sessionId !== owner) {
+      return { ok: false, reason: 'SESSION_OWNER_MISMATCH' }
+    }
     const res = this.admissionReceipts.recordTransportAttempt(payload)
     if (res?.ok && payload?.admissionId) {
-      this.#hostStreams?.notifyAdmissionAttempt?.({ admissionId: payload.admissionId, sessionId: payload.sessionId || null })
+      this.#hostStreams?.notifyAdmissionAttempt?.({ admissionId: payload.admissionId, sessionId: owner || payload.sessionId || null })
     }
     return res
   }
 
   closeAdmissionStream(payload) {
+    const owner = payload?.admissionId ? this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) : null
+    if (owner && payload?.sessionId && payload.sessionId !== owner) {
+      return { ok: false, reason: 'SESSION_OWNER_MISMATCH' }
+    }
+    const cancelRequested = Boolean(payload?.cancelRequested)
+    if (cancelRequested) {
+      if (payload?.admissionId) {
+        this.#hostStreams?.notifyAdmissionClosed?.({
+          admissionId: payload.admissionId,
+          cancelRequested: true,
+          settlePending: false,
+          externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
+        })
+      }
+      return { ok: true, cancelRequested: true, settled: false }
+    }
     const res = this.admissionReceipts.closeStream(payload, {
       validateBeforeClose: ({ sessionId, seq, admissionId, reservationId }) => {
         if (sessionId && Number.isSafeInteger(seq)) {
@@ -296,13 +328,8 @@ export default class OrchestratorService extends Service {
       },
     })
     if (!res.ok) return res
-    if (payload?.admissionId) {
-      this.#hostStreams?.notifyAdmissionClosed?.({
-        admissionId: payload.admissionId,
-        cancelRequested: Boolean(payload.cancelRequested),
-        externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
-      })
-    }
+    let linkOk = true
+    let linkError = null
     if (res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)) {
       const linkRes = this.telemetry.linkAdmissionToStep({
         sessionId: res.entry.sessionId,
@@ -311,11 +338,24 @@ export default class OrchestratorService extends Service {
         reservationId: res.entry.reservationId,
       })
       if (!linkRes?.ok) {
-        return { ...res, ok: false, telemetryLinked: false, linkError: linkRes?.reason || 'TELEMETRY_LINK_FAILED' }
+        linkOk = false
+        linkError = linkRes?.reason || 'TELEMETRY_LINK_FAILED'
       }
-      return { ...res, telemetryLinked: true }
     }
-    return res
+    if (payload?.admissionId) {
+      this.#hostStreams?.notifyAdmissionClosed?.({
+        admissionId: payload.admissionId,
+        cancelRequested,
+        settlePending: !cancelRequested && linkOk,
+        externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
+      })
+    }
+    if (!linkOk) {
+      return { ...res, ok: false, telemetryLinked: false, linkError }
+    }
+    return res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)
+      ? { ...res, telemetryLinked: true }
+      : res
   }
 
   getAdmissionReceipts(admissionId = null) {

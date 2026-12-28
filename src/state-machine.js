@@ -2971,6 +2971,10 @@ export class OrchestratorController {
         )
       }
       // The question awaited host UI; re-read mutable state before committing.
+      const postAskGate = this._checkControlledDispatchAllowed?.(sessionId)
+      if (postAskGate && postAskGate.ok === false) {
+        throw Object.assign(new Error('ORCHESTRATOR_REQUEST_LIMIT: host model attempt limit reached.'), { code: 'ORCHESTRATOR_REQUEST_LIMIT' })
+      }
       const currentEffective = this.store.getEffective(sessionId)
       const currentState = this.store.getSession(sessionId)
       if (exec.signal?.aborted || rt.guardStop || this._inactiveAgent(agent) || this.runtime.get(sessionId) !== rt) {
@@ -3207,6 +3211,10 @@ export class OrchestratorController {
           const resumeOriginTaskId = rt.contract?.taskId || null
           this.#inFlightResumes.add(sessionId)
           try {
+            const preResumeGate = this._checkControlledDispatchAllowed?.(sessionId)
+            if (preResumeGate && preResumeGate.ok === false) {
+              return failure('ORCHESTRATOR_REQUEST_LIMIT')
+            }
             await subagents.sendMessage(
               agent,
               resumeWorkerId,
@@ -3377,6 +3385,10 @@ export class OrchestratorController {
           && !rt.guardStop
           && !this._inactiveAgent(agent)
 
+        const preSpawnGate = this._checkControlledDispatchAllowed?.(sessionId)
+        if (preSpawnGate && preSpawnGate.ok === false) {
+          throw Object.assign(new Error('ORCHESTRATOR_REQUEST_LIMIT: host model attempt limit reached.'), { code: 'ORCHESTRATOR_REQUEST_LIMIT' })
+        }
         let receipt
         try {
           receipt = await subagents.startActivation({
