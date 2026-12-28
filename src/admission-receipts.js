@@ -238,7 +238,7 @@ export class AdmissionReceiptLedger {
     return { ok: true, entry }
   }
 
-  closeStream({ admissionId, reservationId, attemptId = null, sessionId = null, seq = null, coveredTransportAttemptIds = [] } = {}) {
+  closeStream({ admissionId, reservationId, attemptId = null, sessionId = null, seq = null, coveredTransportAttemptIds = [] } = {}, { validateBeforeClose = null } = {}) {
     if (!HEX64.test(admissionId || '')) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     const adm = this.admissions.get(admissionId)
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
@@ -265,6 +265,19 @@ export class AdmissionReceiptLedger {
     const recordedSet = new Set(recorded.map((a) => a.transportAttemptId))
     if (coveredSet.size !== recordedSet.size || [...recordedSet].some((id) => !coveredSet.has(id))) {
       return { ok: false, reason: 'COVERAGE_MISMATCH' }
+    }
+
+    if (typeof validateBeforeClose === 'function') {
+      const pre = validateBeforeClose({
+        admissionId,
+        reservationId: rid,
+        attemptId: cleanStr(attemptId),
+        sessionId: closeSid,
+        seq: Number.isSafeInteger(seq) && seq >= 0 ? seq : null,
+      })
+      if (pre && pre.ok === false) {
+        return { ok: false, reason: pre.reason || 'PRE_CLOSE_VALIDATION_FAILED', telemetryLinked: false, linkError: pre.reason || 'PRE_CLOSE_VALIDATION_FAILED' }
+      }
     }
 
     const record = {
@@ -299,11 +312,20 @@ export class AdmissionReceiptLedger {
       )
       const exactCommit = Boolean(
         closure
+        && closure.attemptId
         && closure.sessionId
         && Number.isSafeInteger(closure.seq)
         && closure.seq >= 0
         && (!adm.sessionId || closure.sessionId === adm.sessionId),
       )
+      const validRetryParents = attempts.every((a) => !a.retryOf || recordedSet.has(a.retryOf))
+      const validUsages = attempts.every((a) => Boolean(
+        a.usage
+        && Number.isSafeInteger(a.usage.inputTokens) && a.usage.inputTokens >= 0
+        && Number.isSafeInteger(a.usage.cacheReadTokens) && a.usage.cacheReadTokens >= 0
+        && Number.isSafeInteger(a.usage.cacheWriteTokens) && a.usage.cacheWriteTokens >= 0
+        && Number.isSafeInteger(a.usage.outputTokens) && a.usage.outputTokens >= 0,
+      ))
       const complete = Boolean(
         adm.auditPersisted
         && !adm.conflict
@@ -312,7 +334,9 @@ export class AdmissionReceiptLedger {
         && attempts.length > 0
         && !attempts.some((a) => a.conflict)
         && exactSetMatch
-        && exactCommit,
+        && exactCommit
+        && validRetryParents
+        && validUsages,
       )
       return {
         admission: adm,

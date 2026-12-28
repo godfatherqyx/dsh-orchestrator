@@ -999,6 +999,29 @@ export class TelemetryStore {
   }
 
   /**
+   * Side-effect-free precheck matching `linkAdmissionToStep` so callers can refuse
+   * closing a stream ledger before mutating durable `stream_close` records.
+   */
+  canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
+    if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
+      return { ok: false, reason: 'INVALID_TARGET' }
+    }
+    if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
+      return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    const rec = this.data.sessions?.[sessionId]
+    const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
+    if (!step) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    if (step.admissionId && step.admissionId !== admissionId) {
+      return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
+    }
+    if (typeof reservationId === 'string' && reservationId.trim() && step.reservationId && step.reservationId !== reservationId.trim()) {
+      return { ok: false, reason: 'RESERVATION_ID_CONFLICT' }
+    }
+    return { ok: true }
+  }
+
+  /**
    * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
    * Writes a replayable `enrich` WAL entry so cold reads match snapshots with 0 conflicts.
    */

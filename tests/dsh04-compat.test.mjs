@@ -628,11 +628,60 @@ test('Beta.1 B3: full OrchestratorStore save -> load -> reconcileColdRestart pre
     assert.equal(afterStale.settled, false)
     assert.equal(afterStale.boundRunId, 'run-2')
 
-    // Matching run-2 end settles cleanly once
-    ctrl2.onSubagentEnd({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-2', stopReason: 'completed' })
-    assert.equal(afterStale.settled, true)
-    assert.equal(afterStale.status, 'completed')
+  // Matching run-2 end settles cleanly once
+  ctrl2.onSubagentEnd({ parentSessionId: 'sess-c', id: 'w-cold', runId: 'run-2', stopReason: 'completed' })
+  assert.equal(afterStale.settled, true)
+  assert.equal(afterStale.status, 'completed')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('Beta.1 final defense: WAL identity conflicts fail closed in both orders and Worker rejects missing runId end when bound/unconfirmed', async () => {
+  const { writeFile } = await import('node:fs/promises')
+  const { IsolatedWorkerRegistry } = await import('../src/workers.js')
+
+  const admA = 'a'.repeat(64)
+  const admB = 'b'.repeat(64)
+  const baseLine = JSON.stringify({
+    sid: 'sess-idconf',
+    entry: {
+      ts: 1000, turn: 1, step: 1, seq: 7,
+      provider: 'pilot-offline', model: 'work', role: 'single',
+      uncachedInput: 10, cacheRead: 0, cacheWrite: 0, billedInput: 10, output: 2, reasoningTokens: 0, total: 12, cacheHitRate: 0, durationMs: 0,
+    },
+  })
+  for (const [label, e1, e2] of [
+    ['adm-AB', { admissionId: admA }, { admissionId: admB }],
+    ['adm-BA', { admissionId: admB }, { admissionId: admA }],
+    ['res-AB', { reservationId: 'res-1' }, { reservationId: 'res-2' }],
+    ['res-BA', { reservationId: 'res-2' }, { reservationId: 'res-1' }],
+  ]) {
+    const dir = await mkdtemp(join(tmpdir(), `dsh04-wal-id-${label}-`))
+    try {
+      const tel = new TelemetryStore({ storageDir: dir })
+      const lines = [
+        baseLine,
+        JSON.stringify({ type: 'enrich', sid: 'sess-idconf', seq: 7, patch: e1 }),
+        JSON.stringify({ type: 'enrich', sid: 'sess-idconf', seq: 7, patch: e2 }),
+      ]
+      await writeFile(tel.walPath, `${lines.join('\n')}\n`, 'utf8')
+      await tel.load()
+      assert.ok(tel.walConflicts.length > 0, `${label} must record walConflicts`)
+      assert.equal(tel.data.sessions['sess-idconf'].cumulativeIncomplete, true, `${label} must mark cumulativeIncomplete`)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  // Worker missing runId end MUST stay locked when bound residency is active or status is unconfirmed
+  const reg = new IsolatedWorkerRegistry()
+  const w = reg.register('p1', { workerId: 'w-miss', name: 'w-miss', summary: 'bound worker', workspaceRoot: '/tmp' })
+  reg.recordRunStart({ parentSessionId: 'p1', id: 'w-miss', runId: 'run-live', provider: 'spawn', local: true })
+  assert.equal(reg.markSettled('w-miss', { status: 'completed', expectedRunId: null }), null)
+  assert.equal(w.settled, false)
+  reg.markUnconfirmed('w-miss', {})
+  assert.equal(reg.markSettled('w-miss', { status: 'completed', expectedRunId: null }), null)
+  assert.equal(w.settled, false)
+  assert.ok(reg.markSettled('w-miss', { status: 'completed', expectedRunId: 'run-live' }))
 })

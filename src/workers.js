@@ -617,6 +617,7 @@ export class IsolatedWorkerRegistry {
     if (expectedRunId != null && w.previousRunIds instanceof Set && w.previousRunIds.has(expectedRunId) && w.boundRunId !== expectedRunId) return null
     if (expectedRunId != null && w.boundRunId != null && w.boundRunId !== expectedRunId) return null
     if ((w.status === 'unconfirmed' || (w.reworkCount || 0) > 0) && w.boundRunId == null && expectedRunId != null) return null
+    if (expectedRunId == null && expectedInstanceGen == null && expectedWave == null && (w.residencyActive === true || w.status === 'unconfirmed') && w.boundRunId != null) return null
     if (w.boundRunId) {
       if (!(w.previousRunIds instanceof Set)) w.previousRunIds = new Set()
       w.previousRunIds.add(w.boundRunId)

@@ -125,6 +125,54 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', coveredTransportAttemptIds: ['tx-2'] }).ok, true)
     assert.equal(ledger.getSummary(ADM_2).complete, false)
 
+    // Pre-close failure leaves stream open so retry after step commits succeeds cleanly
+    const ADM_RETRY_CLOSE = 'e'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_RETRY_CLOSE, used: 3, remaining: 0, blocked: 0, sessionId: 'sess-rc', auditPersisted: true })
+    ledger.recordTransportAttempt({
+      admissionId: ADM_RETRY_CLOSE, reservationId: 'res-rc', transportAttemptId: 'tx-rc-1',
+      usage: { inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2 },
+    })
+    const tel = new TelemetryStore({ storageDir: dir })
+    await tel.load()
+    const failClose = ledger.closeStream(
+      { admissionId: ADM_RETRY_CLOSE, reservationId: 'res-rc', attemptId: 'sess-rc:1', sessionId: 'sess-rc', seq: 99, coveredTransportAttemptIds: ['tx-rc-1'] },
+      { validateBeforeClose: (p) => tel.canLinkAdmissionToStep(p) },
+    )
+    assert.equal(failClose.ok, false)
+    assert.equal(failClose.reason, 'STEP_NOT_FOUND')
+    assert.equal(ledger.getSummary(ADM_RETRY_CLOSE).closure, null)
+    tel.recordSessionEvent({ id: 'sess-rc' }, { type: 'assistant/message', seq: 99, data: { turn: 1, step: 1, usage: { inputTokens: 10, outputTokens: 2 } } })
+    const okClose = ledger.closeStream(
+      { admissionId: ADM_RETRY_CLOSE, reservationId: 'res-rc', attemptId: 'sess-rc:1', sessionId: 'sess-rc', seq: 99, coveredTransportAttemptIds: ['tx-rc-1'] },
+      { validateBeforeClose: (p) => tel.canLinkAdmissionToStep(p) },
+    )
+    assert.equal(okClose.ok, true)
+    assert.equal(ledger.getSummary(ADM_RETRY_CLOSE).complete, true)
+    await tel._writeQueue
+    await tel.flush()
+
+    // Dangling retryOf and missing usage must NOT report complete=true
+    const ADM_DANGLING = 'f'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_DANGLING, used: 4, remaining: 0, blocked: 0, sessionId: 'sess-dg', auditPersisted: true })
+    ledger.recordTransportAttempt({
+      admissionId: ADM_DANGLING, reservationId: 'res-dg', transportAttemptId: 'tx-dg-2', retryOf: 'tx-missing-parent',
+      usage: { inputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 },
+    })
+    assert.equal(ledger.closeStream({
+      admissionId: ADM_DANGLING, reservationId: 'res-dg', attemptId: 'sess-dg:1', sessionId: 'sess-dg', seq: 1,
+      coveredTransportAttemptIds: ['tx-dg-2'],
+    }).ok, true)
+    assert.equal(ledger.getSummary(ADM_DANGLING).complete, false)
+
+    const ADM_NOUSAGE = '1'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_NOUSAGE, used: 5, remaining: 0, blocked: 0, sessionId: 'sess-nu', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_NOUSAGE, reservationId: 'res-nu', transportAttemptId: 'tx-nu-1' })
+    assert.equal(ledger.closeStream({
+      admissionId: ADM_NOUSAGE, reservationId: 'res-nu', attemptId: 'sess-nu:1', sessionId: 'sess-nu', seq: 1,
+      coveredTransportAttemptIds: ['tx-nu-1'],
+    }).ok, true)
+    assert.equal(ledger.getSummary(ADM_NOUSAGE).complete, false)
+
     const { appendFileSync } = await import('node:fs')
     appendFileSync(ledger.filePath, `${JSON.stringify({
       type: 'transport_attempt',
