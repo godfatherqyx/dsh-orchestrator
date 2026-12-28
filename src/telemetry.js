@@ -1012,10 +1012,10 @@ export class TelemetryStore {
     const rec = this.data.sessions?.[sessionId]
     const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
     if (!step) return { ok: false, reason: 'STEP_NOT_FOUND' }
-    if (step.admissionId && step.admissionId !== admissionId) {
+    if (step.admissionIdConflict === true || (step.admissionId && step.admissionId !== admissionId)) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
     }
-    if (typeof reservationId === 'string' && reservationId.trim() && step.reservationId && step.reservationId !== reservationId.trim()) {
+    if (step.reservationIdConflict === true || (typeof reservationId === 'string' && reservationId.trim() && step.reservationId && step.reservationId !== reservationId.trim())) {
       return { ok: false, reason: 'RESERVATION_ID_CONFLICT' }
     }
     return { ok: true }

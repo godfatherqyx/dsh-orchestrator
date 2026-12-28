@@ -649,7 +649,7 @@ export class OrchestratorController {
     }
   }
 
-  _settleWorker(sessionId, workerId, { stopReason = null, error = null, expectedInstanceGen = null, expectedWave = null, expectedRunId = null } = {}) {
+  _settleWorker(sessionId, workerId, { stopReason = null, error = null, expectedInstanceGen = null, expectedWave = null, expectedRunId = null, requireRunId = false } = {}) {
     const settled = settleWorkerWave({
       sessionId,
       workerId,
@@ -658,6 +658,7 @@ export class OrchestratorController {
       expectedInstanceGen,
       expectedWave,
       expectedRunId,
+      requireRunId,
       workers: this.workers,
       store: this.store,
       runtimeFor: (sid) => this._runtimeFor(sid),
@@ -709,7 +710,7 @@ export class OrchestratorController {
     if (infoParentId && infoParentId !== parentId) return
     const stopReason = info?.stopReason ?? info?.reason ?? info?.outcome ?? null
     const error = info?.error ? String(info.error) : null
-    this._settleWorker(parentId, childId, { stopReason, error, expectedRunId })
+    this._settleWorker(parentId, childId, { stopReason, error, expectedRunId, requireRunId: true })
   }
 
   /**

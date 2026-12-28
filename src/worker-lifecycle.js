@@ -18,6 +18,7 @@ export function settleWorkerWave({
   expectedInstanceGen = null,
   expectedWave = null,
   expectedRunId = null,
+  requireRunId = false,
   workers,
   store,
   runtimeFor,
@@ -31,6 +32,7 @@ export function settleWorkerWave({
     expectedInstanceGen,
     expectedWave,
     expectedRunId,
+    requireRunId,
   })
   if (!settled) return null
   const effective = store.getEffective(sessionId)

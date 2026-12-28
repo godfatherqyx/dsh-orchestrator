@@ -684,4 +684,22 @@ test('Beta.1 final defense: WAL identity conflicts fail closed in both orders an
   assert.equal(reg.markSettled('w-miss', { status: 'completed', expectedRunId: null }), null)
   assert.equal(w.settled, false)
   assert.ok(reg.markSettled('w-miss', { status: 'completed', expectedRunId: 'run-live' }))
+
+  // Resumed wave before run-2 start arrives: external subagent/end omitting runId MUST stay locked
+  const dir2 = await mkdtemp(join(tmpdir(), 'dsh04-missrun-ext-'))
+  try {
+    const store2 = new OrchestratorStore({ storageDir: dir2 })
+    await store2.load()
+    const ctrl = new OrchestratorController({ store: store2, llm: createMockLlm() })
+    const wr = ctrl.workers.register('p2', { workerId: 'w-ext', name: 'w-ext', summary: 'w1', workspaceRoot: '/tmp', runId: 'r1' })
+    ctrl.onSubagentEnd({ parentSessionId: 'p2', id: 'w-ext', runId: 'r1', stopReason: 'completed' })
+    assert.equal(wr.settled, true)
+    ctrl.workers.markResumed('w-ext', { summary: 'w2' })
+    ctrl.onSubagentEnd({ parentSessionId: 'p2', id: 'w-ext', stopReason: 'error' })
+    ctrl.onSubagentEnd({ parentSessionId: 'p2', id: 'w-ext', runId: '', stopReason: 'error' })
+    ctrl.onSubagentEnd({ parentSessionId: 'p2', id: 'w-ext', runId: null, stopReason: 'error' })
+    assert.equal(wr.settled, false)
+  } finally {
+    await rm(dir2, { recursive: true, force: true })
+  }
 })

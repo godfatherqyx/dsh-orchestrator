@@ -609,11 +609,16 @@ export class IsolatedWorkerRegistry {
     expectedInstanceGen = null,
     expectedWave = null,
     expectedRunId = null,
+    requireRunId = false,
   } = {}) {
     const w = this.getWorker(workerId)
     if (!w || w.settled) return null
     if (expectedInstanceGen != null && w.instanceGen !== expectedInstanceGen) return null
     if (expectedWave != null && (w.wave || 1) !== expectedWave) return null
+    const hasRunTracking = w.residencyActive === true
+      || w.boundRunId != null
+      || (w.previousRunIds instanceof Set && w.previousRunIds.size > 0)
+    if (requireRunId && !expectedRunId && hasRunTracking) return null
     if (expectedRunId != null && w.previousRunIds instanceof Set && w.previousRunIds.has(expectedRunId) && w.boundRunId !== expectedRunId) return null
     if (expectedRunId != null && w.boundRunId != null && w.boundRunId !== expectedRunId) return null
     if ((w.status === 'unconfirmed' || (w.reworkCount || 0) > 0) && w.boundRunId == null && expectedRunId != null) return null

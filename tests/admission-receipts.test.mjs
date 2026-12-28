@@ -204,6 +204,22 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     assert.equal(ledger.closeStream({ admissionId: ADM_XS, reservationId: 'res-xs', attemptId: 'sess-other-xr:1', sessionId: 'sess-other-xr', seq: 1, coveredTransportAttemptIds: ['tx-xs-1'] }).ok, true)
     assert.equal(ledger.getSummary(ADM_XS).complete, false)
 
+    // Incomplete parent MUST make child complete=false even when child itself is well-formed
+    const ADM_IP = '7'.repeat(64)
+    const ADM_IC = '8'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_IP, used: 11, remaining: 1, blocked: 0, sessionId: 'sess-ip', auditPersisted: true })
+    ledger.recordAdmission({ admissionId: ADM_IC, used: 12, remaining: 0, blocked: 0, sessionId: 'sess-ip', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_IP, reservationId: 'res-ip-1', transportAttemptId: 'tx-ip-1', intent: 'send', usage: usageFail })
+    ledger.recordTransportAttempt({ admissionId: ADM_IC, reservationId: 'res-ip-2', transportAttemptId: 'tx-ip-2', retryOf: 'tx-ip-1', intent: 'retry', usage: usageOk })
+    ledger.closeStream({ admissionId: ADM_IP, reservationId: 'res-ip-1', sessionId: 'sess-ip', seq: 14, coveredTransportAttemptIds: ['tx-ip-1'] }) // missing attemptId
+    ledger.closeStream({ admissionId: ADM_IC, reservationId: 'res-ip-2', attemptId: 'sess-ip:2', sessionId: 'sess-ip', seq: 17, coveredTransportAttemptIds: ['tx-ip-2'] })
+    assert.equal(ledger.getSummary(ADM_IP).complete, false)
+    assert.equal(ledger.getSummary(ADM_IC).complete, false)
+
+    // Preexisting conflict flag on telemetry step must block canLinkAdmissionToStep even with original IDs
+    tel.linkAdmissionToStep({ sessionId: 'sess-rc', seq: 99, admissionId: '0'.repeat(64), reservationId: 'res-rc' })
+    assert.equal(tel.canLinkAdmissionToStep({ sessionId: 'sess-rc', seq: 99, admissionId: ADM_RETRY_CLOSE, reservationId: 'res-rc' }).ok, false)
+
     // Self-loop retryOf must fail complete=false
     const ADM_LOOP = '5'.repeat(64)
     ledger.recordAdmission({ admissionId: ADM_LOOP, used: 9, remaining: 0, blocked: 0, sessionId: 'sess-lp', auditPersisted: true })

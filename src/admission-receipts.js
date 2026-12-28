@@ -302,7 +302,11 @@ export class AdmissionReceiptLedger {
   }
 
   getSummary(admissionId = null) {
-    const build = (adm) => {
+    const build = (adm, visiting = new Set()) => {
+      if (visiting.has(adm.admissionId)) {
+        return { admission: adm, attempts: [], closure: this.closures.get(adm.admissionId) || null, complete: false }
+      }
+      visiting.add(adm.admissionId)
       const attempts = [...this.transportAttempts.values()].filter((a) => a.admissionId === adm.admissionId)
       const closure = this.closures.get(adm.admissionId) || null
       const recordedSet = new Set(attempts.map((a) => a.transportAttemptId))
@@ -338,12 +342,9 @@ export class AdmissionReceiptLedger {
             if (parent.reservationId !== cur.reservationId) return false
           } else {
             // Cross-admission retries (e.g. host retry with separate reservations R1 != R2)
-            // require identical non-empty sessionId and a conflict-free parent closure covering parent.
+            // require identical non-empty sessionId and a complete conflict-free parent admission.
             if (!adm.sessionId || !parentAdm.sessionId || parentAdm.sessionId !== adm.sessionId) return false
-            const parentClosure = this.closures.get(parent.admissionId)
-            if (!parentClosure || parentClosure.conflict || !parentClosure.coveredTransportAttemptIds.includes(parent.transportAttemptId)) {
-              return false
-            }
+            if (!build(parentAdm, new Set(visiting)).complete) return false
           }
           seen.add(parent.transportAttemptId)
           cur = parent
@@ -381,7 +382,7 @@ export class AdmissionReceiptLedger {
       return adm ? build(adm) : null
     }
     return {
-      entries: [...this.admissions.values()].map(build),
+      entries: [...this.admissions.values()].map((adm) => build(adm)),
       conflicts: this.conflicts.slice(),
       writeFailures: this.writeFailures,
       lastError: this.lastError,
