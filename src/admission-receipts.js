@@ -370,8 +370,9 @@ export class AdmissionReceiptLedger {
           } else {
             // Cross-admission retries (e.g. host retry with separate reservations R1 != R2)
             // require identical non-empty sessionId and a complete conflict-free parent admission.
+            // Stop walking once parentAdm is validated via memoized build() to stay strictly O(N).
             if (!adm.sessionId || !parentAdm.sessionId || parentAdm.sessionId !== adm.sessionId) return false
-            if (!build(parentAdm, visiting).complete) return false
+            return build(parentAdm, visiting).complete
           }
           seen.add(parent.transportAttemptId)
           cur = parent

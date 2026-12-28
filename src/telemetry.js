@@ -880,7 +880,21 @@ export class TelemetryStore {
             this.data.archivedLedgers[sid].cumulativeIncomplete = true
           }
           if (Object.hasOwn(this.data.sessions, sid)) {
-            this.data.sessions[sid].cumulativeIncomplete = true
+            const rec = this.data.sessions[sid]
+            rec.cumulativeIncomplete = true
+            const existingStep = Array.isArray(rec.steps)
+              ? rec.steps.find((s) => s && (this._stepDedupKey(sid, s) === matchedKey || legacyStepDedupKey(sid, s) === matchedKey))
+              : null
+            if (existingStep) {
+              for (const idField of ['admissionId', 'reservationId', 'providerRequestId', 'providerTraceId', 'reasoningEffort']) {
+                const a = typeof existingStep[idField] === 'string' && existingStep[idField].trim() ? existingStep[idField].trim() : null
+                const b = typeof entry[idField] === 'string' && entry[idField].trim() ? entry[idField].trim() : null
+                if (a !== b && (a !== null || b !== null)) {
+                  delete existingStep[idField]
+                  existingStep[`${idField}Conflict`] = true
+                }
+              }
+            }
           } else if (!hasArch) {
             this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
           }

@@ -84,6 +84,18 @@ test('Beta.2 R2: base WAL rows detect admissionId/reservationId conflicts in bot
       await tel.load()
       assert.ok(tel.walConflicts.length > 0, `${label} must detect base-row conflict`)
       assert.equal(tel.data.sessions['s-r2'].cumulativeIncomplete, true, `${label} must mark cumulativeIncomplete`)
+      const conflictingStep = tel.data.sessions['s-r2'].steps[0]
+      if (label.startsWith('adm-')) {
+        assert.equal(conflictingStep.admissionId, undefined, `${label} must clear ambiguous admissionId`)
+        assert.equal(conflictingStep.admissionIdConflict, true, `${label} must flag admissionIdConflict`)
+        assert.equal(tel.canLinkAdmissionToStep({ sessionId: 's-r2', seq: 14, admissionId: admA }).ok, false)
+        assert.equal(tel.canLinkAdmissionToStep({ sessionId: 's-r2', seq: 14, admissionId: admB }).ok, false)
+      } else {
+        assert.equal(conflictingStep.reservationId, undefined, `${label} must clear ambiguous reservationId`)
+        assert.equal(conflictingStep.reservationIdConflict, true, `${label} must flag reservationIdConflict`)
+        assert.equal(tel.canLinkAdmissionToStep({ sessionId: 's-r2', seq: 14, admissionId: admA, reservationId: 'res-A' }).ok, false)
+        assert.equal(tel.canLinkAdmissionToStep({ sessionId: 's-r2', seq: 14, admissionId: admA, reservationId: 'res-B' }).ok, false)
+      }
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
@@ -161,9 +173,16 @@ test('Beta.2 R3: 40-hop cross-admission retry chain evaluates in linear time wit
 
     const cold = new AdmissionReceiptLedger({ storageDir: dir })
     assert.equal(cold.loadSync().ok, true)
+    let parentLookups = 0
+    const origGet = cold.transportAttempts.get.bind(cold.transportAttempts)
+    cold.transportAttempts.get = (k) => { parentLookups += 1; return origGet(k) }
     assert.equal(cold.getSummary(lastAdm).complete, true)
-    assert.equal(cold.getSummary().entries.length, N)
-    assert.equal(cold.getSummary().entries.every((e) => e.complete), true)
+    assert.equal(parentLookups, N - 1, `expected O(N) parent lookups (${N - 1}), got ${parentLookups}`)
+    parentLookups = 0
+    const full = cold.getSummary()
+    assert.equal(full.entries.length, N)
+    assert.equal(full.entries.every((e) => e.complete), true)
+    assert.equal(parentLookups, N - 1, `expected O(N) full-summary lookups (${N - 1}), got ${parentLookups}`)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
