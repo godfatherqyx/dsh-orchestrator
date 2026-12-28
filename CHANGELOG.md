@@ -2,6 +2,16 @@
 
 All notable changes to DSH-Orchestrator are documented here. Versions follow semantic versioning.
 
+## 1.2.0-beta.1 (2026-12-28)
+
+Offline technical acceptance passed against DSH `0.4.0-rc.1` (zero paid LLM calls; G1/G2, formal ranking, and public release remain closed).
+
+- **DSH `0.4.0-rc.1` compatibility**: widened `engines.dsh` to `>=0.2.2-rc.2 <0.5.0-0` and peer dependencies to include `|| 0.4.0-rc.1`; enforced 4-argument `subagents.sendMessage(..., { signal })` with Worker lifecycle `AbortSignal` and `pending/accepted/failed` tracking; wired `workingDirectory.get(session)` / `host(session)` drift checks.
+- **Trusted accounting & WAL hardening**: extracted `requestId`/`traceId` from `data.stream` `finish` chunks with conflict flags; prepended read-only `agent/request-finish` observation correlated with `agent/assistant-stream` `end.outcome` in both arrival orders; added replayable `{ type: 'enrich' }` WAL records with order-independent field-level conflict detection (including `admissionId`/`reservationId`).
+- **Out-of-band admission receipt channel**: added `AdmissionReceiptLedger` (`admission-receipts.jsonl`), `AsyncLocalStorage`-scoped `getCurrentAdmissionReceipt()` (bound as a closure for Cordis `Proxy` compatibility across lazy async iterators), strict `auditPersisted`, side-effect-free `canLinkAdmissionToStep` pre-close check, strict usage bucket normalization, cross-admission `R1 != R2` retry-chain validation, and full-chain `complete` checking.
+- **Worker residency & cold restart guards**: paired `subagent/start` and `subagent/end` by `parentSessionId + id + runId`, persisted `boundRunId` / `residencyActive` / `previousRunIds` through `normalizePersistedWorker`, blocked stale `runId` replays and unpaired/missing-`runId` external ends on tracked workers, and added conservative async `inspectDescendantsAsync`.
+- **Verification**: `npm run check` OK, `npm test` 415/415, `npm run smoke` OK; dual-track offline settlement verified on `8183b29` × DSH `0.4.0-rc.1` (host retry `2/2`, in-stream `1/1`, coverage `2/2`, `64 → 61` released `3`, 30/30 fault controls per track, T04 C1/C3 `36/36` delivered, skip-check refused).
+
 ## 1.2.0-alpha.3 (2026-12-26)
 
 - Persisted `cumulativeIncomplete = true` by calling `scheduleSave()` on live conflict early-return in `src/telemetry.js` (covering live, folded, and archived paths without resurrecting archived sessions into active `sessions`).
