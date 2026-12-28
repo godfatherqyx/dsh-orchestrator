@@ -10,14 +10,19 @@ function cleanStr(v, max = 200) {
 }
 
 function normalizeUsage(u) {
-  if (!u || typeof u !== 'object') return null
-  const n = (v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0)
-  return {
-    inputTokens: n(u.inputTokens ?? u.uncachedInput),
-    cacheReadTokens: n(u.cacheReadTokens ?? u.cacheRead),
-    cacheWriteTokens: n(u.cacheWriteTokens ?? u.cacheWrite),
-    outputTokens: n(u.outputTokens ?? u.output),
+  if (!u || typeof u !== 'object' || Array.isArray(u)) return null
+  const pick = (a, b) => {
+    const raw = Object.hasOwn(u, a) ? u[a] : (Object.hasOwn(u, b) ? u[b] : undefined)
+    return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null
   }
+  const inputTokens = pick('inputTokens', 'uncachedInput')
+  const cacheReadTokens = pick('cacheReadTokens', 'cacheRead')
+  const cacheWriteTokens = pick('cacheWriteTokens', 'cacheWrite')
+  const outputTokens = pick('outputTokens', 'output')
+  if (inputTokens === null && cacheReadTokens === null && cacheWriteTokens === null && outputTokens === null) {
+    return null
+  }
+  return { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens }
 }
 
 /**
@@ -318,7 +323,23 @@ export class AdmissionReceiptLedger {
         && closure.seq >= 0
         && (!adm.sessionId || closure.sessionId === adm.sessionId),
       )
-      const validRetryParents = attempts.every((a) => !a.retryOf || recordedSet.has(a.retryOf))
+      const validRetryParents = attempts.every((a) => {
+        if (!a.retryOf) return true
+        const seen = new Set([a.transportAttemptId])
+        let cur = a
+        while (cur.retryOf) {
+          if (seen.has(cur.retryOf)) return false
+          const parent = this.transportAttempts.get(cur.retryOf)
+          if (!parent || parent.conflict) return false
+          if (parent.reservationId !== a.reservationId) return false
+          const parentAdm = this.admissions.get(parent.admissionId)
+          if (!parentAdm || parentAdm.conflict) return false
+          if (adm.sessionId && parentAdm.sessionId && parentAdm.sessionId !== adm.sessionId) return false
+          seen.add(parent.transportAttemptId)
+          cur = parent
+        }
+        return true
+      })
       const validUsages = attempts.every((a) => Boolean(
         a.usage
         && Number.isSafeInteger(a.usage.inputTokens) && a.usage.inputTokens >= 0

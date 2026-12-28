@@ -173,6 +173,35 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     }).ok, true)
     assert.equal(ledger.getSummary(ADM_NOUSAGE).complete, false)
 
+    // Partial/empty/negative usage must NOT coerce to 0 and pass complete=true
+    const ADM_PARTIAL = '2'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_PARTIAL, used: 6, remaining: 0, blocked: 0, sessionId: 'sess-pu', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_PARTIAL, reservationId: 'res-pu', transportAttemptId: 'tx-pu-1', usage: { inputTokens: 10 } })
+    assert.equal(ledger.closeStream({
+      admissionId: ADM_PARTIAL, reservationId: 'res-pu', attemptId: 'sess-pu:1', sessionId: 'sess-pu', seq: 1,
+      coveredTransportAttemptIds: ['tx-pu-1'],
+    }).ok, true)
+    assert.equal(ledger.getSummary(ADM_PARTIAL).complete, false)
+
+    // Valid cross-stream retry chain (same reservationId & sessionId) stays complete=true
+    const ADM_X1 = '3'.repeat(64)
+    const ADM_X2 = '4'.repeat(64)
+    const fullUsage = { inputTokens: 21, cacheReadTokens: 4, cacheWriteTokens: 2, outputTokens: 3 }
+    ledger.recordAdmission({ admissionId: ADM_X1, used: 7, remaining: 1, blocked: 0, sessionId: 'sess-xr', auditPersisted: true })
+    ledger.recordAdmission({ admissionId: ADM_X2, used: 8, remaining: 0, blocked: 0, sessionId: 'sess-xr', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_X1, reservationId: 'res-xr', transportAttemptId: 'tx-xr-1', intent: 'send', usage: fullUsage })
+    ledger.recordTransportAttempt({ admissionId: ADM_X2, reservationId: 'res-xr', transportAttemptId: 'tx-xr-2', retryOf: 'tx-xr-1', intent: 'retry', usage: fullUsage })
+    assert.equal(ledger.closeStream({ admissionId: ADM_X1, reservationId: 'res-xr', attemptId: 'sess-xr:1', sessionId: 'sess-xr', seq: 14, coveredTransportAttemptIds: ['tx-xr-1'] }).ok, true)
+    assert.equal(ledger.closeStream({ admissionId: ADM_X2, reservationId: 'res-xr', attemptId: 'sess-xr:2', sessionId: 'sess-xr', seq: 17, coveredTransportAttemptIds: ['tx-xr-2'] }).ok, true)
+    assert.equal(ledger.getSummary(ADM_X2).complete, true)
+
+    // Self-loop retryOf must fail complete=false
+    const ADM_LOOP = '5'.repeat(64)
+    ledger.recordAdmission({ admissionId: ADM_LOOP, used: 9, remaining: 0, blocked: 0, sessionId: 'sess-lp', auditPersisted: true })
+    ledger.recordTransportAttempt({ admissionId: ADM_LOOP, reservationId: 'res-lp', transportAttemptId: 'tx-lp-1', retryOf: 'tx-lp-1', usage: fullUsage })
+    assert.equal(ledger.closeStream({ admissionId: ADM_LOOP, reservationId: 'res-lp', attemptId: 'sess-lp:1', sessionId: 'sess-lp', seq: 1, coveredTransportAttemptIds: ['tx-lp-1'] }).ok, true)
+    assert.equal(ledger.getSummary(ADM_LOOP).complete, false)
+
     const { appendFileSync } = await import('node:fs')
     appendFileSync(ledger.filePath, `${JSON.stringify({
       type: 'transport_attempt',
