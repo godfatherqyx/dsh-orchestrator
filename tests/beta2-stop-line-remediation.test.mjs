@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
 import { normalizeEffectiveCheckCwd } from '../src/contract.js'
+import { AdmissionReceiptLedger } from '../src/admission-receipts.js'
 import { scanFilesystemArtifactDigests } from '../src/artifact-isolation.js'
 import { ContractRuntime } from '../src/contract-runtime.js'
 import { EvidenceTracker, EVIDENCE_STATUS } from '../src/evidence.js'
@@ -717,4 +718,204 @@ test('Stop-line P0-1 entry matrix: strictAdmissionGate without maxHostModelAttem
   assert.equal(row4.ctrlState.pendingAdmissionIds.length, 0)
   assert.equal(row4.hooksBeforeDispose, 2)
   assert.equal(row4.hooksAfterDispose, 1, 'cleanup must remove the llm/stream guard listener')
+})
+
+test('Stop-line P0-1 receipt ledger readFault: ENOENT ok, ENOTDIR/EACCES lock before dispatch, corrupt line separated, and recovery blocked', async () => {
+  // Direct unit checks (portable across root/non-root)
+  const unitDir = await mkdtemp(join(tmpdir(), 'dsh-b2-rcpt-unit-'))
+  try {
+    // True missing file (ENOENT) -> ok: true, readFault: false
+    const missing = new AdmissionReceiptLedger({ storageDir: unitDir })
+    assert.deepEqual(missing.loadSync(), { ok: true, count: 0 })
+    assert.equal(missing.readFault, false)
+
+    // ENOTDIR (parent path is a file) -> ok: false, readFault: true
+    const fileAsDir = join(unitDir, 'not-a-dir')
+    await writeFile(fileAsDir, 'x', 'utf8')
+    const enotdir = new AdmissionReceiptLedger({ filePath: join(fileAsDir, 'admission-receipts.jsonl') })
+    const enotdirRes = enotdir.loadSync()
+    assert.equal(enotdirRes.ok, false)
+    assert.equal(enotdir.readFault, true)
+
+    // Corrupt JSON line in readable file -> ok: true, readFault: false, conflict recorded separately
+    const corruptDir = await mkdtemp(join(tmpdir(), 'dsh-b2-rcpt-corrupt-'))
+    try {
+      const corrupt = new AdmissionReceiptLedger({ storageDir: corruptDir })
+      await writeFile(corrupt.filePath, '{not json\n', 'utf8')
+      const res = corrupt.loadSync()
+      assert.equal(res.ok, true)
+      assert.equal(corrupt.readFault, false)
+      assert.equal(corrupt.conflicts.length, 1)
+    } finally {
+      await rm(corruptDir, { recursive: true, force: true })
+    }
+  } finally {
+    await rm(unitDir, { recursive: true, force: true })
+  }
+
+  // Formal index.js entry tests: readable empty, readable with history, and unreadable-but-appendable
+  const entryUrl = new URL('../index.js', import.meta.url).href
+  const { chmodSync, openSync, closeSync, readFileSync: readSync } = await import('node:fs')
+  const runEntry = async (storageDir, sids) => {
+    const script = `
+      import { registerHooks } from 'node:module'
+      import { readFileSync, existsSync } from 'node:fs'
+      const initSym = Symbol.for('test.init')
+      const peers = new Map([
+        ['@deepseek-ai/cordis', 'export class Service { static init = Symbol.for("test.init"); constructor(ctx) { this.ctx = ctx } }'],
+        ['@deepseek-ai/dsh-tools', 'export const defineTool = (x) => x'],
+        ['@deepseek-ai/dsh-typert-protocol', 'export const bindTypertRemote = () => ({})'],
+        ['@deepseek-ai/schemastery', 'const x = new Proxy({}, { get: () => () => x }); export default x'],
+      ])
+      const hook = registerHooks({
+        resolve(spec, ctx, next) {
+          return peers.has(spec)
+            ? { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(peers.get(spec)) }
+            : next(spec, ctx)
+        },
+      })
+      const OrchestratorService = (await import(${JSON.stringify(entryUrl)})).default
+      hook.deregister()
+      const storageDir = process.argv[1]
+      const sids = JSON.parse(process.argv[2])
+      const streamHooks = []
+      let downstreamCalls = 0
+      let terminalCalls = 0
+      streamHooks.push({ fn: (opts, next) => { downstreamCalls += 1; return next() }, prepend: false })
+      const fakeCtx = {
+        logger: { info() {}, warn() {}, error() {}, debug() {} },
+        on: (name, fn, opts) => {
+          if (name === 'llm/stream') {
+            const rec = { fn, prepend: Boolean(opts?.prepend) }
+            if (rec.prepend) streamHooks.unshift(rec)
+            else streamHooks.push(rec)
+            return () => {}
+          }
+          return () => {}
+        },
+        effect: (fn) => fn(),
+        get: () => undefined,
+        agents: { list: () => [], get: () => undefined },
+        tools: { guard: () => () => {}, include: () => () => {} },
+        systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+        llm: { listProviders: () => [] },
+        remoteAccess: { allows: () => true },
+        inject: () => {},
+      }
+      const svc = new OrchestratorService(fakeCtx, {
+        storageDir,
+        strictAdmissionGate: true,
+        persistHostQuota: true,
+        maxHostModelAttempts: 3,
+        controlledSessionId: 'local-quota',
+      })
+      await svc[initSym]()
+      const preFault = svc.getAdmissionFaultState()
+      const loadedHistoryCount = svc.admissionReceipts.admissions.size
+      const receiptReadFault = svc.admissionReceipts.readFault
+      const results = []
+      for (const sid of sids) {
+        const opts = sid === null ? { provider: 'p', model: 'm' } : { sessionId: sid, provider: 'p', model: 'm' }
+        let i = 0
+        const next = () => {
+          if (i < streamHooks.length) return streamHooks[i++].fn(opts, next)
+          terminalCalls += 1
+          return (async function* () {})()
+        }
+        try {
+          const out = next()
+          if (out && typeof out[Symbol.asyncIterator] === 'function') {
+            for await (const _ of out) {}
+          }
+          results.push({ sid, ok: true })
+        } catch (err) {
+          results.push({ sid, ok: false, code: err?.code || null })
+        }
+      }
+      const recoveryAttempt = svc.recoverControlledSession({ sessionId: 'local-quota', reason: 'attempt bypass', confirmExternalStop: true })
+      const postFault = svc.getAdmissionFaultState()
+      const attempts = svc.quotaStore?.readPersistedSync?.() || null
+      console.log(JSON.stringify({ preFault, postFault, receiptReadFault, loadedHistoryCount, downstreamCalls, terminalCalls, results, recoveryAttempt, attempts }))
+    `
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, storageDir, JSON.stringify(sids)], {
+      encoding: 'utf8',
+    })
+    assert.equal(res.status, 0, `entry failed: ${res.stderr}`)
+    return JSON.parse(res.stdout.trim().split('\n').pop())
+  }
+
+  // Readable empty
+  const emptyDir = await mkdtemp(join(tmpdir(), 'dsh-b2-rcpt-empty-'))
+  try {
+    const out = await runEntry(emptyDir, ['local-quota'])
+    assert.equal(out.preFault.locked, false)
+    assert.equal(out.receiptReadFault, false)
+    assert.equal(out.loadedHistoryCount, 0)
+    assert.equal(out.downstreamCalls, 1)
+    assert.equal(out.terminalCalls, 1)
+    assert.equal(out.attempts.used, 1)
+  } finally {
+    await rm(emptyDir, { recursive: true, force: true })
+  }
+
+  // Readable with 1 historical admission
+  const histLine = `${JSON.stringify({ type: 'admission', ts: 1000, admissionId: hex(0xabc), used: 1, remaining: 2, blocked: 0, sessionId: 'local-quota', auditPersisted: true })}\n`
+  const histDir = await mkdtemp(join(tmpdir(), 'dsh-b2-rcpt-hist-'))
+  try {
+    await writeFile(join(histDir, 'admission-receipts.jsonl'), histLine, 'utf8')
+    const out = await runEntry(histDir, ['local-quota'])
+    assert.equal(out.preFault.locked, false)
+    assert.equal(out.loadedHistoryCount, 1)
+    assert.equal(out.downstreamCalls, 1)
+    assert.equal(out.terminalCalls, 1)
+  } finally {
+    await rm(histDir, { recursive: true, force: true })
+  }
+
+  // Unreadable-but-appendable ledger (chmod 0o200) — assert only when EACCES + append open both hold
+  for (const [label, initialContent] of [['unreadable-empty', ''], ['unreadable-history', histLine]]) {
+    const dir = await mkdtemp(join(tmpdir(), `dsh-b2-rcpt-${label}-`))
+    const ledgerPath = join(dir, 'admission-receipts.jsonl')
+    try {
+      await writeFile(ledgerPath, initialContent, 'utf8')
+      chmodSync(ledgerPath, 0o200)
+      let readErrCode = null
+      let appendOk = false
+      try {
+        readSync(ledgerPath, 'utf8')
+      } catch (err) {
+        readErrCode = err?.code || 'ERR'
+      }
+      try {
+        const fd = openSync(ledgerPath, 'a')
+        closeSync(fd)
+        appendOk = true
+      } catch {
+        appendOk = false
+      }
+      if (readErrCode !== 'EACCES' || !appendOk) {
+        // Environment does not enforce write-only mode (e.g. root); skip permission assertion cleanly.
+        continue
+      }
+      const out = await runEntry(dir, ['local-quota', 'other-session', null, 'local-quota'])
+      assert.equal(out.preFault.locked, true, `${label}: must lock BEFORE first stream`)
+      assert.equal(out.preFault.reason, 'STRICT_RECEIPT_READ_FAULT')
+      assert.equal(out.receiptReadFault, true)
+      assert.equal(out.downstreamCalls, 0, `${label}: downstream must be 0`)
+      assert.equal(out.terminalCalls, 0, `${label}: terminal must be 0`)
+      assert.equal(out.attempts.missing, true, `${label}: no quota ledger write allowed`)
+      for (const r of out.results) {
+        assert.equal(r.ok, false)
+        assert.equal(r.code, 'ORCHESTRATOR_REQUEST_LIMIT')
+      }
+      assert.equal(out.recoveryAttempt.ok, false, `${label}: recovery must NOT bypass receipt read fault`)
+      assert.equal(out.postFault.locked, true)
+      assert.equal(out.postFault.reason, 'STRICT_RECEIPT_READ_FAULT')
+      chmodSync(ledgerPath, 0o600)
+      assert.equal(readSync(ledgerPath, 'utf8'), initialContent, `${label}: disk bytes must remain unchanged`)
+    } finally {
+      try { chmodSync(ledgerPath, 0o600) } catch { /* ignore */ }
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
 })

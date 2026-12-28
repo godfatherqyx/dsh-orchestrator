@@ -453,6 +453,7 @@ function isSyncConfirmedOk(res) {
 // One dedicated host, one plugin lifetime. Cordis owns this listener, not any Agent.
 function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   const strictAdmissionGate = quotaPersistence?.strictAdmissionGate === true
+  const strictReceiptLoadFailed = Boolean(strictAdmissionGate && quotaPersistence?.receiptLoadFailed === true)
   const controlledSessionId = typeof quotaPersistence?.controlledSessionId === 'string' && quotaPersistence.controlledSessionId.trim()
     ? quotaPersistence.controlledSessionId.trim().slice(0, 128)
     : null
@@ -959,6 +960,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       }
     },
     recoverControlledSession({ sessionId = controlledSessionId, reason = '', confirmExternalStop = false } = {}) {
+      if (strictReceiptLoadFailed) {
+        return { ok: false, error: 'Receipt ledger failed to load at startup; restore readability and reload before recovering.' }
+      }
       const targetSid = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : controlledSessionId
       const cleanReason = typeof reason === 'string' ? reason.trim() : ''
       if (!targetSid) return { ok: false, error: 'Controlled session ID is required.' }
@@ -979,7 +983,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         entry.updatedAt = Date.now()
         persistCurrent(false)
       }
-      if (strictAdmissionFaultLocked && strictAdmissionFaultReason && !strictAdmissionFaultReason.startsWith('STRICT_MISSING_')) {
+      if (strictAdmissionFaultLocked && strictAdmissionFaultReason && !strictAdmissionFaultReason.startsWith('STRICT_MISSING_') && !strictReceiptLoadFailed) {
         strictAdmissionFaultLocked = false
         strictAdmissionFaultReason = null
       }

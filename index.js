@@ -157,7 +157,8 @@ export default class OrchestratorService extends Service {
   async [Service.init]() {
     await this.store.load()
     await this.telemetry.load()
-    this.admissionReceipts.loadSync()
+    const receiptLoad = this.admissionReceipts.loadSync()
+    const receiptLoadFailed = receiptLoad?.ok !== true
     this.store.applyHostConfig(this.config)
     // Cold restart: runtime counters (checkpoint schedule, error streak, pending
     // review) are process-local and lost on restart. A persisted `executing`
@@ -184,12 +185,13 @@ export default class OrchestratorService extends Service {
           : (this.config.maxHostModelAttempts === undefined ? 'STRICT_MISSING_ATTEMPT_LIMIT'
             : (this.store.readFault ? 'STRICT_STATE_READ_FAULT'
               : (this.telemetry.walReadFault ? 'STRICT_TELEMETRY_WAL_READ_FAULT'
-                : (this.admissionReceipts.readFault ? 'STRICT_RECEIPT_READ_FAULT' : null)))))
+                : (receiptLoadFailed ? 'STRICT_RECEIPT_READ_FAULT' : null)))))
         : null
       quotaPersistence = {
         ...initialQuota,
         strictAdmissionGate,
         controlledSessionId,
+        receiptLoadFailed,
         hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
         ...(initFaultReason ? { initFaultReason } : {}),
         onUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSync(snapshot) } : undefined,

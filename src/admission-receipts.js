@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 const HEX64 = /^[0-9a-f]{64}$/
@@ -39,6 +39,7 @@ export class AdmissionReceiptLedger {
     this.attemptsByAdmission = new Map()
     this.closures = new Map()
     this.conflicts = []
+    this.readFault = false
     this.writeFailures = 0
     this.lastError = null
   }
@@ -61,11 +62,15 @@ export class AdmissionReceiptLedger {
     this.attemptsByAdmission.clear()
     this.closures.clear()
     this.conflicts = []
-    if (!existsSync(this.filePath)) return { ok: true, count: 0 }
+    this.readFault = false
     let raw
     try {
       raw = readFileSync(this.filePath, 'utf8')
     } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        return { ok: true, count: 0 }
+      }
+      this.readFault = true
       this.lastError = err instanceof Error ? err.message : String(err)
       return { ok: false, error: this.lastError }
     }
