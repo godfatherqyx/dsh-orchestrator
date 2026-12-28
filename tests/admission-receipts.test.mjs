@@ -111,18 +111,19 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     ledger.recordAdmission({ admissionId: ADM_1, used: 1, remaining: 1, blocked: 0, auditPersisted: true })
     assert.equal(ledger.recordTransportAttempt({ admissionId: ADM_1, reservationId: 'res-1', transportAttemptId: 'tx-1' }).ok, true)
     assert.equal(ledger.recordTransportAttempt({ admissionId: ADM_1, reservationId: 'res-1', transportAttemptId: 'tx-1' }).reason, 'DUPLICATE_TRANSPORT_ATTEMPT')
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: [] }).reason, 'COVERAGE_MISMATCH')
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: ['tx-1', 'tx-1'] }).reason, 'DUPLICATE_COVERAGE_ID')
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-wrong', coveredTransportAttemptIds: ['tx-1'] }).reason, 'RESERVATION_MISMATCH')
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: ['tx-1'] }).ok, true)
-    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', coveredTransportAttemptIds: ['tx-1'] }).reason, 'ALREADY_CLOSED')
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', attemptId: 'sess-a:1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: [] }).reason, 'COVERAGE_MISMATCH')
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', attemptId: 'sess-a:1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: ['tx-1', 'tx-1'] }).reason, 'DUPLICATE_COVERAGE_ID')
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-wrong', attemptId: 'sess-a:1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: ['tx-1'] }).reason, 'RESERVATION_MISMATCH')
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', attemptId: 'sess-a:1', sessionId: 'sess-a', seq: 1, coveredTransportAttemptIds: ['tx-1'] }).ok, true)
+    assert.equal(ledger.closeStream({ admissionId: ADM_1, reservationId: 'res-1', attemptId: 'sess-a:1', sessionId: 'sess-a', seq: 2, coveredTransportAttemptIds: ['tx-1'] }).reason, 'ALREADY_CLOSED')
     assert.equal(ledger.recordTransportAttempt({ admissionId: ADM_1, reservationId: 'res-1', transportAttemptId: 'tx-late' }).reason, 'STREAM_ALREADY_CLOSED')
 
-    // session mismatch, missing session/seq incomplete, and mutated-usage replay conflict
+    // session mismatch, missing fields refused without writing terminal record, and mutated-usage replay conflict
     ledger.recordAdmission({ admissionId: ADM_2, used: 2, remaining: 0, blocked: 0, sessionId: 'sess-ok', auditPersisted: true })
     ledger.recordTransportAttempt({ admissionId: ADM_2, reservationId: 'res-2', transportAttemptId: 'tx-2', usage: { inputTokens: 10, outputTokens: 1 } })
-    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', sessionId: 'sess-other', seq: 1, coveredTransportAttemptIds: ['tx-2'] }).reason, 'SESSION_MISMATCH')
-    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', coveredTransportAttemptIds: ['tx-2'] }).ok, true)
+    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', attemptId: 'sess-ok:1', sessionId: 'sess-other', seq: 1, coveredTransportAttemptIds: ['tx-2'] }).reason, 'SESSION_MISMATCH')
+    assert.equal(ledger.closeStream({ admissionId: ADM_2, reservationId: 'res-2', coveredTransportAttemptIds: ['tx-2'] }).reason, 'MISSING_ATTEMPT_ID')
+    assert.equal(ledger.getSummary(ADM_2).closure, null)
     assert.equal(ledger.getSummary(ADM_2).complete, false)
 
     // Pre-close failure leaves stream open so retry after step commits succeeds cleanly
@@ -204,14 +205,19 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     assert.equal(ledger.closeStream({ admissionId: ADM_XS, reservationId: 'res-xs', attemptId: 'sess-other-xr:1', sessionId: 'sess-other-xr', seq: 1, coveredTransportAttemptIds: ['tx-xs-1'] }).ok, true)
     assert.equal(ledger.getSummary(ADM_XS).complete, false)
 
-    // Incomplete parent MUST make child complete=false even when child itself is well-formed
+    // Historical incomplete parent (injected via JSONL) MUST make child complete=false even when child itself is well-formed
     const ADM_IP = '7'.repeat(64)
     const ADM_IC = '8'.repeat(64)
+    const { appendFileSync } = await import('node:fs')
     ledger.recordAdmission({ admissionId: ADM_IP, used: 11, remaining: 1, blocked: 0, sessionId: 'sess-ip', auditPersisted: true })
     ledger.recordAdmission({ admissionId: ADM_IC, used: 12, remaining: 0, blocked: 0, sessionId: 'sess-ip', auditPersisted: true })
     ledger.recordTransportAttempt({ admissionId: ADM_IP, reservationId: 'res-ip-1', transportAttemptId: 'tx-ip-1', intent: 'send', usage: usageFail })
     ledger.recordTransportAttempt({ admissionId: ADM_IC, reservationId: 'res-ip-2', transportAttemptId: 'tx-ip-2', retryOf: 'tx-ip-1', intent: 'retry', usage: usageOk })
-    ledger.closeStream({ admissionId: ADM_IP, reservationId: 'res-ip-1', sessionId: 'sess-ip', seq: 14, coveredTransportAttemptIds: ['tx-ip-1'] }) // missing attemptId
+    // Refused via API (missing attemptId)
+    assert.equal(ledger.closeStream({ admissionId: ADM_IP, reservationId: 'res-ip-1', sessionId: 'sess-ip', seq: 14, coveredTransportAttemptIds: ['tx-ip-1'] }).reason, 'MISSING_ATTEMPT_ID')
+    // Inject legacy incomplete stream_close directly into JSONL and reload
+    appendFileSync(ledger.filePath, `${JSON.stringify({ type: 'stream_close', admissionId: ADM_IP, reservationId: 'res-ip-1', sessionId: 'sess-ip', seq: 14, coveredTransportAttemptIds: ['tx-ip-1'] })}\n`, 'utf8')
+    ledger.loadSync()
     ledger.closeStream({ admissionId: ADM_IC, reservationId: 'res-ip-2', attemptId: 'sess-ip:2', sessionId: 'sess-ip', seq: 17, coveredTransportAttemptIds: ['tx-ip-2'] })
     assert.equal(ledger.getSummary(ADM_IP).complete, false)
     assert.equal(ledger.getSummary(ADM_IC).complete, false)
@@ -227,7 +233,6 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     assert.equal(ledger.closeStream({ admissionId: ADM_LOOP, reservationId: 'res-lp', attemptId: 'sess-lp:1', sessionId: 'sess-lp', seq: 1, coveredTransportAttemptIds: ['tx-lp-1'] }).ok, true)
     assert.equal(ledger.getSummary(ADM_LOOP).complete, false)
 
-    const { appendFileSync } = await import('node:fs')
     appendFileSync(ledger.filePath, `${JSON.stringify({
       type: 'transport_attempt',
       admissionId: ADM_2,

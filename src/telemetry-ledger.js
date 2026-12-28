@@ -78,15 +78,16 @@ export function stepPayloadSignature(entry) {
     typeof entry.attemptIndex === 'number' && Number.isSafeInteger(entry.attemptIndex) && entry.attemptIndex > 0 ? entry.attemptIndex : null,
     typeof entry.providerRequestId === 'string' && entry.providerRequestId.trim() ? entry.providerRequestId.trim() : null,
     typeof entry.providerBillingId === 'string' && entry.providerBillingId.trim() ? entry.providerBillingId.trim() : null,
+    typeof entry.admissionId === 'string' && entry.admissionId.trim() ? entry.admissionId.trim() : null,
+    typeof entry.reservationId === 'string' && entry.reservationId.trim() ? entry.reservationId.trim() : null,
   ])
 }
 
 /**
  * Compare a stored signature against a candidate entry signature.
- * Supports exact match for current 18-element signatures and conservative
- * backward-compatibility with legacy Alpha.3 15-element signatures (without
- * `reasoningEffort`, `providerRequestId`, `providerBillingId`) ONLY when
- * the candidate entry does not carry any of those 3 newer fields.
+ * Supports exact match for current 20-element signatures and conservative
+ * backward-compatibility with legacy Alpha.3 15-element signatures and
+ * Beta.1 18-element signatures ONLY when the candidate does not carry newer fields.
  */
 export function signaturesMatch(storedSig, candidateSig, candidateEntry = null) {
   if (typeof storedSig !== 'string' || typeof candidateSig !== 'string') return false
@@ -100,13 +101,21 @@ export function signaturesMatch(storedSig, candidateSig, candidateEntry = null) 
     return false
   }
   if (!Array.isArray(oldArr) || !Array.isArray(curArr)) return false
-  if (oldArr.length === 15 && curArr.length === 18) {
+  if (oldArr.length === 15 && curArr.length === 20) {
     const hasNewEffort = curArr[3] !== ''
     const hasNewProvRid = curArr[16] !== null
     const hasNewProvBid = curArr[17] !== null
-    if (hasNewEffort || hasNewProvRid || hasNewProvBid) return false
+    const hasNewAdm = curArr[18] !== null
+    const hasNewRes = curArr[19] !== null
+    if (hasNewEffort || hasNewProvRid || hasNewProvBid || hasNewAdm || hasNewRes) return false
     const projected = [...curArr.slice(0, 3), ...curArr.slice(4, 16)]
     return JSON.stringify(oldArr) === JSON.stringify(projected)
+  }
+  if (oldArr.length === 18 && curArr.length === 20) {
+    const hasNewAdm = curArr[18] !== null
+    const hasNewRes = curArr[19] !== null
+    if (hasNewAdm || hasNewRes) return false
+    return JSON.stringify(oldArr) === JSON.stringify(curArr.slice(0, 18))
   }
   return false
 }

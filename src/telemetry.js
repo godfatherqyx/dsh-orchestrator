@@ -69,6 +69,8 @@ export function extractStepUsage({
   providerTraceId = null,
   providerTraceIdConflict = false,
   providerBillingId = null,
+  admissionId = null,
+  reservationId = null,
 }) {
   const uncachedInput = num(usage.inputTokens)
   const cacheRead = num(usage.cacheReadTokens)
@@ -89,6 +91,8 @@ export function extractStepUsage({
   const provRid = cleanStr(providerRequestId)
   const provTid = cleanStr(providerTraceId)
   const provBid = cleanStr(providerBillingId)
+  const admId = cleanStr(admissionId)
+  const resId = cleanStr(reservationId)
   const validSeq = typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 ? seq : null
   const validAttemptIdx = typeof attemptIndex === 'number' && Number.isSafeInteger(attemptIndex) && attemptIndex > 0 ? attemptIndex : null
   return {
@@ -110,6 +114,8 @@ export function extractStepUsage({
     ...(provTid ? { providerTraceId: provTid } : {}),
     ...(providerTraceIdConflict ? { providerTraceIdConflict: true } : {}),
     ...(provBid ? { providerBillingId: provBid } : {}),
+    ...(admId ? { admissionId: admId } : {}),
+    ...(resId ? { reservationId: resId } : {}),
     uncachedInput,
     cacheRead,
     cacheWrite,

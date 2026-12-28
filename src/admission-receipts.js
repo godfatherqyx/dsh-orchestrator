@@ -36,6 +36,7 @@ export class AdmissionReceiptLedger {
     this.logger = logger
     this.admissions = new Map()
     this.transportAttempts = new Map()
+    this.attemptsByAdmission = new Map()
     this.closures = new Map()
     this.conflicts = []
     this.writeFailures = 0
@@ -57,6 +58,7 @@ export class AdmissionReceiptLedger {
   loadSync() {
     this.admissions.clear()
     this.transportAttempts.clear()
+    this.attemptsByAdmission.clear()
     this.closures.clear()
     this.conflicts = []
     if (!existsSync(this.filePath)) return { ok: true, count: 0 }
@@ -152,6 +154,12 @@ export class AdmissionReceiptLedger {
       conflict: false,
     }
     this.transportAttempts.set(tid, entry)
+    let bucket = this.attemptsByAdmission.get(entry.admissionId)
+    if (!bucket) {
+      bucket = []
+      this.attemptsByAdmission.set(entry.admissionId, bucket)
+    }
+    bucket.push(entry)
     return entry
   }
 
@@ -249,15 +257,18 @@ export class AdmissionReceiptLedger {
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
     if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
     if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
-    if (this.closures.has(admissionId)) return { ok: false, reason: 'ALREADY_CLOSED' }
     const rid = cleanStr(reservationId)
     if (!rid) return { ok: false, reason: 'MISSING_RESERVATION_ID' }
+    const closeAttemptId = cleanStr(attemptId)
+    if (!closeAttemptId) return { ok: false, reason: 'MISSING_ATTEMPT_ID' }
     const closeSid = cleanStr(sessionId)
-    if (adm.sessionId && closeSid && adm.sessionId !== closeSid) {
+    if (!closeSid) return { ok: false, reason: 'MISSING_SESSION_ID' }
+    if (adm.sessionId && adm.sessionId !== closeSid) {
       return { ok: false, reason: 'SESSION_MISMATCH' }
     }
+    if (!Number.isSafeInteger(seq) || seq < 0) return { ok: false, reason: 'INVALID_SEQ' }
 
-    const recorded = [...this.transportAttempts.values()].filter((a) => a.admissionId === admissionId)
+    const recorded = this.attemptsByAdmission.get(admissionId) || []
     if (recorded.length === 0) return { ok: false, reason: 'NO_TRANSPORT_ATTEMPTS' }
     if (recorded.some((a) => a.reservationId !== rid || a.conflict)) {
       return { ok: false, reason: 'RESERVATION_MISMATCH' }
@@ -270,6 +281,20 @@ export class AdmissionReceiptLedger {
     const recordedSet = new Set(recorded.map((a) => a.transportAttemptId))
     if (coveredSet.size !== recordedSet.size || [...recordedSet].some((id) => !coveredSet.has(id))) {
       return { ok: false, reason: 'COVERAGE_MISMATCH' }
+    }
+
+    if (this.closures.has(admissionId)) {
+      const prev = this.closures.get(admissionId)
+      const prevSet = new Set(prev.coveredTransportAttemptIds || [])
+      const sameClosure = !prev.conflict
+        && prev.reservationId === rid
+        && prev.attemptId === closeAttemptId
+        && prev.sessionId === closeSid
+        && prev.seq === seq
+        && prevSet.size === coveredSet.size
+        && [...coveredSet].every((id) => prevSet.has(id))
+      if (sameClosure) return { ok: true, idempotent: true, entry: prev }
+      return { ok: false, reason: 'ALREADY_CLOSED' }
     }
 
     if (typeof validateBeforeClose === 'function') {
@@ -302,12 +327,14 @@ export class AdmissionReceiptLedger {
   }
 
   getSummary(admissionId = null) {
+    const memo = new Map()
     const build = (adm, visiting = new Set()) => {
+      if (memo.has(adm.admissionId)) return memo.get(adm.admissionId)
       if (visiting.has(adm.admissionId)) {
         return { admission: adm, attempts: [], closure: this.closures.get(adm.admissionId) || null, complete: false }
       }
       visiting.add(adm.admissionId)
-      const attempts = [...this.transportAttempts.values()].filter((a) => a.admissionId === adm.admissionId)
+      const attempts = this.attemptsByAdmission.get(adm.admissionId) || []
       const closure = this.closures.get(adm.admissionId) || null
       const recordedSet = new Set(attempts.map((a) => a.transportAttemptId))
       const coveredList = closure ? closure.coveredTransportAttemptIds : []
@@ -344,13 +371,14 @@ export class AdmissionReceiptLedger {
             // Cross-admission retries (e.g. host retry with separate reservations R1 != R2)
             // require identical non-empty sessionId and a complete conflict-free parent admission.
             if (!adm.sessionId || !parentAdm.sessionId || parentAdm.sessionId !== adm.sessionId) return false
-            if (!build(parentAdm, new Set(visiting)).complete) return false
+            if (!build(parentAdm, visiting).complete) return false
           }
           seen.add(parent.transportAttemptId)
           cur = parent
         }
         return true
       })
+      visiting.delete(adm.admissionId)
       const validUsages = attempts.every((a) => Boolean(
         a.usage
         && Number.isSafeInteger(a.usage.inputTokens) && a.usage.inputTokens >= 0
@@ -370,12 +398,14 @@ export class AdmissionReceiptLedger {
         && validRetryParents
         && validUsages,
       )
-      return {
+      const result = {
         admission: adm,
         attempts,
         closure,
         complete,
       }
+      if (!visiting.size || complete) memo.set(adm.admissionId, result)
+      return result
     }
     if (admissionId) {
       const adm = this.admissions.get(admissionId)
