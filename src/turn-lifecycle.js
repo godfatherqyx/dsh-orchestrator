@@ -21,6 +21,7 @@ export async function runIdleCompaction({
   trySelectModel,
   finalizeTurn,
   syncSessionPhaseTools,
+  checkControlledDispatchAllowed = null,
 } = {}) {
   if (status !== 'idle' || !agent?.id || inactiveAgent(agent)) return
   if (isSubagentSession(agent)) return
@@ -109,6 +110,16 @@ export async function runIdleCompaction({
   }
 
   if (job.enterFinalReview) {
+    if (typeof checkControlledDispatchAllowed === 'function' && !checkControlledDispatchAllowed(sessionId).ok) {
+      rt.pendingReview = {
+        kind: 'final_review',
+        blockedByLock: true,
+        planSummary: job.planSummary || state.activePlanSummary || 'Final review',
+        ts: Date.now(),
+      }
+      store.scheduleSave()
+      return
+    }
     const reviewerRoute = effective.reviewer || null
     const reviewerSel = reviewerRoute ? toModelSelection(reviewerRoute) : null
     let useDedicatedReviewer = Boolean(job.useDedicatedReviewer && reviewerRoute && reviewerSel && validateRouteAvailable(llm, reviewerRoute).ok)

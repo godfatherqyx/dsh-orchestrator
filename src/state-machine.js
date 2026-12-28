@@ -1857,6 +1857,19 @@ export class OrchestratorController {
             fb && !sameRoute && !rt.usedFallbackInTurn
             && liveAgent?.model && typeof liveAgent.followup === 'function',
           )
+          const dispatchGate = fbCanSwitch ? (this._checkControlledDispatchAllowed?.(sessionId) ?? { ok: true }) : { ok: true }
+          if (fbCanSwitch && !dispatchGate.ok) {
+            rt.awaitingExecutorResume = true
+            this.store.pushHistory(sessionId, {
+              type: 'executor_error',
+              fromModel: formatRoute(failingRoute),
+              toModel: formatRoute(failingRoute),
+              summary: 'Executor upstream error (fallback blocked by active lock)',
+              reason: errMsg,
+            })
+            this.store.scheduleSave()
+            return
+          }
           const fbSelRes = fbCanSwitch ? this._trySelectModel(liveAgent, fb) : { ok: false }
           if (fbSelRes.ok) {
             rt.usedFallbackInTurn = true
@@ -2494,6 +2507,7 @@ export class OrchestratorController {
       trySelectModel: (a, r) => this._trySelectModel(a, r),
       finalizeTurn: (s, r, d, o) => this._finalizeTurn(s, r, d, o),
       syncSessionPhaseTools: (sid, a) => this.syncSessionPhaseTools(sid, a),
+      checkControlledDispatchAllowed: (sid) => this._checkControlledDispatchAllowed?.(sid) ?? { ok: true },
     })
   }
 

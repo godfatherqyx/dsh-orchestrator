@@ -1053,12 +1053,20 @@ export class TelemetryStore {
    * closing a stream ledger before mutating durable `stream_close` records.
    * Checks ALL steps sharing `(sessionId, seq)` so ambiguity can never pick first-match.
    */
-  canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
+  canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
       return { ok: false, reason: 'INVALID_TARGET' }
     }
     if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    if (typeof attemptId === 'string' && attemptId) {
+      const aKey = this._attemptKey(sessionId, attemptId)
+      if (this._abandonedAttempts.has(aKey)) return { ok: false, reason: 'ATTEMPT_ABANDONED' }
+      const committedSeq = this._attemptCommittedSeq.get(aKey)
+      if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
+        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+      }
     }
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
@@ -1081,12 +1089,20 @@ export class TelemetryStore {
    * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
    * Validates the entire `(admissionId, reservationId)` pair atomically BEFORE mutating either field.
    */
-  linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
+  linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
       return { ok: false, reason: 'INVALID_TARGET' }
     }
     if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    if (typeof attemptId === 'string' && attemptId) {
+      const aKey = this._attemptKey(sessionId, attemptId)
+      if (this._abandonedAttempts.has(aKey)) return { ok: false, reason: 'ATTEMPT_ABANDONED' }
+      const committedSeq = this._attemptCommittedSeq.get(aKey)
+      if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
+        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+      }
     }
     const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
     const rec = this.data.sessions?.[sessionId]

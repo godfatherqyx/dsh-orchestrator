@@ -506,6 +506,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   const currentRemaining = () => (corruptLocked || readFaultLocked || writeFault) ? 0 : Math.max(0, (limit ?? 0) - used)
   const startupFaults = new Set()
   const admissionToOwner = new Map()
+  const receiptOwners = new Map()
   const controlledSessions = new Map()
   const ingestControlledSessions = (sourceMap, { applyColdStart = false } = {}) => {
     if (!sourceMap || typeof sourceMap !== 'object') return
@@ -548,6 +549,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     }
   }
   ingestControlledSessions(quotaPersistence?.controlledSessions, { applyColdStart: true })
+  if (Array.isArray(quotaPersistence?.receiptAdmissions)) {
+    for (const r of quotaPersistence.receiptAdmissions) {
+      const aid = typeof r?.admissionId === 'string' && /^[0-9a-f]{64}$/.test(r.admissionId) ? r.admissionId : null
+      const rSid = typeof r?.sessionId === 'string' && isValidSessionId(r.sessionId) ? r.sessionId : null
+      if (!aid || !rSid) continue
+      const prevReceiptOwner = receiptOwners.get(aid)
+      if (prevReceiptOwner && prevReceiptOwner !== rSid) {
+        if (strictAdmissionGate) startupFaults.add('STRICT_CONTROLLED_SESSION_CONFLICT')
+      } else {
+        receiptOwners.set(aid, rSid)
+      }
+      const existingOwner = admissionToOwner.get(aid)
+      if (existingOwner && existingOwner !== rSid) {
+        if (strictAdmissionGate) startupFaults.add('STRICT_CONTROLLED_SESSION_CONFLICT')
+      }
+    }
+  }
   const activeStreams = new Map() // admissionId -> { sessionId, status, cancelRequestedAt, closedAt, lateReceipts }
   const getOrCreateControlled = (sid) => {
     let entry = controlledSessions.get(sid)
@@ -647,6 +665,11 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   }
   function persistCurrent(strictThrow = false, overrideControlled = undefined) {
     if (!quotaPersistence?.onUpdate) return { ok: true }
+    if (strictAdmissionGate && (writeFault || readFaultLocked || corruptLocked)) {
+      const err = Object.assign(new Error('Main quota ledger has an unresolved fault.'), { code: 'QUOTA_WRITE_FAULT' })
+      if (strictThrow) return { ok: false, err }
+      return { ok: true }
+    }
     try {
       const controlledObj = overrideControlled !== undefined
         ? overrideControlled
@@ -988,7 +1011,10 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     },
     getAdmissionOwner(admissionId) {
       if (typeof admissionId !== 'string' || !admissionId) return null
-      return admissionToOwner.get(admissionId) || activeStreams.get(admissionId)?.sessionId || null
+      return admissionToOwner.get(admissionId) || receiptOwners.get(admissionId) || activeStreams.get(admissionId)?.sessionId || null
+    },
+    isRecoveryInProgress() {
+      return recoverDepth > 0
     },
     getControlledSessionState(sid = controlledSessionId) {
       const targetSid = typeof sid === 'string' && isValidSessionId(sid) ? sid : controlledSessionId
@@ -1024,22 +1050,27 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       }
     },
     notifyAdmissionClosed({ admissionId, cancelRequested = false, settlePending = true, externalTransportStopConfirmed = null } = {}) {
+      if (recoverDepth > 0) return { ok: false, reason: 'RECOVERY_IN_PROGRESS' }
       if (typeof admissionId !== 'string' || !admissionId) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
       const rec = activeStreams.get(admissionId)
-      const sid = admissionToOwner.get(admissionId) || rec?.sessionId || null
+      const alreadyTerminal = rec?.status === 'terminal'
+      const sid = admissionToOwner.get(admissionId) || receiptOwners.get(admissionId) || rec?.sessionId || null
       if (sid && controlledSessions.has(sid)) {
         const candidateObj = serializeControlledSessions()
         const ce = candidateObj[sid]
         if (!cancelRequested && settlePending) {
           ce.pendingAdmissionIds = ce.pendingAdmissionIds.filter((id) => id !== admissionId)
         }
-        if (externalTransportStopConfirmed === true || externalTransportStopConfirmed === false) {
-          ce.externalTransportStopConfirmed = externalTransportStopConfirmed
+        if (externalTransportStopConfirmed === true) {
+          ce.externalTransportStopConfirmed = true
+        } else if (externalTransportStopConfirmed === false && !alreadyTerminal && !(cancelRequested && ce.externalTransportStopConfirmed === true)) {
+          ce.externalTransportStopConfirmed = false
         }
         ce.updatedAt = Date.now()
         const saved = persistCurrent(true, candidateObj)
         if (!saved.ok) {
-          return { ok: false, reason: 'CLOSE_PERSIST_FAILED' }
+          const code = saved.err?.code === 'QUOTA_WRITE_FAULT' ? 'QUOTA_WRITE_FAULT' : 'CLOSE_PERSIST_FAILED'
+          return { ok: false, reason: code }
         }
         controlledSessions.set(sid, ce)
       }
@@ -1057,6 +1088,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       return { ok: true }
     },
     recoverControlledSession({ sessionId = controlledSessionId, reason = '', confirmExternalStop = false } = {}) {
+      if (recoverDepth > 0) {
+        return { ok: false, error: 'Host quota recovery is currently in progress; retry after it completes.' }
+      }
       if (startupFaults.size > 0 || strictReceiptLoadFailed || corruptLocked || readFaultLocked || writeFault) {
         return { ok: false, error: 'Host-level fault is active; resolve the host fault and reload before recovering a session.' }
       }
@@ -1115,6 +1149,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
             inMemoryControlledSessions: controlledSessions.size > 0 ? serializeControlledSessions() : null,
             floorUsed,
             limit,
+            requireVerifiedControlled: strictAdmissionGate,
           })
         } finally {
           recoverDepth = Math.max(0, recoverDepth - 1)

@@ -198,6 +198,10 @@ export default class OrchestratorService extends Service {
         strictAdmissionGate,
         controlledSessionId,
         receiptLoadFailed,
+        receiptAdmissions: [...this.admissionReceipts.admissions.values()].map((a) => ({
+          admissionId: a.admissionId,
+          sessionId: a.sessionId || null,
+        })),
         initFaults,
         hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
         ...(initFaultReason ? { initFaultReason } : {}),
@@ -291,9 +295,21 @@ export default class OrchestratorService extends Service {
   }
 
   recordAdmissionAttempt(payload) {
-    const owner = payload?.admissionId ? this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) : null
+    if (this.#hostStreams?.isRecoveryInProgress?.()) {
+      return { ok: false, reason: 'RECOVERY_IN_PROGRESS' }
+    }
+    const faultState = this.#hostStreams?.getAdmissionFaultState?.()
+    if (faultState?.startupFaults?.includes('STRICT_CONTROLLED_SESSION_CONFLICT')) {
+      return { ok: false, reason: 'CONTROLLED_SESSION_CONFLICT' }
+    }
+    const owner = payload?.admissionId
+      ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null)
+      : null
     if (owner && payload?.sessionId && payload.sessionId !== owner) {
       return { ok: false, reason: 'SESSION_OWNER_MISMATCH' }
+    }
+    if (this.config.strictAdmissionGate === true && owner && !payload?.sessionId) {
+      return { ok: false, reason: 'MISSING_SESSION_ID' }
     }
     const res = this.admissionReceipts.recordTransportAttempt(payload)
     if (res?.ok && payload?.admissionId) {
@@ -303,26 +319,38 @@ export default class OrchestratorService extends Service {
   }
 
   closeAdmissionStream(payload) {
-    const owner = payload?.admissionId ? this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) : null
+    if (this.#hostStreams?.isRecoveryInProgress?.()) {
+      return { ok: false, settled: false, reason: 'RECOVERY_IN_PROGRESS' }
+    }
+    const faultState = this.#hostStreams?.getAdmissionFaultState?.()
+    if (faultState?.startupFaults?.includes('STRICT_CONTROLLED_SESSION_CONFLICT')) {
+      return { ok: false, settled: false, reason: 'CONTROLLED_SESSION_CONFLICT' }
+    }
+    const owner = payload?.admissionId
+      ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null)
+      : null
     if (owner && payload?.sessionId && payload.sessionId !== owner) {
-      return { ok: false, reason: 'SESSION_OWNER_MISMATCH' }
+      return { ok: false, settled: false, reason: 'SESSION_OWNER_MISMATCH' }
     }
     const cancelRequested = Boolean(payload?.cancelRequested)
     if (cancelRequested) {
       if (payload?.admissionId) {
-        this.#hostStreams?.notifyAdmissionClosed?.({
+        const notifyRes = this.#hostStreams?.notifyAdmissionClosed?.({
           admissionId: payload.admissionId,
           cancelRequested: true,
           settlePending: false,
           externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
         })
+        if (notifyRes && notifyRes.ok === false) {
+          return { ok: false, cancelRequested: true, settled: false, reason: notifyRes.reason || 'CLOSE_PERSIST_FAILED' }
+        }
       }
       return { ok: true, cancelRequested: true, settled: false }
     }
     const res = this.admissionReceipts.closeStream(payload, {
-      validateBeforeClose: ({ sessionId, seq, admissionId, reservationId }) => {
+      validateBeforeClose: ({ sessionId, seq, admissionId, reservationId, attemptId }) => {
         if (sessionId && Number.isSafeInteger(seq)) {
-          return this.telemetry.canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId })
+          return this.telemetry.canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId, attemptId })
         }
         return { ok: true }
       },
@@ -336,26 +364,54 @@ export default class OrchestratorService extends Service {
         seq: res.entry.seq,
         admissionId: res.entry.admissionId,
         reservationId: res.entry.reservationId,
+        attemptId: res.entry.attemptId || payload?.attemptId || null,
       })
       if (!linkRes?.ok) {
         linkOk = false
         linkError = linkRes?.reason || 'TELEMETRY_LINK_FAILED'
       }
     }
+    const receiptSummary = this.admissionReceipts.getSummary(res.entry.admissionId)
+    const receiptComplete = receiptSummary?.complete === true
+    const stopConfirmed = payload?.externalTransportStopConfirmed === true
+    const requireStop = Boolean(this.config.strictAdmissionGate === true || payload?.externalTransportStopConfirmed === false)
+    const canSettle = Boolean(linkOk && receiptComplete && (!requireStop || stopConfirmed))
+    let notifyRes = { ok: true }
     if (payload?.admissionId) {
-      this.#hostStreams?.notifyAdmissionClosed?.({
+      notifyRes = this.#hostStreams?.notifyAdmissionClosed?.({
         admissionId: payload.admissionId,
-        cancelRequested,
-        settlePending: !cancelRequested && linkOk,
+        cancelRequested: false,
+        settlePending: canSettle,
         externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
-      })
+      }) || { ok: true }
+    }
+    if (notifyRes.ok === false) {
+      return {
+        ...res,
+        ok: false,
+        telemetryLinked: linkOk,
+        settled: false,
+        complete: receiptComplete,
+        reason: notifyRes.reason || 'CLOSE_PERSIST_FAILED',
+        ...(linkOk ? {} : { linkError }),
+      }
     }
     if (!linkOk) {
-      return { ...res, ok: false, telemetryLinked: false, linkError }
+      return { ...res, ok: false, telemetryLinked: false, settled: false, complete: receiptComplete, linkError }
+    }
+    if (!canSettle) {
+      return {
+        ...res,
+        ok: false,
+        telemetryLinked: linkOk,
+        settled: false,
+        complete: receiptComplete,
+        reason: !receiptComplete ? 'RECEIPT_INCOMPLETE' : 'EXTERNAL_STOP_NOT_CONFIRMED',
+      }
     }
     return res.entry?.sessionId && Number.isSafeInteger(res.entry.seq)
-      ? { ...res, telemetryLinked: true }
-      : res
+      ? { ...res, telemetryLinked: true, settled: true, complete: true }
+      : { ...res, settled: true, complete: true }
   }
 
   getAdmissionReceipts(admissionId = null) {

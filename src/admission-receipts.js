@@ -220,10 +220,14 @@ export class AdmissionReceiptLedger {
     return { ok: true, entry }
   }
 
-  recordTransportAttempt({ admissionId, reservationId, transportAttemptId, retryOf = null, intent = null, route = null, usage = null } = {}) {
+  recordTransportAttempt({ admissionId, sessionId = null, reservationId, transportAttemptId, retryOf = null, intent = null, route = null, usage = null } = {}) {
     if (!HEX64.test(admissionId || '')) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     const adm = this.admissions.get(admissionId)
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
+    const cleanAttemptSid = cleanStr(sessionId)
+    if (adm.sessionId && cleanAttemptSid && adm.sessionId !== cleanAttemptSid) {
+      return { ok: false, reason: 'SESSION_MISMATCH' }
+    }
     if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
     if (adm.receiptPersisted !== true) return { ok: false, reason: 'RECEIPT_NOT_PERSISTED' }
     if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
