@@ -867,8 +867,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     }
     return next()
   }
+  const rejectMissingLimit = () => { throw limitError() }
   ctx.effect(() => {
-    const off = enabled ? ctx.on('llm/stream', admit, { global: true, prepend: true }) : undefined
+    const guard = enabled ? admit : rejectMissingLimit
+    const off = (enabled || strictAdmissionGate)
+      ? ctx.on('llm/stream', guard, { global: true, prepend: true })
+      : undefined
     return () => {
       live = false
       events.length = 0

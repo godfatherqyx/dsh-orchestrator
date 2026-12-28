@@ -532,3 +532,189 @@ test('Stop-line exec.concludeTurn: evaluateReviewTurnConclusion gates approved r
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('Stop-line P0-1 entry matrix: strictAdmissionGate without maxHostModelAttempts rejects at llm/stream with 0 downstream/terminal calls and empty events', async () => {
+  const entryUrl = new URL('../index.js', import.meta.url).href
+  const runScenario = async (config, sessionIds = ['check-local']) => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-b2-entry-matrix-'))
+    try {
+      const script = `
+        import { registerHooks } from 'node:module'
+        import { readFileSync, existsSync } from 'node:fs'
+        import { join } from 'node:path'
+        const initSym = Symbol.for('test.init')
+        const peers = new Map([
+          ['@deepseek-ai/cordis', 'export class Service { static init = Symbol.for("test.init"); constructor(ctx) { this.ctx = ctx } }'],
+          ['@deepseek-ai/dsh-tools', 'export const defineTool = (x) => x'],
+          ['@deepseek-ai/dsh-typert-protocol', 'export const bindTypertRemote = () => ({})'],
+          ['@deepseek-ai/schemastery', 'const x = new Proxy({}, { get: () => () => x }); export default x'],
+        ])
+        const hook = registerHooks({
+          resolve(spec, ctx, next) {
+            return peers.has(spec)
+              ? { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(peers.get(spec)) }
+              : next(spec, ctx)
+          },
+        })
+        const OrchestratorService = (await import(${JSON.stringify(entryUrl)})).default
+        hook.deregister()
+        const storageDir = process.argv[1]
+        const cfg = JSON.parse(process.argv[2])
+        const sids = JSON.parse(process.argv[3])
+        const streamHooks = []
+        const cleanups = []
+        let downstreamCalls = 0
+        let terminalCalls = 0
+        let productHooks = 0
+        // Ordinary downstream listener registered BEFORE service init
+        streamHooks.push({ fn: (opts, next) => { downstreamCalls += 1; return next() }, global: false, prepend: false })
+        const fakeCtx = {
+          logger: { info() {}, warn() {}, error() {}, debug() {} },
+          on: (name, fn, opts) => {
+            if (name === 'llm/stream') {
+              productHooks += 1
+              const rec = { fn, global: Boolean(opts?.global), prepend: Boolean(opts?.prepend) }
+              if (rec.prepend) streamHooks.unshift(rec)
+              else streamHooks.push(rec)
+              return () => {
+                const idx = streamHooks.indexOf(rec)
+                if (idx >= 0) streamHooks.splice(idx, 1)
+              }
+            }
+            return () => {}
+          },
+          effect: (fn) => {
+            const c = fn()
+            if (typeof c === 'function') cleanups.push(c)
+            return c
+          },
+          get: () => undefined,
+          agents: { list: () => [], get: () => undefined },
+          tools: { guard: () => () => {}, include: () => () => {} },
+          systemPrompt: { section: () => () => {}, getSectionOrder: () => 0 },
+          llm: { listProviders: () => [] },
+          remoteAccess: { allows: () => true },
+          inject: () => {},
+        }
+        const svc = new OrchestratorService(fakeCtx, { storageDir, ...cfg })
+        await svc[initSym]()
+        const dispatch = async (options) => {
+          let i = 0
+          let scopedAdmissionId = null
+          const next = () => {
+            if (i < streamHooks.length) {
+              const cur = streamHooks[i++]
+              return cur.fn(options, next)
+            }
+            terminalCalls += 1
+            scopedAdmissionId = svc.getCurrentAdmissionReceipt()?.admissionId || null
+            return (async function* () {})()
+          }
+          const out = next()
+          if (out && typeof out[Symbol.asyncIterator] === 'function') {
+            for await (const _ of out) {}
+          }
+          return { scopedAdmissionId }
+        }
+        const results = []
+        for (const sid of sids) {
+          const opts = sid === null ? { provider: 'p', model: 'm' } : { sessionId: sid, provider: 'p', model: 'm' }
+          try {
+            const r = await dispatch(opts)
+            results.push({ sid, ok: true, scopedAdmissionId: r.scopedAdmissionId })
+          } catch (err) {
+            results.push({ sid, ok: false, code: err?.code || null, message: err?.message || String(err) })
+          }
+        }
+        const faultState = svc.getAdmissionFaultState()
+        const ctrlState = svc.getControlledSessionState('check-local')
+        const attempts = svc.quotaStore?.readPersistedSync?.() || null
+        const receipts = svc.getAdmissionReceipts()
+        const auditPath = svc.quotaStore ? svc.quotaStore.auditFilePath : null
+        const auditLines = auditPath && existsSync(auditPath)
+          ? readFileSync(auditPath, 'utf8').trim().split('\\n').filter(Boolean).length
+          : 0
+        const hooksBeforeDispose = streamHooks.length
+        for (const c of cleanups.reverse()) c()
+        const hooksAfterDispose = streamHooks.length
+        const quotaFileExists = svc.quotaStore ? existsSync(svc.quotaStore.filePath) : false
+        console.log(JSON.stringify({
+          productHooks,
+          downstreamCalls,
+          terminalCalls,
+          results,
+          faultState,
+          ctrlState,
+          attempts,
+          receiptCount: receipts.entries.length,
+          auditLines,
+          quotaFileExists,
+          hooksBeforeDispose,
+          hooksAfterDispose,
+        }))
+      `
+      const res = spawnSync(process.execPath, ['--input-type=module', '-e', script, dir, JSON.stringify(config), JSON.stringify(sessionIds)], {
+        encoding: 'utf8',
+      })
+      assert.equal(res.status, 0, `scenario failed: ${res.stderr}`)
+      return JSON.parse(res.stdout.trim().split('\n').pop())
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  // Row 1: ordinary mode, persistHostQuota on, no limit -> 1 / 1, no quota listener
+  const row1 = await runScenario({ persistHostQuota: true, controlledSessionId: 'check-local' })
+  assert.equal(row1.productHooks, 0)
+  assert.equal(row1.downstreamCalls, 1)
+  assert.equal(row1.terminalCalls, 1)
+  assert.equal(row1.receiptCount, 0)
+  assert.equal(row1.auditLines, 0)
+  assert.equal(row1.quotaFileExists, false)
+
+  // Row 2: strict, persistHostQuota on, limit 2 -> 1 / 1, used=1, consistent IDs
+  const row2 = await runScenario({ strictAdmissionGate: true, persistHostQuota: true, maxHostModelAttempts: 2, controlledSessionId: 'check-local' })
+  assert.equal(row2.productHooks, 1)
+  assert.equal(row2.downstreamCalls, 1)
+  assert.equal(row2.terminalCalls, 1)
+  assert.equal(row2.attempts.used, 1)
+  assert.equal(row2.receiptCount, 1)
+  assert.equal(row2.auditLines, 1)
+  assert.ok(row2.results[0].scopedAdmissionId)
+  assert.equal(row2.ctrlState.admissionIds[0], row2.results[0].scopedAdmissionId)
+
+  // Row 3: strict, persistHostQuota off, limit 2 -> 0 / 0, STRICT_MISSING_QUOTA_PERSISTENCE
+  const row3 = await runScenario({ strictAdmissionGate: true, persistHostQuota: false, maxHostModelAttempts: 2, controlledSessionId: 'check-local' })
+  assert.equal(row3.productHooks, 1)
+  assert.equal(row3.downstreamCalls, 0)
+  assert.equal(row3.terminalCalls, 0)
+  assert.equal(row3.faultState.locked, true)
+  assert.equal(row3.faultState.reason, 'STRICT_MISSING_QUOTA_PERSISTENCE')
+  assert.equal(row3.results[0].code, 'ORCHESTRATOR_REQUEST_LIMIT')
+  assert.equal(row3.receiptCount, 0)
+  assert.equal(row3.auditLines, 0)
+
+  // Row 4: strict, persistHostQuota on, NO limit -> 0 / 0 for controlled, other, missing, and repeated calls
+  const row4 = await runScenario(
+    { strictAdmissionGate: true, persistHostQuota: true, controlledSessionId: 'check-local' },
+    ['check-local', 'other-session', null, 'check-local'],
+  )
+  assert.equal(row4.productHooks, 1, 'must install llm/stream guard even when maxHostModelAttempts is omitted')
+  assert.equal(row4.downstreamCalls, 0, 'downstream listener must NOT be reached')
+  assert.equal(row4.terminalCalls, 0, 'terminal sink must NOT be reached')
+  assert.equal(row4.faultState.locked, true)
+  assert.equal(row4.faultState.reason, 'STRICT_MISSING_ATTEMPT_LIMIT')
+  assert.equal(row4.ctrlState.locked, true)
+  assert.equal(row4.results.length, 4)
+  for (const r of row4.results) {
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'ORCHESTRATOR_REQUEST_LIMIT')
+    assert.equal(/\d/.test(r.message), false, 'error message must contain zero digits')
+  }
+  assert.equal(row4.receiptCount, 0)
+  assert.equal(row4.auditLines, 0)
+  assert.equal(row4.quotaFileExists, false)
+  assert.equal(row4.ctrlState.pendingAdmissionIds.length, 0)
+  assert.equal(row4.hooksBeforeDispose, 2)
+  assert.equal(row4.hooksAfterDispose, 1, 'cleanup must remove the llm/stream guard listener')
+})
