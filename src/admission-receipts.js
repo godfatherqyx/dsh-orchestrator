@@ -331,10 +331,20 @@ export class AdmissionReceiptLedger {
           if (seen.has(cur.retryOf)) return false
           const parent = this.transportAttempts.get(cur.retryOf)
           if (!parent || parent.conflict) return false
-          if (parent.reservationId !== a.reservationId) return false
           const parentAdm = this.admissions.get(parent.admissionId)
           if (!parentAdm || parentAdm.conflict) return false
-          if (adm.sessionId && parentAdm.sessionId && parentAdm.sessionId !== adm.sessionId) return false
+          const sameAdmission = parent.admissionId === cur.admissionId
+          if (sameAdmission) {
+            if (parent.reservationId !== cur.reservationId) return false
+          } else {
+            // Cross-admission retries (e.g. host retry with separate reservations R1 != R2)
+            // require identical non-empty sessionId and a conflict-free parent closure covering parent.
+            if (!adm.sessionId || !parentAdm.sessionId || parentAdm.sessionId !== adm.sessionId) return false
+            const parentClosure = this.closures.get(parent.admissionId)
+            if (!parentClosure || parentClosure.conflict || !parentClosure.coveredTransportAttemptIds.includes(parent.transportAttemptId)) {
+              return false
+            }
+          }
           seen.add(parent.transportAttemptId)
           cur = parent
         }
