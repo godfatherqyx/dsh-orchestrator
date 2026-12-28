@@ -544,6 +544,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   }
   let recoverDepth = 0
   let recoverQueue = Promise.resolve()
+  let strictAdmissionFaultLocked = false
+  let strictAdmissionFaultReason = null
+  const strictAdmissionGate = quotaPersistence?.strictAdmissionGate === true
   const admissionAls = new AsyncLocalStorage()
   function wrapAsyncIterable(result, scopedReceipt) {
     if (!result || typeof result[Symbol.asyncIterator] !== 'function') return result
@@ -559,7 +562,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     }
   }
   function admit(options, next) {
-    if (recoverDepth > 0) {
+    if (recoverDepth > 0 || strictAdmissionFaultLocked) {
       blocked++
       record('LIMIT_REJECTED', 0)
       throw limitError()
@@ -667,12 +670,24 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         auditPersisted = false
       }
       const scopedReceipt = Object.freeze({ ...receipt, auditPersisted })
+      let handoffOk = true
       if (typeof quotaPersistence?.onAdmissionHandoff === 'function') {
         try {
-          quotaPersistence.onAdmissionHandoff(scopedReceipt)
+          const handoffRes = quotaPersistence.onAdmissionHandoff(scopedReceipt)
+          handoffOk = handoffRes === undefined ? true : Boolean(handoffRes && handoffRes.ok !== false)
         } catch {
-          // Handoff observer must never corrupt quota state or block an already persisted slot.
+          handoffOk = false
         }
+      }
+      if (strictAdmissionGate && (!auditPersisted || !handoffOk)) {
+        strictAdmissionFaultLocked = true
+        strictAdmissionFaultReason = !auditPersisted ? 'AUDIT_PERSIST_FAILED' : 'RECEIPT_PERSIST_FAILED'
+        blocked++
+        record('LIMIT_REJECTED', 0)
+        throw Object.assign(new Error(`ORCHESTRATOR_REQUEST_LIMIT: ${strictAdmissionFaultReason}`), {
+          code: 'ORCHESTRATOR_REQUEST_LIMIT',
+          reason: strictAdmissionFaultReason,
+        })
       }
       return admissionAls.run(scopedReceipt, () => {
         const out = next()
@@ -701,6 +716,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     },
     getCurrentAdmissionReceipt() {
       return admissionAls.getStore() || null
+    },
+    getAdmissionFaultState() {
+      return { locked: strictAdmissionFaultLocked, reason: strictAdmissionFaultReason }
     },
     readHostAdmissions() {
       if (live) return admissions.map(adm => ({ ...adm }))

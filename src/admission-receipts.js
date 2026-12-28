@@ -92,11 +92,14 @@ export class AdmissionReceiptLedger {
     return { ok: true, count }
   }
 
-  _ingestAdmission(rec) {
+  _ingestAdmission(rec, { persisted = true } = {}) {
     const prev = this.admissions.get(rec.admissionId)
-    if (prev && (prev.sessionId !== rec.sessionId || prev.used !== rec.used || prev.auditPersisted !== rec.auditPersisted)) {
-      this.conflicts.push({ kind: 'admission_conflict', admissionId: rec.admissionId })
-      prev.conflict = true
+    if (prev) {
+      if (prev.sessionId !== rec.sessionId || prev.used !== rec.used || prev.auditPersisted !== rec.auditPersisted) {
+        this.conflicts.push({ kind: 'admission_conflict', admissionId: rec.admissionId })
+        prev.conflict = true
+      }
+      if (!persisted) prev.receiptPersisted = false
       return prev
     }
     const entry = {
@@ -111,6 +114,7 @@ export class AdmissionReceiptLedger {
       reasoningEffort: cleanStr(rec.reasoningEffort),
       purpose: cleanStr(rec.purpose),
       auditPersisted: rec.auditPersisted === true,
+      receiptPersisted: persisted === true && rec.receiptPersisted !== false,
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
       conflict: false,
     }
@@ -206,7 +210,7 @@ export class AdmissionReceiptLedger {
       auditPersisted: receipt.auditPersisted === true,
     }
     const saved = this._appendSync(record)
-    const entry = this._ingestAdmission(record)
+    const entry = this._ingestAdmission(record, { persisted: saved.ok })
     if (!saved.ok) return { ok: false, reason: 'LEDGER_WRITE_FAILED', error: saved.error, entry }
     return { ok: true, entry }
   }
@@ -216,6 +220,7 @@ export class AdmissionReceiptLedger {
     const adm = this.admissions.get(admissionId)
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
     if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
+    if (adm.receiptPersisted !== true) return { ok: false, reason: 'RECEIPT_NOT_PERSISTED' }
     if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
     const rid = cleanStr(reservationId)
     const tid = cleanStr(transportAttemptId)
@@ -256,6 +261,7 @@ export class AdmissionReceiptLedger {
     const adm = this.admissions.get(admissionId)
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
     if (adm.auditPersisted !== true) return { ok: false, reason: 'AUDIT_NOT_PERSISTED' }
+    if (adm.receiptPersisted !== true) return { ok: false, reason: 'RECEIPT_NOT_PERSISTED' }
     if (adm.conflict) return { ok: false, reason: 'ADMISSION_CONFLICT' }
     const rid = cleanStr(reservationId)
     if (!rid) return { ok: false, reason: 'MISSING_RESERVATION_ID' }
@@ -389,6 +395,7 @@ export class AdmissionReceiptLedger {
       ))
       const complete = Boolean(
         adm.auditPersisted
+        && adm.receiptPersisted !== false
         && !adm.conflict
         && closure
         && !closure.conflict
@@ -405,7 +412,8 @@ export class AdmissionReceiptLedger {
         closure,
         complete,
       }
-      if (!visiting.size || complete) memo.set(adm.admissionId, result)
+      // Cache both complete and incomplete non-cycle outcomes so broken long chains stay O(N).
+      memo.set(adm.admissionId, result)
       return result
     }
     if (admissionId) {

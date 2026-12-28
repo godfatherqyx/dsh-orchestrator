@@ -1021,6 +1021,7 @@ export class TelemetryStore {
   /**
    * Side-effect-free precheck matching `linkAdmissionToStep` so callers can refuse
    * closing a stream ledger before mutating durable `stream_close` records.
+   * Checks ALL steps sharing `(sessionId, seq)` so ambiguity can never pick first-match.
    */
   canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
@@ -1030,8 +1031,10 @@ export class TelemetryStore {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     }
     const rec = this.data.sessions?.[sessionId]
-    const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
-    if (!step) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
+    if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
+    const step = matches[0]
     if (step.admissionIdConflict === true || (step.admissionId && step.admissionId !== admissionId)) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
     }
@@ -1043,7 +1046,7 @@ export class TelemetryStore {
 
   /**
    * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
-   * Writes a replayable `enrich` WAL entry so cold reads match snapshots with 0 conflicts.
+   * Refuses conflicted or ambiguous targets WITHOUT writing back any identity fields.
    */
   linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
@@ -1053,13 +1056,22 @@ export class TelemetryStore {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     }
     const rec = this.data.sessions?.[sessionId]
-    const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
-    if (!step) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
+    if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
+    const step = matches[0]
+    if (step.admissionIdConflict === true) {
+      return { ok: false, reason: 'ADMISSION_ID_CONFLICT', sessionId, seq, admissionId: null, reservationId: step.reservationId || null }
+    }
+    if (step.reservationIdConflict === true) {
+      return { ok: false, reason: 'RESERVATION_ID_CONFLICT', sessionId, seq, admissionId: step.admissionId || null, reservationId: null }
+    }
     const patch = {}
     if (!step.admissionId) {
       step.admissionId = admissionId
       patch.admissionId = admissionId
     } else if (step.admissionId !== admissionId) {
+      delete step.admissionId
       step.admissionIdConflict = true
       patch.admissionIdConflict = true
       rec.cumulativeIncomplete = true
@@ -1071,6 +1083,7 @@ export class TelemetryStore {
         step.reservationId = rid
         patch.reservationId = rid
       } else if (step.reservationId !== rid) {
+        delete step.reservationId
         step.reservationIdConflict = true
         patch.reservationIdConflict = true
         rec.cumulativeIncomplete = true
