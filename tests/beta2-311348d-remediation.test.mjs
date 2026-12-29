@@ -519,3 +519,271 @@ test('R6-4: receipt ledger duplicate conflicting close rows reject affected seco
     rmSync(dirExact, { recursive: true, force: true })
   }
 })
+
+test('R7-1: WAL-only recovery without snapshot restores step/usage and rejects mutated replay', async () => {
+  for (const [label, token, unconfirmed] of [
+    ['newWalSame', 1, false],
+    ['newWalChanged', 99, false],
+    ['newWalPending', 99, true],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), `dsh-r7-${label}-`))
+    try {
+      const p1 = runFormal(dir, `
+        const h = await makeHarness()
+        const first = await h.admit(1)
+        await h.message(1, 'P')
+        h.end('P:1', { kind: 'committed', seq: 1 })
+        h.close(first.aid, ${unconfirmed} ? { externalTransportStopConfirmed: undefined } : {})
+        await h.svc.quotaStore.flush()
+        await h.svc.store.flush()
+        await h.svc.telemetry._writeQueue
+        console.log(JSON.stringify({ first: first.aid }))
+      `)
+      const p2 = runFormal(dir, `
+        const h = await makeHarness()
+        const cum = h.svc.telemetry.getCumulativeUsageEntries('P')
+        const input = cum.entries.reduce((n, e) => n + (e.billedInput || 0), 0)
+        const output = cum.entries.reduce((n, e) => n + (e.output || 0), 0)
+        await h.message(1, 'P', { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: ${token} })
+        const link = h.svc.telemetry.hasVerifiedStepLink({ sessionId: 'P', seq: 1, admissionId: ${JSON.stringify(p1.first)}, reservationId: 'r1', attemptId: 'P:1' })
+        await h.flushAll()
+        console.log(JSON.stringify({ entries: cum.entries.length, input, output, link }))
+      `)
+      const p3 = runFormal(dir, `
+        const h = await makeHarness()
+        const beforePending = h.svc.getControlledSessionState('P').pendingAdmissionIds
+        const close = h.close(${JSON.stringify(p1.first)})
+        const probe = await h.stream('P')
+        await h.flushAll()
+        console.log(JSON.stringify({ beforePending, close, probe, disk: h.readDisk(${JSON.stringify(p1.first)}) }))
+      `)
+      assert.equal(p2.entries, 1, `${label}: WAL-only recovery must restore 1 step`)
+      assert.equal(p2.input, 1)
+      assert.equal(p2.output, 1)
+      if (token === 1) {
+        assert.equal(p2.link.ok, true)
+        assert.equal(p3.close.settled, true)
+        assert.equal(p3.disk.oldP, false)
+        assert.deepEqual(p3.probe.delta, [1, 1, 1])
+      } else {
+        assert.equal(p2.link.ok, false)
+        assert.ok(p3.beforePending.includes(p1.first), `${label}: cold start must restore disputed admission to pending`)
+        assert.equal(p3.close.settled, false)
+        assert.equal(p3.disk.oldP, true)
+        assert.deepEqual(p3.probe.delta, [0, 0, 0])
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('R7-2: request-finish backfill + identical raw replay stays settled; explicit eventId E1 vs E2 conflicts symmetrically in live and archived tiers', async () => {
+  const dirBackfill = mkdtempSync(join(tmpdir(), 'dsh-r7-backfill-'))
+  try {
+    const p1 = runFormal(dirBackfill, `
+      const h = await makeHarness()
+      const first = await h.admit(1)
+      await h.message(1, 'P')
+      h.svc.telemetry.recordAttemptFinish({ sessionId: 'P', attemptId: 'P:1', config: { provider: 'local', model: 'inert' } })
+      h.end('P:1', { kind: 'committed', seq: 1 })
+      const c = h.close(first.aid)
+      if (!c.settled) throw new Error('expected settled')
+      await h.flushAll()
+      console.log(JSON.stringify({ first: first.aid }))
+    `)
+    const p2 = runFormal(dirBackfill, `
+      const h = await makeHarness()
+      await h.message(1, 'P')
+      const link = h.svc.telemetry.hasVerifiedStepLink({ sessionId: 'P', seq: 1, admissionId: ${JSON.stringify(p1.first)}, reservationId: 'r1', attemptId: 'P:1' })
+      const rec = await h.recover()
+      const probe = await h.stream('P')
+      await h.flushAll()
+      console.log(JSON.stringify({ link, rec, probe, disk: h.readDisk(${JSON.stringify(p1.first)}) }))
+    `)
+    assert.equal(p2.link.ok, true)
+    assert.equal(p2.rec, 'success')
+    assert.equal(p2.disk.oldP, false)
+    assert.deepEqual(p2.probe.delta, [1, 1, 1])
+  } finally {
+    rmSync(dirBackfill, { recursive: true, force: true })
+  }
+
+  for (const [label, archive] of [['liveE2', false], ['archE2', true]]) {
+    const dir = mkdtempSync(join(tmpdir(), `dsh-r7-${label}-`))
+    try {
+      const res = runFormal(dir, `
+        const h = await makeHarness()
+        const first = await h.admit(1)
+        h.svc.telemetry.recordSessionEvent({ id: 'P' }, { type: 'assistant/message', seq: 1, eventId: 'E1', data: { turn: 1, step: 1, usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 } } })
+        h.end('P:1', { kind: 'committed', seq: 1 })
+        const c1 = h.close(first.aid)
+        if (!c1.settled) throw new Error('expected settled')
+        if (${archive}) {
+          for (let i = 1; i <= 100; i += 1) await h.message(1, 'other-' + i)
+        }
+        h.svc.telemetry.recordSessionEvent({ id: 'P' }, { type: 'assistant/message', seq: 1, eventId: 'E2', data: { turn: 1, step: 1, usage: { inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1 } } })
+        const link = h.svc.telemetry.hasVerifiedStepLink({ sessionId: 'P', seq: 1, admissionId: first.aid, reservationId: 'r1', attemptId: 'P:1' })
+        const c2 = h.close(first.aid)
+        await h.flushAll()
+        console.log(JSON.stringify({ link, c2, disk: h.readDisk(first.aid) }))
+      `)
+      assert.equal(res.link.ok, false, `${label}: E1 vs E2 must conflict`)
+      assert.equal(res.c2.settled, false, `${label}: close must reject`)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('R7-3: replaying an evicted unrelated abandoned frame does not churn fresh:1 out of attemptOutcomes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-r7-fresh-evicted-'))
+  try {
+    const p1 = runFormal(dir, `
+      const h = await makeHarness()
+      const first = await h.admit(1)
+      await h.message(1, 'P')
+      for (let i = 0; i < 5000; i += 1) h.end('other:' + i, { kind: 'abandoned' })
+      h.end('fresh:1', { kind: 'committed', seq: 1 })
+      h.end('other:0', { kind: 'abandoned' })
+      await h.flushAll()
+      console.log(JSON.stringify({ first: first.aid }))
+    `)
+    const p2 = runFormal(dir, `
+      const h = await makeHarness()
+      const close = h.close(${JSON.stringify(p1.first)}, { attemptId: 'fresh:1' })
+      await h.flushAll()
+      console.log(JSON.stringify({ close, disk: h.readDisk(${JSON.stringify(p1.first)}) }))
+    `)
+    assert.equal(p2.close.settled, true)
+    assert.equal(p2.disk.closes, 1)
+    assert.equal(p2.disk.oldP, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('R7-4: ordinary cold cancel stays out of strict pending, and legacy attemptOutcomesEvicted blocks contradictory post-upgrade close', async () => {
+  const dirOrd = mkdtempSync(join(tmpdir(), 'dsh-r7-ordinary-cold-'))
+  try {
+    const p1 = runFormal(dirOrd, `
+      const h = await makeHarness()
+      const first = await h.admit(1)
+      await h.message(1, 'P')
+      h.end('P:1', { kind: 'committed', seq: 1 })
+      const c = h.close(first.aid)
+      if (!c.settled) throw new Error('expected settled')
+      await h.flushAll()
+      console.log(JSON.stringify({ first: first.aid }))
+    `)
+    const p2 = runFormal(dirOrd, `
+      const h = await makeHarness({ strictAdmissionGate: false })
+      const second = await h.stream('P')
+      await h.flushAll()
+      console.log(JSON.stringify({ second: second.aid }))
+    `)
+    runFormal(dirOrd, `
+      const h = await makeHarness({ strictAdmissionGate: false })
+      h.svc.closeAdmissionStream({ admissionId: ${JSON.stringify(p2.second)}, sessionId: 'P', cancelRequested: true, externalTransportStopConfirmed: true })
+      await h.flushAll()
+      console.log(JSON.stringify({ ok: true }))
+    `)
+    const p4 = runFormal(dirOrd, `
+      const h = await makeHarness({ strictAdmissionGate: true })
+      const rec = await h.recover()
+      const pendingBefore = h.svc.getControlledSessionState('P').pendingAdmissionIds
+      const probe = await h.stream('P')
+      const pendingAfter = h.svc.getControlledSessionState('P').pendingAdmissionIds
+      console.log(JSON.stringify({ rec, pendingBefore, probe, pendingAfter }))
+    `)
+    assert.equal(p4.rec, 'success')
+    assert.deepEqual(p4.pendingBefore, [])
+    assert.deepEqual(p4.probe.delta, [1, 1, 1])
+    assert.deepEqual(p4.pendingAfter, [p4.probe.aid])
+    assert.ok(p1.first && p2.second)
+  } finally {
+    rmSync(dirOrd, { recursive: true, force: true })
+  }
+
+  // Upgrade boundary: parentOrdinaryClosed (first ordinary admission lacks strict field) must not block strict P
+  const dirParentOrd = mkdtempSync(join(tmpdir(), 'dsh-r7-parent-ord-'))
+  try {
+    const p1 = runFormal(dirParentOrd, `
+      const h = await makeHarness({ strictAdmissionGate: false })
+      const first = await h.admit(1)
+      await h.message(1, 'P')
+      h.end('P:1', { kind: 'committed', seq: 1 })
+      const c = h.close(first.aid)
+      if (!c.settled) throw new Error('expected settled')
+      await h.flushAll()
+      console.log(JSON.stringify({ first: first.aid }))
+    `)
+    for (const fileName of ['admission-receipts.jsonl', 'host-quota.json.audit.jsonl']) {
+      const fp = join(dirParentOrd, fileName)
+      const lines = readFileSync(fp, 'utf8').split('\n').filter(Boolean).map((line) => {
+        const obj = JSON.parse(line)
+        delete obj.strict
+        return JSON.stringify(obj)
+      })
+      writeFileSync(fp, lines.join('\n') + '\n', 'utf8')
+    }
+    const qPath = join(dirParentOrd, 'host-quota.json')
+    const q = JSON.parse(readFileSync(qPath, 'utf8'))
+    delete q.controlledSessions
+    writeFileSync(qPath, JSON.stringify(q), 'utf8')
+    const p2 = runFormal(dirParentOrd, `
+      const h = await makeHarness({ strictAdmissionGate: true })
+      const second = await h.admit(2)
+      await h.message(2, 'P')
+      h.end('P:2', { kind: 'committed', seq: 2 })
+      const c = h.close(second.aid, { seq: 2, attemptId: 'P:2', reservationId: 'r2', coveredTransportAttemptIds: ['t2'] })
+      if (!c.settled) throw new Error('expected settled')
+      await h.flushAll()
+      console.log(JSON.stringify({ second: second.aid }))
+    `)
+    const p3 = runFormal(dirParentOrd, `
+      const h = await makeHarness({ strictAdmissionGate: true })
+      const rec = await h.recover()
+      const pendingBefore = h.svc.getControlledSessionState('P').pendingAdmissionIds
+      const probe = await h.stream('P')
+      const pendingAfter = h.svc.getControlledSessionState('P').pendingAdmissionIds
+      console.log(JSON.stringify({ rec, pendingBefore, probe, pendingAfter }))
+    `)
+    assert.equal(p3.rec, 'success')
+    assert.deepEqual(p3.pendingBefore, [])
+    assert.deepEqual(p3.probe.delta, [1, 1, 1])
+    assert.deepEqual(p3.pendingAfter, [p3.probe.aid])
+    assert.ok(p1.first && p2.second)
+  } finally {
+    rmSync(dirParentOrd, { recursive: true, force: true })
+  }
+
+  // Upgrade boundary: legacy attemptOutcomesEvicted without evictedAttempts rejects post-upgrade contradictory close
+  const dirUp = mkdtempSync(join(tmpdir(), 'dsh-r7-upgrade-evict-'))
+  try {
+    const p1 = runFormal(dirUp, `
+      const h = await makeHarness()
+      const first = await h.admit(1)
+      await h.message(1, 'P')
+      await h.flushAll()
+      console.log(JSON.stringify({ first: first.aid }))
+    `)
+    const telPath = join(dirUp, 'telemetry.json')
+    const tel = JSON.parse(readFileSync(telPath, 'utf8'))
+    tel.sessions.P.attemptOutcomesEvicted = true
+    writeFileSync(telPath, JSON.stringify(tel), 'utf8')
+    const p2 = runFormal(dirUp, `
+      const h = await makeHarness()
+      h.end('P:1', { kind: 'committed', seq: 1 })
+      const close = h.close(${JSON.stringify(p1.first)})
+      await h.flushAll()
+      console.log(JSON.stringify({ close, disk: h.readDisk(${JSON.stringify(p1.first)}) }))
+    `)
+    assert.equal(p2.close.ok, false)
+    assert.equal(p2.close.reason, 'ATTEMPT_OUTCOME_EVICTED')
+    assert.equal(p2.disk.closes, 0)
+    assert.equal(p2.disk.oldP, true)
+  } finally {
+    rmSync(dirUp, { recursive: true, force: true })
+  }
+})

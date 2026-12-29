@@ -510,6 +510,11 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   const startupFaults = new Set()
   const admissionToOwner = new Map()
   const receiptOwners = new Map()
+  const ordinaryAdmissionIds = new Set(
+    Array.isArray(quotaPersistence?.receiptAdmissionsBySession?.ordinaryIds)
+      ? quotaPersistence.receiptAdmissionsBySession.ordinaryIds
+      : [],
+  )
   const controlledSessions = new Map()
   const ingestControlledSessions = (sourceMap, { applyColdStart = false } = {}) => {
     if (!sourceMap || typeof sourceMap !== 'object') return
@@ -543,14 +548,14 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         const addCandidate = (id) => {
           if (typeof id !== 'string') return
           const clean = id.trim()
-          if (!/^[0-9a-f]{64}$/.test(clean) || seen.has(clean)) return
+          if (!/^[0-9a-f]{64}$/.test(clean) || seen.has(clean) || ordinaryAdmissionIds.has(clean)) return
           seen.add(clean)
           candidateIds.push(clean)
         }
         const extStrict = quotaPersistence?.receiptAdmissionsBySession?.strictBySession?.[sid]
         const extLegacy = quotaPersistence?.receiptAdmissionsBySession?.legacyBySession?.[sid]
         if (Array.isArray(extStrict)) for (const aid of extStrict) addCandidate(aid)
-        if (Array.isArray(extLegacy)) for (const aid of extLegacy) addCandidate(aid)
+        if (admList.length >= 200 && Array.isArray(extLegacy)) for (const aid of extLegacy) addCandidate(aid)
         for (const aid of admList) addCandidate(aid)
         if (entry.stopByAdmission && typeof entry.stopByAdmission === 'object') {
           for (const aid of Object.keys(entry.stopByAdmission)) addCandidate(aid)
@@ -640,6 +645,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   if (Array.isArray(quotaPersistence?.receiptAdmissions)) {
     for (const r of quotaPersistence.receiptAdmissions) {
       const aid = typeof r?.admissionId === 'string' && /^[0-9a-f]{64}$/.test(r.admissionId) ? r.admissionId : null
+      if (aid && r?.strict === false) ordinaryAdmissionIds.add(aid)
       const rSid = typeof r?.sessionId === 'string' && isValidSessionId(r.sessionId) ? r.sessionId : null
       if (!aid || !rSid) continue
       const prevReceiptOwner = receiptOwners.get(aid)
@@ -971,6 +977,8 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       ce.externalTransportStopConfirmed = deriveSessionStopConfirmed(ce)
       admissionToOwner.set(admissionId, trackedControlledSid)
       ce.updatedAt = Date.now()
+    } else if (!strictAdmissionGate) {
+      ordinaryAdmissionIds.add(admissionId)
     }
     const saved = persistCurrent(true)
     if (!saved.ok) {
@@ -1181,7 +1189,10 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         if (!isPending) {
           // Never let a replay or an ordinary/prior admission alter stop status of active pending admissions.
           if (
-            wasKnown
+            strictAdmissionGate
+            && !cancelRequested
+            && !ordinaryAdmissionIds.has(admissionId)
+            && wasKnown
             && ce.pendingAdmissionIds.length === 0
             && externalTransportStopConfirmed === true
             && ce.stopByAdmission?.[admissionId] !== true

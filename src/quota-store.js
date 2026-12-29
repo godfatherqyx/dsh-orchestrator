@@ -218,6 +218,7 @@ function reconcileControlledSessionsMap(sessionsMap, canOmitFromPending, externa
   if (typeof canOmitFromPending !== 'function' || !isPlainObject(sessionsMap)) return false
   const strictBySession = isPlainObject(externalAdmissions?.strictBySession) ? externalAdmissions.strictBySession : null
   const legacyBySession = isPlainObject(externalAdmissions?.legacyBySession) ? externalAdmissions.legacyBySession : null
+  const ordinaryIdSet = new Set(Array.isArray(externalAdmissions?.ordinaryIds) ? externalAdmissions.ordinaryIds : [])
   if (strictBySession) {
     for (const [sid, ids] of Object.entries(strictBySession)) {
       if (!isValidSessionId(sid) || !Array.isArray(ids) || ids.length === 0) continue
@@ -246,17 +247,18 @@ function reconcileControlledSessionsMap(sessionsMap, canOmitFromPending, externa
     const addCandidate = (id) => {
       if (typeof id !== 'string') return
       const clean = id.trim()
-      if (!ADMISSION_HEX_RE.test(clean) || seen.has(clean)) return
+      if (!ADMISSION_HEX_RE.test(clean) || seen.has(clean) || ordinaryIdSet.has(clean)) return
       seen.add(clean)
       candidateIds.push(clean)
     }
     if (strictBySession && Array.isArray(strictBySession[sid])) {
       for (const aid of strictBySession[sid]) addCandidate(aid)
     }
-    if (legacyBySession && Array.isArray(legacyBySession[sid])) {
+    const entryAdmList = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
+    if (entryAdmList.length >= 200 && legacyBySession && Array.isArray(legacyBySession[sid])) {
       for (const aid of legacyBySession[sid]) addCandidate(aid)
     }
-    for (const aid of (Array.isArray(entry.admissionIds) ? entry.admissionIds : [])) addCandidate(aid)
+    for (const aid of entryAdmList) addCandidate(aid)
     if (isPlainObject(entry.stopByAdmission)) {
       for (const aid of Object.keys(entry.stopByAdmission)) addCandidate(aid)
     }
@@ -564,11 +566,13 @@ export class HostQuotaStore {
   readAuditAdmissionsBySessionSync() {
     const strictBySession = Object.create(null)
     const legacyBySession = Object.create(null)
+    const ordinaryIds = []
+    const ordinarySeen = new Set()
     let raw
     try {
       raw = readFileSync(this.auditFilePath, 'utf8')
     } catch {
-      return { strictBySession, legacyBySession }
+      return { strictBySession, legacyBySession, ordinaryIds }
     }
     for (const line of raw.split('\n')) {
       const trimmed = line.trim()
@@ -581,20 +585,31 @@ export class HostQuotaStore {
           : null
         const sid = isValidSessionId(parsed.sessionId) ? parsed.sessionId : null
         if (!aid || !sid) continue
-        if (parsed.strict === false) continue
+        if (parsed.strict === false) {
+          if (!ordinarySeen.has(aid)) {
+            ordinarySeen.add(aid)
+            ordinaryIds.push(aid)
+          }
+          continue
+        }
         const target = parsed.strict === true ? strictBySession : legacyBySession
         const list = target[sid] || (target[sid] = [])
         if (!list.includes(aid)) list.push(aid)
       } catch { /* ignore malformed lines; readAuditSummarySync flags readFault */ }
     }
-    return { strictBySession, legacyBySession }
+    return { strictBySession, legacyBySession, ordinaryIds }
   }
 
   _mergeExternalAdmissions(receiptAdmissionsBySession = null) {
     const auditBySession = this.readAuditAdmissionsBySessionSync()
+    const ordinaryIds = [...new Set([
+      ...(Array.isArray(auditBySession.ordinaryIds) ? auditBySession.ordinaryIds : []),
+      ...(Array.isArray(receiptAdmissionsBySession?.ordinaryIds) ? receiptAdmissionsBySession.ordinaryIds : []),
+    ])]
     return {
       strictBySession: mergeSessionIdBuckets(auditBySession.strictBySession, receiptAdmissionsBySession?.strictBySession),
       legacyBySession: mergeSessionIdBuckets(auditBySession.legacyBySession, receiptAdmissionsBySession?.legacyBySession),
+      ordinaryIds,
     }
   }
 

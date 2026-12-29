@@ -311,6 +311,7 @@ function hasSettlementEvidence(entry) {
   if (entry.attemptOutcomes && Object.keys(entry.attemptOutcomes).length > 0) return true
   if (entry.evictedAttempts && Object.keys(entry.evictedAttempts).length > 0) return true
   if (entry.evictedAttemptsOverflow === true) return true
+  if (entry.legacyOutcomesEvicted === true) return true
   if (Array.isArray(entry.pinnedAttemptIds) && entry.pinnedAttemptIds.length > 0) return true
   if (entry.attemptOutcomesEvicted === true) return true
   return false
@@ -377,8 +378,6 @@ export function areStepsCompatibleSameEvent(existing, incoming) {
   const roleA = existing.role === 'planner' || existing.role === 'executor' || existing.role === 'reviewer' ? existing.role : 'single'
   const roleB = incoming.role === 'planner' || incoming.role === 'executor' || incoming.role === 'reviewer' ? incoming.role : 'single'
   if (roleA !== roleB) return false
-  if (String(existing.provider || '') !== String(incoming.provider || '')) return false
-  if (String(existing.model || '') !== String(incoming.model || '')) return false
   if ((ledgerNum(existing.turn) || 1) !== (ledgerNum(incoming.turn) || 1)) return false
   if ((ledgerNum(existing.step) || 1) !== (ledgerNum(incoming.step) || 1)) return false
   if (Boolean(existing.isAttempt) !== Boolean(incoming.isAttempt)) return false
@@ -393,7 +392,10 @@ export function areStepsCompatibleSameEvent(existing, incoming) {
   if (uiA !== uiB || crA !== crB || cwA !== cwB || biA !== biB) return false
   if (ledgerNum(existing.output) !== ledgerNum(incoming.output)) return false
   if (ledgerNum(existing.reasoningTokens) !== ledgerNum(incoming.reasoningTokens)) return false
-  for (const field of ['eventId', 'reasoningEffort', 'requestId', 'retryOfRequestId', 'providerRequestId', 'providerTraceId', 'providerBillingId', 'admissionId', 'reservationId']) {
+  const seqA = typeof existing.seq === 'number' && Number.isSafeInteger(existing.seq) && existing.seq >= 0 ? existing.seq : null
+  const seqB = typeof incoming.seq === 'number' && Number.isSafeInteger(incoming.seq) && incoming.seq >= 0 ? incoming.seq : null
+  if (seqA !== null && seqB !== null && seqA !== seqB) return false
+  for (const field of ['provider', 'model', 'eventId', 'reasoningEffort', 'requestId', 'retryOfRequestId', 'providerRequestId', 'providerTraceId', 'providerBillingId', 'admissionId', 'reservationId']) {
     const a = cleanStr(existing[field])
     const b = cleanStr(incoming[field])
     if (a !== null && b !== null && a !== b) return false
@@ -508,10 +510,12 @@ export function isSignatureCompatibleReplay(storedSig, candidateSig, candidateEn
   if (!Array.isArray(oldArr) || !Array.isArray(curArr) || oldArr.length !== 20 || curArr.length !== 20) {
     return false
   }
-  for (const idx of [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+  for (const idx of [0, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
     if (oldArr[idx] !== curArr[idx]) return false
   }
-  if (oldArr[3] !== '' && curArr[3] !== '' && oldArr[3] !== curArr[3]) return false
+  for (const idx of [1, 2, 3]) {
+    if (oldArr[idx] !== '' && curArr[idx] !== '' && oldArr[idx] !== curArr[idx]) return false
+  }
   for (const idx of [13, 14, 15, 16, 17, 18, 19]) {
     if (oldArr[idx] !== null && curArr[idx] !== null && oldArr[idx] !== curArr[idx]) return false
   }
@@ -642,6 +646,28 @@ export function recordFoldedWalKey(rec, key, signature = null) {
  * so reloading a fresh 1,000-step session is NEVER mistaken for a legacy truncated ledger.
  * Records with `< maxSteps` remain untouched (preserving v1 wire format).
  */
+export function recordFoldedEventIdOnContainer(container, step) {
+  if (!container || !step || typeof step !== 'object' || !Number.isSafeInteger(step.seq) || step.seq < 0) return
+  const eid = typeof step.eventId === 'string' && step.eventId.trim() ? step.eventId.trim() : null
+  if (!eid) return
+  if (!container.foldedEventIds || typeof container.foldedEventIds !== 'object') {
+    container.foldedEventIds = Object.create(null)
+  }
+  const key = String(step.seq)
+  if (Object.hasOwn(container.foldedEventIds, key)) {
+    if (container.foldedEventIds[key] !== eid) container.foldedEventIds[key] = '__conflict__'
+    return
+  }
+  container.foldedEventIds[key] = eid
+  const keys = Object.keys(container.foldedEventIds)
+  if (keys.length > MAX_FOLDED_WAL_KEYS) {
+    const excess = keys.length - MAX_FOLDED_WAL_KEYS
+    for (let i = 0; i < excess; i += 1) {
+      delete container.foldedEventIds[keys[i]]
+    }
+  }
+}
+
 export function foldOverflowSteps(rec, maxSteps, { sessionId = '', extraThresholds = [] } = {}) {
   if (!rec || !Array.isArray(rec.steps)) return
   if (rec.steps.length === maxSteps && !rec.cumulativeIncomplete && rec.prunedStepCount === undefined) {
@@ -652,6 +678,7 @@ export function foldOverflowSteps(rec, maxSteps, { sessionId = '', extraThreshol
   const overflow = rec.steps.splice(0, rec.steps.length - maxSteps)
   for (const s of overflow) {
     recordStepSettlementOnContainer(rec, s)
+    recordFoldedEventIdOnContainer(rec, s)
     foldStepIntoBuckets(rec.prunedBuckets, s, extraThresholds)
     rec.prunedStepCount = ledgerNum(rec.prunedStepCount) + 1
     if (sessionId) {
@@ -803,6 +830,24 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       const archivedOutcomesEvicted = Boolean(
         prevRet?.attemptOutcomesEvicted || prevArch?.attemptOutcomesEvicted || evicted.attemptOutcomesEvicted,
       )
+      const archivedLegacyOutcomesEvicted = Boolean(
+        prevRet?.legacyOutcomesEvicted || prevArch?.legacyOutcomesEvicted || evicted.legacyOutcomesEvicted,
+      )
+      const archivedFoldedEventIds = Object.create(null)
+      for (const src of [prevArch?.foldedEventIds, evicted.foldedEventIds]) {
+        if (!src || typeof src !== 'object') continue
+        for (const [sk, ev] of Object.entries(src)) {
+          if (!SEQ_KEY_RE.test(sk) || typeof ev !== 'string' || !ev) continue
+          if (Object.hasOwn(archivedFoldedEventIds, sk) && archivedFoldedEventIds[sk] !== ev) {
+            archivedFoldedEventIds[sk] = '__conflict__'
+          } else {
+            archivedFoldedEventIds[sk] = ev
+          }
+        }
+      }
+      for (const s of (evicted.steps || [])) {
+        recordFoldedEventIdOnContainer({ foldedEventIds: archivedFoldedEventIds }, s)
+      }
       data.archivedLedgers[k] = {
         updatedAt: ledgerNum(evicted.updatedAt) || Date.now(),
         prunedBuckets: ledgerBuckets,
@@ -810,11 +855,13 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         prunedStepCount,
         ...(trimmedWalKeys.length > 0 ? { foldedWalKeys: trimmedWalKeys } : {}),
         ...(Object.keys(trimmedWalSignatures).length > 0 ? { foldedWalSignatures: trimmedWalSignatures } : {}),
+        ...(Object.keys(archivedFoldedEventIds).length > 0 ? { foldedEventIds: archivedFoldedEventIds } : {}),
         ...(Object.keys(archHolder.linkedSteps).length > 0 ? { linkedSteps: archHolder.linkedSteps } : {}),
         ...(archHolder.linkedStepsEvicted ? { linkedStepsEvicted: true } : {}),
         ...(Object.keys(archivedOutcomes).length > 0 ? { attemptOutcomes: archivedOutcomes } : {}),
         ...(Object.keys(archivedEvictedMap).length > 0 ? { evictedAttempts: archivedEvictedMap } : {}),
         ...(archivedEvictedOverflow ? { evictedAttemptsOverflow: true } : {}),
+        ...(archivedLegacyOutcomesEvicted ? { legacyOutcomesEvicted: true } : {}),
         ...(archivedPinned.length > 0 ? { pinnedAttemptIds: archivedPinned } : {}),
         ...(archivedOutcomesEvicted ? { attemptOutcomesEvicted: true } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
@@ -903,6 +950,7 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
             live.evictedAttempts = mergedEvictedHolder.evictedAttempts
           }
           if (mergedEvictedHolder.evictedAttemptsOverflow) live.evictedAttemptsOverflow = true
+          if (oldEntry.legacyOutcomesEvicted) live.legacyOutcomesEvicted = true
           if (evictedDuringMerge) live.attemptOutcomesEvicted = true
         } else {
           if (!data.retainedSettlements) data.retainedSettlements = Object.create(null)
@@ -952,6 +1000,7 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
             ...(Object.keys(compactOutcomes).length > 0 ? { attemptOutcomes: compactOutcomes } : {}),
             ...(Object.keys(retEvictedHolder.evictedAttempts).length > 0 ? { evictedAttempts: retEvictedHolder.evictedAttempts } : {}),
             ...(retEvictedHolder.evictedAttemptsOverflow ? { evictedAttemptsOverflow: true } : {}),
+            ...((prevRet?.legacyOutcomesEvicted || oldEntry.legacyOutcomesEvicted) ? { legacyOutcomesEvicted: true } : {}),
             ...(retPinned.length > 0 ? { pinnedAttemptIds: retPinned } : {}),
             ...(retEvicted ? { attemptOutcomesEvicted: true } : {}),
           }

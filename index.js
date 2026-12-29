@@ -224,13 +224,18 @@ export default class OrchestratorService extends Service {
       const getReceiptAdmissionsBySession = () => {
         const strictBySession = Object.create(null)
         const legacyBySession = Object.create(null)
+        const ordinaryIds = []
         for (const adm of this.admissionReceipts.admissions.values()) {
-          if (!adm?.sessionId || !isValidSessionId(adm.sessionId) || adm.strict === false) continue
+          if (!adm?.sessionId || !isValidSessionId(adm.sessionId)) continue
+          if (adm.strict === false) {
+            ordinaryIds.push(adm.admissionId)
+            continue
+          }
           const bucket = adm.strict === true ? strictBySession : legacyBySession
           const list = bucket[adm.sessionId] || (bucket[adm.sessionId] = [])
           if (!list.includes(adm.admissionId)) list.push(adm.admissionId)
         }
-        return { strictBySession, legacyBySession }
+        return { strictBySession, legacyBySession, ordinaryIds }
       }
       const receiptAdmissionsBySession = strictAdmissionGate ? getReceiptAdmissionsBySession() : null
       const initialQuota = this.quotaStore
