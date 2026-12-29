@@ -5,9 +5,10 @@
 export const TIER_BANDS = [0, 128001, 200001, 272001, 500001, 1000001]
 export const FINE_BAND_SIZE = 4096
 export const MAX_FOLDED_WAL_KEYS = 500
-export const MAX_LINKED_STEPS_PER_SESSION = 5000
-export const MAX_RETAINED_SETTLEMENT_SESSIONS = 10000
+export const MAX_LINKED_STEPS_PER_SESSION = 100000
+export const MAX_RETAINED_SETTLEMENT_SESSIONS = 100000
 export const MAX_RETAINED_COMMITTED_OUTCOMES = 64
+export const MAX_EVICTED_ATTEMPT_OUTCOMES = 50000
 
 const HEX64_RE = /^[0-9a-f]{64}$/
 const SEQ_KEY_RE = /^(?:0|[1-9]\d*)$/
@@ -21,6 +22,106 @@ function cleanSettlementStr(v, max = 200) {
 
 function isSafeAttemptKey(v) {
   return typeof v === 'string' && v.length > 0 && v.length <= 200 && !UNSAFE_KEYS.has(v)
+}
+
+export function encodeCompactAttemptOutcome(outcome) {
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return null
+  if (outcome.kind === 'conflict') return 'conflict'
+  if (outcome.kind === 'abandoned') return 'abandoned'
+  if (outcome.kind === 'committed' && Number.isSafeInteger(outcome.seq) && outcome.seq >= 0) return outcome.seq
+  return null
+}
+
+export function decodeCompactAttemptOutcome(raw) {
+  if (raw === 'conflict') return { kind: 'conflict' }
+  if (raw === 'abandoned') return { kind: 'abandoned' }
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) return { kind: 'committed', seq: raw }
+  return null
+}
+
+export function sanitizeEvictedAttempts(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = Object.create(null)
+  let count = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isSafeAttemptKey(k)) continue
+    const decoded = decodeCompactAttemptOutcome(v)
+    if (!decoded) continue
+    out[k] = encodeCompactAttemptOutcome(decoded)
+    count += 1
+  }
+  return count > 0 ? out : null
+}
+
+function capEvictedAttemptsOnContainer(container) {
+  if (!container?.evictedAttempts || typeof container.evictedAttempts !== 'object') return
+  const keys = Object.keys(container.evictedAttempts)
+  if (keys.length <= MAX_EVICTED_ATTEMPT_OUTCOMES) return
+  const keepConflict = []
+  const keepOther = []
+  for (const k of keys) {
+    if (container.evictedAttempts[k] === 'conflict') keepConflict.push(k)
+    else keepOther.push(k)
+  }
+  const allowOther = Math.max(0, MAX_EVICTED_ATTEMPT_OUTCOMES - keepConflict.length)
+  const dropCount = keepOther.length - allowOther
+  if (dropCount > 0) {
+    for (let i = 0; i < dropCount; i += 1) {
+      delete container.evictedAttempts[keepOther[i]]
+    }
+    container.evictedAttemptsOverflow = true
+  }
+}
+
+export function recordEvictedAttemptOnContainer(container, attemptId, outcome) {
+  if (!container || !isSafeAttemptKey(attemptId)) return false
+  const enc = encodeCompactAttemptOutcome(outcome)
+  if (enc === null) return false
+  if (!container.evictedAttempts || typeof container.evictedAttempts !== 'object') {
+    container.evictedAttempts = Object.create(null)
+  }
+  if (!Object.hasOwn(container.evictedAttempts, attemptId)) {
+    container.evictedAttempts[attemptId] = enc
+    capEvictedAttemptsOnContainer(container)
+    return true
+  }
+  const prev = container.evictedAttempts[attemptId]
+  if (prev === 'conflict') return false
+  if (prev === enc) return false
+  container.evictedAttempts[attemptId] = 'conflict'
+  return true
+}
+
+export function mergeEvictedAttemptMaps(sources) {
+  const out = Object.create(null)
+  for (const src of sources) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) continue
+    for (const [aid, raw] of Object.entries(src)) {
+      if (!isSafeAttemptKey(aid)) continue
+      const decoded = decodeCompactAttemptOutcome(raw)
+      if (!decoded) continue
+      const enc = encodeCompactAttemptOutcome(decoded)
+      if (!Object.hasOwn(out, aid)) {
+        out[aid] = enc
+      } else if (out[aid] !== 'conflict' && out[aid] !== enc) {
+        out[aid] = 'conflict'
+      }
+    }
+  }
+  return out
+}
+
+function crossCheckOutcomesAgainstEvicted(outcomesMap, evictedMap) {
+  if (!outcomesMap || !evictedMap) return
+  for (const [aid, o] of Object.entries(outcomesMap)) {
+    if (!Object.hasOwn(evictedMap, aid)) continue
+    const ev = decodeCompactAttemptOutcome(evictedMap[aid])
+    if (!ev) continue
+    if (ev.kind === 'conflict' || o.kind === 'conflict' || ev.kind !== o.kind || (ev.kind === 'committed' && ev.seq !== o.seq)) {
+      outcomesMap[aid] = { kind: 'conflict' }
+      evictedMap[aid] = 'conflict'
+    }
+  }
 }
 
 export function sanitizeLinkedSteps(raw) {
@@ -40,10 +141,14 @@ export function sanitizeLinkedSteps(raw) {
     if (!admissionId) continue
     const reservationId = cleanSettlementStr(v.reservationId)
     const attemptId = cleanSettlementStr(v.attemptId)
+    const eventId = cleanSettlementStr(v.eventId)
+    const sig = typeof v.sig === 'string' && v.sig ? v.sig : null
     out[k] = {
       admissionId,
       ...(reservationId ? { reservationId } : {}),
       ...(attemptId ? { attemptId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(sig ? { sig } : {}),
     }
     count += 1
   }
@@ -67,11 +172,15 @@ export function mergeLinkedStepEntry(map, seqKey, incoming) {
   if (!admissionId) return false
   const reservationId = cleanSettlementStr(incoming.reservationId)
   const attemptId = cleanSettlementStr(incoming.attemptId)
+  const eventId = cleanSettlementStr(incoming.eventId)
+  const sig = typeof incoming.sig === 'string' && incoming.sig ? incoming.sig : null
   if (!Object.hasOwn(map, key)) {
     map[key] = {
       admissionId,
       ...(reservationId ? { reservationId } : {}),
       ...(attemptId ? { attemptId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(sig ? { sig } : {}),
     }
     return true
   }
@@ -81,6 +190,7 @@ export function mergeLinkedStepEntry(map, seqKey, incoming) {
     prev.admissionId !== admissionId
     || (prev.reservationId && reservationId && prev.reservationId !== reservationId)
     || (prev.attemptId && attemptId && prev.attemptId !== attemptId)
+    || (prev.eventId && eventId && prev.eventId !== eventId)
   ) {
     map[key] = { conflict: true }
     return true
@@ -92,6 +202,14 @@ export function mergeLinkedStepEntry(map, seqKey, incoming) {
   }
   if (attemptId && !prev.attemptId) {
     prev.attemptId = attemptId
+    changed = true
+  }
+  if (eventId && !prev.eventId) {
+    prev.eventId = eventId
+    changed = true
+  }
+  if (sig && prev.sig !== sig) {
+    prev.sig = sig
     changed = true
   }
   return changed
@@ -130,6 +248,8 @@ export function recordStepSettlementOnContainer(container, step) {
         admissionId: cleanAdm,
         reservationId: step.reservationId,
         attemptId: step.attemptId,
+        eventId: step.eventId,
+        sig: stepPayloadSignature(step),
       })
   capLinkedStepsOnContainer(container)
   return changed
@@ -189,6 +309,8 @@ function hasSettlementEvidence(entry) {
   if (entry.linkedSteps && Object.keys(entry.linkedSteps).length > 0) return true
   if (entry.linkedStepsEvicted === true) return true
   if (entry.attemptOutcomes && Object.keys(entry.attemptOutcomes).length > 0) return true
+  if (entry.evictedAttempts && Object.keys(entry.evictedAttempts).length > 0) return true
+  if (entry.evictedAttemptsOverflow === true) return true
   if (Array.isArray(entry.pinnedAttemptIds) && entry.pinnedAttemptIds.length > 0) return true
   if (entry.attemptOutcomesEvicted === true) return true
   return false
@@ -371,6 +493,29 @@ export function signaturesMatch(storedSig, candidateSig, candidateEntry = null) 
     return JSON.stringify(oldArr) === JSON.stringify(curArr.slice(0, 18))
   }
   return false
+}
+
+export function isSignatureCompatibleReplay(storedSig, candidateSig, candidateEntry = null) {
+  if (signaturesMatch(storedSig, candidateSig, candidateEntry)) return true
+  let oldArr
+  let curArr
+  try {
+    oldArr = JSON.parse(storedSig)
+    curArr = JSON.parse(candidateSig)
+  } catch {
+    return false
+  }
+  if (!Array.isArray(oldArr) || !Array.isArray(curArr) || oldArr.length !== 20 || curArr.length !== 20) {
+    return false
+  }
+  for (const idx of [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
+    if (oldArr[idx] !== curArr[idx]) return false
+  }
+  if (oldArr[3] !== '' && curArr[3] !== '' && oldArr[3] !== curArr[3]) return false
+  for (const idx of [13, 14, 15, 16, 17, 18, 19]) {
+    if (oldArr[idx] !== null && curArr[idx] !== null && oldArr[idx] !== curArr[idx]) return false
+  }
+  return true
 }
 
 /**
@@ -641,6 +786,15 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         prevArch?.attemptOutcomes,
         evicted.attemptOutcomes,
       ])
+      const archivedEvictedMap = mergeEvictedAttemptMaps([
+        prevRet?.evictedAttempts,
+        prevArch?.evictedAttempts,
+        evicted.evictedAttempts,
+      ])
+      crossCheckOutcomesAgainstEvicted(archivedOutcomes, archivedEvictedMap)
+      const archivedEvictedOverflow = Boolean(
+        prevRet?.evictedAttemptsOverflow || prevArch?.evictedAttemptsOverflow || evicted.evictedAttemptsOverflow,
+      )
       const archivedPinned = mergePinnedLists([
         prevRet?.pinnedAttemptIds,
         prevArch?.pinnedAttemptIds,
@@ -659,6 +813,8 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         ...(Object.keys(archHolder.linkedSteps).length > 0 ? { linkedSteps: archHolder.linkedSteps } : {}),
         ...(archHolder.linkedStepsEvicted ? { linkedStepsEvicted: true } : {}),
         ...(Object.keys(archivedOutcomes).length > 0 ? { attemptOutcomes: archivedOutcomes } : {}),
+        ...(Object.keys(archivedEvictedMap).length > 0 ? { evictedAttempts: archivedEvictedMap } : {}),
+        ...(archivedEvictedOverflow ? { evictedAttemptsOverflow: true } : {}),
         ...(archivedPinned.length > 0 ? { pinnedAttemptIds: archivedPinned } : {}),
         ...(archivedOutcomesEvicted ? { attemptOutcomesEvicted: true } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
@@ -693,33 +849,60 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
           mergeLinkedStepsMap(live, oldEntry.linkedSteps)
           const livePinned = mergePinnedLists([oldEntry.pinnedAttemptIds, live.pinnedAttemptIds], 5000)
           if (livePinned.length > 0) live.pinnedAttemptIds = livePinned
+          const mergedEvicted = mergeEvictedAttemptMaps([oldEntry.evictedAttempts, live.evictedAttempts])
+          const mergedEvictedHolder = {
+            evictedAttempts: mergedEvicted,
+            evictedAttemptsOverflow: Boolean(oldEntry.evictedAttemptsOverflow || live.evictedAttemptsOverflow),
+          }
           const mergedOutcomes = mergeOutcomeMaps([oldEntry.attemptOutcomes, live.attemptOutcomes])
+          crossCheckOutcomesAgainstEvicted(mergedOutcomes, mergedEvictedHolder.evictedAttempts)
           let evictedDuringMerge = Boolean(oldEntry.attemptOutcomesEvicted || live.attemptOutcomesEvicted)
           const outKeys = Object.keys(mergedOutcomes)
           if (outKeys.length > 5000) {
             const pinnedSet = new Set(livePinned)
-            const mustKeep = []
-            const committedKeep = []
-            for (const aid of outKeys) {
-              const o = mergedOutcomes[aid]
-              if (pinnedSet.has(aid) || o.kind === 'abandoned' || o.kind === 'conflict') {
-                mustKeep.push(aid)
-              } else {
-                committedKeep.push(aid)
+            const linkedSeqs = new Set()
+            for (const s of (live.steps || [])) {
+              if (s && typeof s.admissionId === 'string' && s.admissionId) linkedSeqs.add(s.seq)
+            }
+            if (live.linkedSteps && typeof live.linkedSteps === 'object') {
+              for (const [sk, lv] of Object.entries(live.linkedSteps)) {
+                if (lv && !lv.conflict && lv.admissionId) linkedSeqs.add(Number(sk))
               }
             }
-            const allowCommitted = Math.max(0, 5000 - mustKeep.length)
-            const droppedCommitted = Math.max(0, committedKeep.length - allowCommitted)
-            const nextOutcomes = Object.create(null)
-            for (const aid of mustKeep.slice(-5000)) nextOutcomes[aid] = mergedOutcomes[aid]
-            if (allowCommitted > 0) {
-              for (const aid of committedKeep.slice(-allowCommitted)) nextOutcomes[aid] = mergedOutcomes[aid]
+            const p1 = []
+            const p2 = []
+            const p3 = []
+            const p4 = []
+            for (const aid of outKeys) {
+              const o = mergedOutcomes[aid]
+              if (o.kind === 'conflict' || pinnedSet.has(aid)) p1.push(aid)
+              else if (o.kind === 'abandoned') p2.push(aid)
+              else if (o.kind === 'committed' && !linkedSeqs.has(o.seq)) p3.push(aid)
+              else p4.push(aid)
             }
-            if (droppedCommitted > 0 || mustKeep.length > 5000) evictedDuringMerge = true
+            const nextOutcomes = Object.create(null)
+            let rem = 5000
+            for (const tier of [p1, p2, p3, p4]) {
+              if (rem <= 0) break
+              const take = tier.slice(-rem)
+              for (const aid of take) nextOutcomes[aid] = mergedOutcomes[aid]
+              rem -= take.length
+            }
+            for (const aid of outKeys) {
+              if (!Object.hasOwn(nextOutcomes, aid)) {
+                recordEvictedAttemptOnContainer(mergedEvictedHolder, aid, mergedOutcomes[aid])
+                evictedDuringMerge = true
+              }
+            }
             live.attemptOutcomes = nextOutcomes
           } else if (outKeys.length > 0) {
             live.attemptOutcomes = mergedOutcomes
           }
+          if (Object.keys(mergedEvictedHolder.evictedAttempts).length > 0) {
+            capEvictedAttemptsOnContainer(mergedEvictedHolder)
+            live.evictedAttempts = mergedEvictedHolder.evictedAttempts
+          }
+          if (mergedEvictedHolder.evictedAttemptsOverflow) live.evictedAttemptsOverflow = true
           if (evictedDuringMerge) live.attemptOutcomesEvicted = true
         } else {
           if (!data.retainedSettlements) data.retainedSettlements = Object.create(null)
@@ -732,7 +915,12 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
           mergeLinkedStepsMap(retHolder, oldEntry.linkedSteps)
           const retPinned = mergePinnedLists([prevRet?.pinnedAttemptIds, oldEntry.pinnedAttemptIds], 5000)
           const pinnedSet = new Set(retPinned)
+          const retEvictedHolder = {
+            evictedAttempts: mergeEvictedAttemptMaps([prevRet?.evictedAttempts, oldEntry.evictedAttempts]),
+            evictedAttemptsOverflow: Boolean(prevRet?.evictedAttemptsOverflow || oldEntry.evictedAttemptsOverflow),
+          }
           const allOutcomes = mergeOutcomeMaps([prevRet?.attemptOutcomes, oldEntry.attemptOutcomes])
+          crossCheckOutcomesAgainstEvicted(allOutcomes, retEvictedHolder.evictedAttempts)
           let retEvicted = Boolean(prevRet?.attemptOutcomesEvicted || oldEntry.attemptOutcomesEvicted)
           const compactOutcomes = Object.create(null)
           const committedKeys = []
@@ -745,17 +933,25 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
           }
           if (committedKeys.length > MAX_RETAINED_COMMITTED_OUTCOMES) {
             retEvicted = true
-            for (const aid of committedKeys.slice(-MAX_RETAINED_COMMITTED_OUTCOMES)) {
+            const keepStart = committedKeys.length - MAX_RETAINED_COMMITTED_OUTCOMES
+            for (let j = 0; j < keepStart; j += 1) {
+              const droppedAid = committedKeys[j]
+              recordEvictedAttemptOnContainer(retEvictedHolder, droppedAid, allOutcomes[droppedAid])
+            }
+            for (const aid of committedKeys.slice(keepStart)) {
               compactOutcomes[aid] = allOutcomes[aid]
             }
           } else {
             for (const aid of committedKeys) compactOutcomes[aid] = allOutcomes[aid]
           }
+          capEvictedAttemptsOnContainer(retEvictedHolder)
           data.retainedSettlements[oldKey] = {
             updatedAt: Math.max(ledgerNum(prevRet?.updatedAt), ledgerNum(oldEntry.updatedAt)) || Date.now(),
             ...(Object.keys(retHolder.linkedSteps).length > 0 ? { linkedSteps: retHolder.linkedSteps } : {}),
             ...(retHolder.linkedStepsEvicted ? { linkedStepsEvicted: true } : {}),
             ...(Object.keys(compactOutcomes).length > 0 ? { attemptOutcomes: compactOutcomes } : {}),
+            ...(Object.keys(retEvictedHolder.evictedAttempts).length > 0 ? { evictedAttempts: retEvictedHolder.evictedAttempts } : {}),
+            ...(retEvictedHolder.evictedAttemptsOverflow ? { evictedAttemptsOverflow: true } : {}),
             ...(retPinned.length > 0 ? { pinnedAttemptIds: retPinned } : {}),
             ...(retEvicted ? { attemptOutcomesEvicted: true } : {}),
           }

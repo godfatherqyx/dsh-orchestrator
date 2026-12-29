@@ -173,7 +173,7 @@ export function deriveSessionStopConfirmed(entry) {
   const adms = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
   if (adms.length > 0) {
     if (stopMap) {
-      if (adms.some((id) => stopMap[id] === false)) return false
+      if (Object.values(stopMap).some((v) => v === false) || adms.some((id) => stopMap[id] === false)) return false
       if (adms.every((id) => isAdmissionStopConfirmed(entry, id))) return true
       return null
     }
@@ -184,21 +184,85 @@ export function deriveSessionStopConfirmed(entry) {
     }
     return entry.externalTransportStopConfirmed === false ? false : null
   }
+  if (stopMap) {
+    const vals = Object.values(stopMap)
+    if (vals.some((v) => v === false)) return false
+    if (vals.length > 0 && vals.every((v) => v === true)) return true
+  }
   return entry.externalTransportStopConfirmed === true
     ? true
     : (entry.externalTransportStopConfirmed === false ? false : null)
 }
 
-function reconcileControlledSessionsMap(sessionsMap, canOmitFromPending) {
+function mergeSessionIdBuckets(a, b) {
+  const out = Object.create(null)
+  for (const src of [a, b]) {
+    if (!isPlainObject(src)) continue
+    for (const [sid, list] of Object.entries(src)) {
+      if (!isValidSessionId(sid) || !Array.isArray(list)) continue
+      const cur = out[sid] || []
+      const seen = new Set(cur)
+      for (const id of list) {
+        if (typeof id === 'string' && ADMISSION_HEX_RE.test(id) && !seen.has(id)) {
+          cur.push(id)
+          seen.add(id)
+        }
+      }
+      if (cur.length > 0) out[sid] = cur
+    }
+  }
+  return out
+}
+
+function reconcileControlledSessionsMap(sessionsMap, canOmitFromPending, externalAdmissions = null) {
   if (typeof canOmitFromPending !== 'function' || !isPlainObject(sessionsMap)) return false
+  const strictBySession = isPlainObject(externalAdmissions?.strictBySession) ? externalAdmissions.strictBySession : null
+  const legacyBySession = isPlainObject(externalAdmissions?.legacyBySession) ? externalAdmissions.legacyBySession : null
+  if (strictBySession) {
+    for (const [sid, ids] of Object.entries(strictBySession)) {
+      if (!isValidSessionId(sid) || !Array.isArray(ids) || ids.length === 0) continue
+      if (!Object.hasOwn(sessionsMap, sid)) {
+        sessionsMap[sid] = {
+          sessionId: sid,
+          locked: false,
+          coldStartLocked: false,
+          lockReason: null,
+          faulted: false,
+          externalTransportStopConfirmed: null,
+          admissionIds: [],
+          pendingAdmissionIds: [],
+          updatedAt: Date.now(),
+        }
+      }
+    }
+  }
   let anyRestored = false
   for (const [sid, entry] of Object.entries(sessionsMap)) {
     if (!isValidSessionId(sid) || !isPlainObject(entry)) continue
     const pend = Array.isArray(entry.pendingAdmissionIds) ? entry.pendingAdmissionIds : []
     const pendSet = new Set(pend)
-    const adms = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
+    const candidateIds = []
+    const seen = new Set()
+    const addCandidate = (id) => {
+      if (typeof id !== 'string') return
+      const clean = id.trim()
+      if (!ADMISSION_HEX_RE.test(clean) || seen.has(clean)) return
+      seen.add(clean)
+      candidateIds.push(clean)
+    }
+    if (strictBySession && Array.isArray(strictBySession[sid])) {
+      for (const aid of strictBySession[sid]) addCandidate(aid)
+    }
+    if (legacyBySession && Array.isArray(legacyBySession[sid])) {
+      for (const aid of legacyBySession[sid]) addCandidate(aid)
+    }
+    for (const aid of (Array.isArray(entry.admissionIds) ? entry.admissionIds : [])) addCandidate(aid)
+    if (isPlainObject(entry.stopByAdmission)) {
+      for (const aid of Object.keys(entry.stopByAdmission)) addCandidate(aid)
+    }
+    for (const aid of (Array.isArray(entry.recoveredAdmissionIds) ? entry.recoveredAdmissionIds : [])) addCandidate(aid)
     let restored = false
-    for (const aid of adms) {
+    for (const aid of candidateIds) {
       if (pendSet.has(aid)) continue
       if (canOmitFromPending(sid, aid, entry) !== true) {
         pend.push(aid)
@@ -280,12 +344,10 @@ export function sanitizeControlledSessions(raw) {
     const recIds = sanitizeIdList(val.recoveredAdmissionIds, 0)
     if (recIds.length > 0) entry.recoveredAdmissionIds = recIds
     if (isPlainObject(val.stopByAdmission)) {
-      const keepSet = new Set([...entry.admissionIds, ...entry.pendingAdmissionIds])
       const stopOut = {}
-      const keys = Object.keys(val.stopByAdmission)
-      for (const aid of keys) {
+      for (const aid of Object.keys(val.stopByAdmission)) {
         if (!ADMISSION_HEX_RE.test(aid) || typeof val.stopByAdmission[aid] !== 'boolean') continue
-        if (keepSet.has(aid) || keys.length <= 400) stopOut[aid] = val.stopByAdmission[aid]
+        stopOut[aid] = val.stopByAdmission[aid]
       }
       if (Object.keys(stopOut).length > 0) entry.stopByAdmission = stopOut
     }
@@ -499,7 +561,44 @@ export class HostQuotaStore {
     }
   }
 
-  async load({ receiptSummary = null, canOmitFromPending = null } = {}) {
+  readAuditAdmissionsBySessionSync() {
+    const strictBySession = Object.create(null)
+    const legacyBySession = Object.create(null)
+    let raw
+    try {
+      raw = readFileSync(this.auditFilePath, 'utf8')
+    } catch {
+      return { strictBySession, legacyBySession }
+    }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (!isPlainObject(parsed) || parsed.action !== 'llm_stream_admission') continue
+        const aid = typeof parsed.admissionId === 'string' && ADMISSION_HEX_RE.test(parsed.admissionId.trim())
+          ? parsed.admissionId.trim()
+          : null
+        const sid = isValidSessionId(parsed.sessionId) ? parsed.sessionId : null
+        if (!aid || !sid) continue
+        if (parsed.strict === false) continue
+        const target = parsed.strict === true ? strictBySession : legacyBySession
+        const list = target[sid] || (target[sid] = [])
+        if (!list.includes(aid)) list.push(aid)
+      } catch { /* ignore malformed lines; readAuditSummarySync flags readFault */ }
+    }
+    return { strictBySession, legacyBySession }
+  }
+
+  _mergeExternalAdmissions(receiptAdmissionsBySession = null) {
+    const auditBySession = this.readAuditAdmissionsBySessionSync()
+    return {
+      strictBySession: mergeSessionIdBuckets(auditBySession.strictBySession, receiptAdmissionsBySession?.strictBySession),
+      legacyBySession: mergeSessionIdBuckets(auditBySession.legacyBySession, receiptAdmissionsBySession?.legacyBySession),
+    }
+  }
+
+  async load({ receiptSummary = null, canOmitFromPending = null, receiptAdmissionsBySession = null } = {}) {
     this.corrupt = false
     this.corruptBackupPath = null
     this.corruptControlledUnverified = false
@@ -585,7 +684,7 @@ export class HostQuotaStore {
         const recoveredControlled = parsed.recoveredControlledSessions
           ? sanitizeControlledSessions(parsed.recoveredControlledSessions)
           : Object.create(null)
-        reconcileControlledSessionsMap(recoveredControlled, canOmitFromPending)
+        reconcileControlledSessionsMap(recoveredControlled, canOmitFromPending, this._mergeExternalAdmissions(receiptAdmissionsBySession))
         this.logger?.warn?.('[dsh-orchestrator] host quota ledger remains corrupt-locked; failing closed')
         return {
           corrupt: true,
@@ -620,7 +719,7 @@ export class HostQuotaStore {
       this.writeFault = Boolean(parsed.writeFault)
       this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
       const controlledSessions = verifiedCtrl.sessions
-      reconcileControlledSessionsMap(controlledSessions, canOmitFromPending)
+      reconcileControlledSessionsMap(controlledSessions, canOmitFromPending, this._mergeExternalAdmissions(receiptAdmissionsBySession))
       if (!this.writeFault) this._recordTrustedIdentity(parsed.used)
       return {
         corrupt: false,
@@ -858,7 +957,7 @@ export class HostQuotaStore {
    * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
    * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
    */
-  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false, receiptSummary = null, canOmitFromPending = null } = {}) {
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false, receiptSummary = null, canOmitFromPending = null, receiptAdmissionsBySession = null } = {}) {
     const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
     if (cleanReason.length < 3) {
       return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
@@ -1054,7 +1153,7 @@ export class HostQuotaStore {
       mergeControlledSessionsMap(diskControlledSessions, backupControlledSessions),
       memControlled,
     )
-    reconcileControlledSessionsMap(mergedControlled, canOmitFromPending)
+    reconcileControlledSessionsMap(mergedControlled, canOmitFromPending, this._mergeExternalAdmissions(receiptAdmissionsBySession))
     const hasMergedControlled = Object.keys(mergedControlled).length > 0
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
@@ -1117,6 +1216,7 @@ export class HostQuotaStore {
       ...(receipt.model ? { model: receipt.model } : {}),
       ...(receipt.reasoningEffort ? { reasoningEffort: receipt.reasoningEffort } : {}),
       ...(receipt.purpose ? { purpose: receipt.purpose } : {}),
+      ...(typeof receipt.strict === 'boolean' ? { strict: receipt.strict } : {}),
     }
     try {
       mkdirSync(dirname(this.auditFilePath), { recursive: true })

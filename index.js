@@ -221,8 +221,20 @@ export default class OrchestratorService extends Service {
             return Boolean(check?.ok)
           }
         : null
+      const getReceiptAdmissionsBySession = () => {
+        const strictBySession = Object.create(null)
+        const legacyBySession = Object.create(null)
+        for (const adm of this.admissionReceipts.admissions.values()) {
+          if (!adm?.sessionId || !isValidSessionId(adm.sessionId) || adm.strict === false) continue
+          const bucket = adm.strict === true ? strictBySession : legacyBySession
+          const list = bucket[adm.sessionId] || (bucket[adm.sessionId] = [])
+          if (!list.includes(adm.admissionId)) list.push(adm.admissionId)
+        }
+        return { strictBySession, legacyBySession }
+      }
+      const receiptAdmissionsBySession = strictAdmissionGate ? getReceiptAdmissionsBySession() : null
       const initialQuota = this.quotaStore
-        ? await this.quotaStore.load({ receiptSummary: getReceiptSummary(), canOmitFromPending })
+        ? await this.quotaStore.load({ receiptSummary: getReceiptSummary(), canOmitFromPending, receiptAdmissionsBySession })
         : {}
       const initFaults = []
       if (strictAdmissionGate) {
@@ -239,10 +251,13 @@ export default class OrchestratorService extends Service {
         strictAdmissionGate,
         controlledSessionId,
         receiptLoadFailed,
-        receiptAdmissions: [...this.admissionReceipts.admissions.values()].map((a) => ({
-          admissionId: a.admissionId,
-          sessionId: a.sessionId || null,
-        })),
+        receiptAdmissions: [...this.admissionReceipts.admissions.values()].flatMap((a) => {
+          const sids = Array.isArray(a.claimedSessionIds) && a.claimedSessionIds.length > 0
+            ? a.claimedSessionIds
+            : (a.sessionId ? [a.sessionId] : [])
+          return sids.map((sid) => ({ admissionId: a.admissionId, sessionId: sid, strict: a.strict }))
+        }),
+        receiptAdmissionsBySession,
         canOmitFromPending,
         initFaults,
         hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
@@ -258,7 +273,12 @@ export default class OrchestratorService extends Service {
         onSidecarFaultUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) } : undefined,
         verifyPersisted: this.quotaStore ? (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed) : undefined,
         recoverLock: this.quotaStore
-          ? (opts) => this.quotaStore.recoverLock({ ...opts, receiptSummary: getReceiptSummary(), canOmitFromPending })
+          ? (opts) => this.quotaStore.recoverLock({
+              ...opts,
+              receiptSummary: getReceiptSummary(),
+              canOmitFromPending,
+              receiptAdmissionsBySession: strictAdmissionGate ? getReceiptAdmissionsBySession() : null,
+            })
           : undefined,
         onRecover: this.quotaStore ? () => {
           this.quotaStore.writeFault = false

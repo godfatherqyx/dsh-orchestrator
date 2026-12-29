@@ -538,7 +538,27 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       }
       if (typeof quotaPersistence?.canOmitFromPending === 'function' && strictAdmissionGate) {
         const pendSet = new Set(entry.pendingAdmissionIds)
-        for (const aid of admList) {
+        const candidateIds = []
+        const seen = new Set()
+        const addCandidate = (id) => {
+          if (typeof id !== 'string') return
+          const clean = id.trim()
+          if (!/^[0-9a-f]{64}$/.test(clean) || seen.has(clean)) return
+          seen.add(clean)
+          candidateIds.push(clean)
+        }
+        const extStrict = quotaPersistence?.receiptAdmissionsBySession?.strictBySession?.[sid]
+        const extLegacy = quotaPersistence?.receiptAdmissionsBySession?.legacyBySession?.[sid]
+        if (Array.isArray(extStrict)) for (const aid of extStrict) addCandidate(aid)
+        if (Array.isArray(extLegacy)) for (const aid of extLegacy) addCandidate(aid)
+        for (const aid of admList) addCandidate(aid)
+        if (entry.stopByAdmission && typeof entry.stopByAdmission === 'object') {
+          for (const aid of Object.keys(entry.stopByAdmission)) addCandidate(aid)
+        }
+        if (Array.isArray(entry.recoveredAdmissionIds)) {
+          for (const aid of entry.recoveredAdmissionIds) addCandidate(aid)
+        }
+        for (const aid of candidateIds) {
           if (!pendSet.has(aid) && quotaPersistence.canOmitFromPending(sid, aid, entry) !== true) {
             entry.pendingAdmissionIds.push(aid)
             pendSet.add(aid)
@@ -563,7 +583,13 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           entry.lockReason = entry.lockReason || 'COLD_START_LOCKED'
         }
       }
-      for (const aid of [...admList, ...pendingList]) {
+      const ownerIds = [
+        ...admList,
+        ...pendingList,
+        ...(entry.stopByAdmission && typeof entry.stopByAdmission === 'object' ? Object.keys(entry.stopByAdmission) : []),
+        ...(Array.isArray(entry.recoveredAdmissionIds) ? entry.recoveredAdmissionIds : []),
+      ]
+      for (const aid of ownerIds) {
         const existingOwner = admissionToOwner.get(aid)
         if (existingOwner && existingOwner !== sid) {
           startupFaults.add('STRICT_CONTROLLED_SESSION_CONFLICT')
@@ -589,7 +615,28 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       strictAdmissionFaultReason = [...startupFaults][0]
     }
   }
-  ingestControlledSessions(quotaPersistence?.controlledSessions, { applyColdStart: true })
+  const seedControlledSessions = quotaPersistence?.controlledSessions && typeof quotaPersistence.controlledSessions === 'object'
+    ? { ...quotaPersistence.controlledSessions }
+    : Object.create(null)
+  if (strictAdmissionGate && quotaPersistence?.receiptAdmissionsBySession?.strictBySession) {
+    for (const [sid, ids] of Object.entries(quotaPersistence.receiptAdmissionsBySession.strictBySession)) {
+      if (!isValidSessionId(sid) || !Array.isArray(ids) || ids.length === 0) continue
+      if (!Object.hasOwn(seedControlledSessions, sid)) {
+        seedControlledSessions[sid] = {
+          sessionId: sid,
+          locked: false,
+          coldStartLocked: false,
+          lockReason: null,
+          faulted: false,
+          externalTransportStopConfirmed: null,
+          admissionIds: [],
+          pendingAdmissionIds: [],
+          updatedAt: Date.now(),
+        }
+      }
+    }
+  }
+  ingestControlledSessions(seedControlledSessions, { applyColdStart: true })
   if (Array.isArray(quotaPersistence?.receiptAdmissions)) {
     for (const r of quotaPersistence.receiptAdmissions) {
       const aid = typeof r?.admissionId === 'string' && /^[0-9a-f]{64}$/.test(r.admissionId) ? r.admissionId : null
@@ -979,6 +1026,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         ...(model ? { model } : {}),
         ...(reasoningEffort ? { reasoningEffort } : {}),
         ...(purpose ? { purpose } : {}),
+        strict: Boolean(strictAdmissionGate),
       })
       let auditPersisted = false
       try {
@@ -1124,7 +1172,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         const candidateObj = serializeControlledSessions()
         const ce = candidateObj[sid]
         const isPending = Array.isArray(ce.pendingAdmissionIds) && ce.pendingAdmissionIds.includes(admissionId)
-        const wasKnown = Array.isArray(ce.admissionIds) && ce.admissionIds.includes(admissionId)
+        const wasKnown = Boolean(
+          (Array.isArray(ce.admissionIds) && ce.admissionIds.includes(admissionId))
+          || (ce.stopByAdmission && Object.hasOwn(ce.stopByAdmission, admissionId))
+          || admissionToOwner.get(admissionId) === sid
+          || receiptOwners.get(admissionId) === sid,
+        )
         if (!isPending) {
           // Never let a replay or an ordinary/prior admission alter stop status of active pending admissions.
           if (

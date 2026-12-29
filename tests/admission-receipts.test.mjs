@@ -225,6 +225,8 @@ test('AdmissionReceiptLedger: rejects unknown/unaudited admissions, duplicates, 
     // Preexisting conflict flag on telemetry step must block canLinkAdmissionToStep even with original IDs
     tel.linkAdmissionToStep({ sessionId: 'sess-rc', seq: 99, admissionId: '0'.repeat(64), reservationId: 'res-rc' })
     assert.equal(tel.canLinkAdmissionToStep({ sessionId: 'sess-rc', seq: 99, admissionId: ADM_RETRY_CLOSE, reservationId: 'res-rc' }).ok, false)
+    await tel._writeQueue
+    await tel.flush()
 
     // Self-loop retryOf must fail complete=false
     const ADM_LOOP = '5'.repeat(64)

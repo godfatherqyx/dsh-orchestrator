@@ -134,10 +134,18 @@ export class AdmissionReceiptLedger {
     const cidCheck = validateOptionalStr(rec.callerRequestId, 200)
     const usedValid = rec.used === undefined || rec.used === null || (Number.isSafeInteger(rec.used) && rec.used >= 0)
     const recUsed = usedValid && Number.isSafeInteger(rec.used) ? rec.used : null
+    const recStrict = rec.strict === true ? true : (rec.strict === false ? false : null)
     const recInvalid = !sidCheck.valid || !cidCheck.valid || !usedValid
     const prev = this.admissions.get(rec.admissionId)
     if (prev) {
-      if (recInvalid || prev.conflict || prev.sessionId !== sidCheck.value || prev.used !== recUsed || prev.auditPersisted !== (rec.auditPersisted === true)) {
+      if (sidCheck.valid && sidCheck.value && !prev.claimedSessionIds.includes(sidCheck.value)) {
+        prev.claimedSessionIds.push(sidCheck.value)
+      }
+      if (recStrict === true && prev.strict !== true) {
+        prev.strict = true
+      }
+      const strictConflict = typeof prev.strict === 'boolean' && typeof recStrict === 'boolean' && prev.strict !== recStrict
+      if (recInvalid || prev.conflict || prev.sessionId !== sidCheck.value || prev.claimedSessionIds.length > 1 || prev.used !== recUsed || prev.auditPersisted !== (rec.auditPersisted === true) || strictConflict) {
         this.conflicts.push({ kind: 'admission_conflict', admissionId: rec.admissionId })
         prev.conflict = true
       }
@@ -151,6 +159,8 @@ export class AdmissionReceiptLedger {
       remaining: typeof rec.remaining === 'number' && Number.isSafeInteger(rec.remaining) ? rec.remaining : null,
       blocked: typeof rec.blocked === 'number' && Number.isSafeInteger(rec.blocked) ? rec.blocked : null,
       sessionId: sidCheck.value,
+      claimedSessionIds: sidCheck.valid && sidCheck.value ? [sidCheck.value] : [],
+      strict: recStrict,
       provider: cleanStr(rec.provider),
       model: cleanStr(rec.model),
       reasoningEffort: cleanStr(rec.reasoningEffort),
@@ -238,12 +248,6 @@ export class AdmissionReceiptLedger {
   }
 
   _ingestClose(rec) {
-    const prev = this.closures.get(rec.admissionId)
-    if (prev) {
-      this.conflicts.push({ kind: 'duplicate_stream_close', admissionId: rec.admissionId })
-      prev.conflict = true
-      return prev
-    }
     const entry = {
       admissionId: rec.admissionId,
       reservationId: rec.reservationId,
@@ -256,40 +260,67 @@ export class AdmissionReceiptLedger {
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
       conflict: Boolean(rec.conflict),
     }
-    this.closures.set(rec.admissionId, entry)
+    const prev = this.closures.get(rec.admissionId)
+    if (prev) {
+      this.conflicts.push({ kind: 'duplicate_stream_close', admissionId: rec.admissionId })
+      prev.conflict = true
+      entry.conflict = true
+    } else {
+      this.closures.set(rec.admissionId, entry)
+    }
     if (entry.sessionId && entry.attemptId) {
       const aKey = `${entry.sessionId}::${entry.attemptId}`
-      const otherAttempt = this.closuresByAttempt.get(aKey)
-      if (otherAttempt && otherAttempt.admissionId !== entry.admissionId) {
-        otherAttempt.conflict = true
+      let bucket = this.closuresByAttempt.get(aKey)
+      if (!bucket) {
+        bucket = []
+        this.closuresByAttempt.set(aKey, bucket)
+      }
+      const foreign = bucket.filter((other) => other.admissionId !== entry.admissionId)
+      if (foreign.length > 0) {
         entry.conflict = true
+        const canonical = this.closures.get(entry.admissionId)
+        if (canonical) canonical.conflict = true
+        for (const other of foreign) {
+          other.conflict = true
+          const otherCanonical = this.closures.get(other.admissionId)
+          if (otherCanonical) otherCanonical.conflict = true
+        }
         this.conflicts.push({
           kind: 'attempt_closure_conflict',
           sessionId: entry.sessionId,
           attemptId: entry.attemptId,
           admissionId: entry.admissionId,
         })
-      } else {
-        this.closuresByAttempt.set(aKey, entry)
       }
+      bucket.push(entry)
     }
     if (entry.sessionId && entry.seq !== null) {
       const sKey = `${entry.sessionId}::${entry.seq}`
-      const otherStep = this.closuresByStep.get(sKey)
-      if (otherStep && otherStep.admissionId !== entry.admissionId) {
-        otherStep.conflict = true
+      let bucket = this.closuresByStep.get(sKey)
+      if (!bucket) {
+        bucket = []
+        this.closuresByStep.set(sKey, bucket)
+      }
+      const foreign = bucket.filter((other) => other.admissionId !== entry.admissionId)
+      if (foreign.length > 0) {
         entry.conflict = true
+        const canonical = this.closures.get(entry.admissionId)
+        if (canonical) canonical.conflict = true
+        for (const other of foreign) {
+          other.conflict = true
+          const otherCanonical = this.closures.get(other.admissionId)
+          if (otherCanonical) otherCanonical.conflict = true
+        }
         this.conflicts.push({
           kind: 'step_closure_conflict',
           sessionId: entry.sessionId,
           seq: entry.seq,
           admissionId: entry.admissionId,
         })
-      } else {
-        this.closuresByStep.set(sKey, entry)
       }
+      bucket.push(entry)
     }
-    return entry
+    return prev || entry
   }
 
   recordAdmission(receipt) {
@@ -309,6 +340,7 @@ export class AdmissionReceiptLedger {
       ...(receipt.model ? { model: cleanStr(receipt.model) } : {}),
       ...(receipt.reasoningEffort ? { reasoningEffort: cleanStr(receipt.reasoningEffort) } : {}),
       ...(receipt.purpose ? { purpose: cleanStr(receipt.purpose) } : {}),
+      ...(typeof receipt.strict === 'boolean' ? { strict: receipt.strict } : {}),
       auditPersisted: receipt.auditPersisted === true,
     }
     const saved = this._appendSync(record)
@@ -418,13 +450,15 @@ export class AdmissionReceiptLedger {
       return { ok: false, reason: 'ALREADY_CLOSED' }
     }
 
-    const boundAttempt = this.closuresByAttempt.get(`${closeSid}::${closeAttemptId}`)
-    if (boundAttempt && boundAttempt.admissionId !== admissionId) {
-      const reason = boundAttempt.seq !== seq ? 'ATTEMPT_SEQ_MISMATCH' : 'ADMISSION_ID_CONFLICT'
+    const boundAttempts = this.closuresByAttempt.get(`${closeSid}::${closeAttemptId}`) || []
+    const foreignAttempt = boundAttempts.find((b) => b.admissionId !== admissionId)
+    if (foreignAttempt) {
+      const seqMismatch = boundAttempts.find((b) => b.admissionId !== admissionId && b.seq !== seq)
+      const reason = seqMismatch ? 'ATTEMPT_SEQ_MISMATCH' : 'ADMISSION_ID_CONFLICT'
       return { ok: false, reason, telemetryLinked: false, linkError: reason }
     }
-    const boundStep = this.closuresByStep.get(`${closeSid}::${seq}`)
-    if (boundStep && boundStep.admissionId !== admissionId) {
+    const boundSteps = this.closuresByStep.get(`${closeSid}::${seq}`) || []
+    if (boundSteps.some((b) => b.admissionId !== admissionId)) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT', telemetryLinked: false, linkError: 'ADMISSION_ID_CONFLICT' }
     }
 
