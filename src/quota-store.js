@@ -142,6 +142,22 @@ function extractVerifiedControlledSessionsFromObject(parsed) {
   return { ok: true, sessions: sanitizeControlledSessions(parsed.controlledSessions) }
 }
 
+export function isAdmissionStopConfirmed(entry, aid) {
+  if (!entry || typeof entry !== 'object' || typeof aid !== 'string' || !ADMISSION_HEX_RE.test(aid)) {
+    return false
+  }
+  const stopMap = isPlainObject(entry.stopByAdmission) ? entry.stopByAdmission : null
+  if (stopMap) {
+    return Object.hasOwn(stopMap, aid) && stopMap[aid] === true
+  }
+  if (Array.isArray(entry.recoveredAdmissionIds) && entry.recoveredAdmissionIds.includes(aid)) {
+    return entry.externalTransportStopConfirmed === true
+  }
+  const pend = Array.isArray(entry.pendingAdmissionIds) ? entry.pendingAdmissionIds : []
+  const adms = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
+  return pend.length === 0 && adms.length === 1 && adms[0] === aid && entry.externalTransportStopConfirmed === true
+}
+
 export function deriveSessionStopConfirmed(entry) {
   if (!entry || typeof entry !== 'object') return null
   const stopMap = isPlainObject(entry.stopByAdmission) ? entry.stopByAdmission : null
@@ -150,14 +166,23 @@ export function deriveSessionStopConfirmed(entry) {
     if (stopMap) {
       if (pend.some((id) => stopMap[id] === false)) return false
       if (pend.every((id) => stopMap[id] === true)) return true
+      return null
     }
     return entry.externalTransportStopConfirmed === false ? false : null
   }
-  const lastAid = Array.isArray(entry.admissionIds) && entry.admissionIds.length > 0
-    ? entry.admissionIds[entry.admissionIds.length - 1]
-    : null
-  if (lastAid && stopMap && Object.hasOwn(stopMap, lastAid)) {
-    return Boolean(stopMap[lastAid])
+  const adms = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
+  if (adms.length > 0) {
+    if (stopMap) {
+      if (adms.some((id) => stopMap[id] === false)) return false
+      if (adms.every((id) => isAdmissionStopConfirmed(entry, id))) return true
+      return null
+    }
+    if (adms.length === 1) {
+      return entry.externalTransportStopConfirmed === true
+        ? true
+        : (entry.externalTransportStopConfirmed === false ? false : null)
+    }
+    return entry.externalTransportStopConfirmed === false ? false : null
   }
   return entry.externalTransportStopConfirmed === true
     ? true
@@ -225,11 +250,7 @@ function mergeControlledSessionsMap(base, extra) {
       ], 0)
       if (recIds.length > 0) next.recoveredAdmissionIds = recIds
       if (Object.keys(mergedStop).length > 0) next.stopByAdmission = mergedStop
-      next.externalTransportStopConfirmed = Object.keys(mergedStop).length > 0
-        ? deriveSessionStopConfirmed(next)
-        : (prev.externalTransportStopConfirmed === true || entry.externalTransportStopConfirmed === true
-            ? true
-            : (prev.externalTransportStopConfirmed ?? entry.externalTransportStopConfirmed ?? null))
+      next.externalTransportStopConfirmed = deriveSessionStopConfirmed(next)
       merged[sid] = next
     }
   }

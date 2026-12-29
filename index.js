@@ -11,7 +11,7 @@ import { OrchestratorStore } from './src/storage.js'
 import { TelemetryStore } from './src/telemetry.js'
 import { ObservationStore } from './src/observation-store.js'
 import { ContractStore } from './src/contract-store.js'
-import { HostQuotaStore } from './src/quota-store.js'
+import { HostQuotaStore, isAdmissionStopConfirmed } from './src/quota-store.js'
 import { AdmissionReceiptLedger } from './src/admission-receipts.js'
 
 // The Gateway rebinds this.ctx on the receiver of each method. Keep the queue
@@ -202,20 +202,16 @@ export default class OrchestratorService extends Service {
               && typeof entry?.recoveredAt === 'number'
               && typeof entry?.recoveryReason === 'string'
               && entry.recoveryReason.trim().length >= 3
-              && (entry?.stopByAdmission?.[aid] === true || entry?.externalTransportStopConfirmed === true)
+              && isAdmissionStopConfirmed(entry, aid)
             ) {
               return true
             }
-            // Proof A: complete receipt closure, confirmed stop, and valid telemetry step link.
+            // Proof A: complete receipt closure, confirmed stop, and valid historical telemetry step link.
             if (receiptLoadFailed || this.telemetry.walReadFault) return false
             const sum = this.admissionReceipts.getSummary(aid)
             if (!sum || sum.complete !== true || !sum.closure || sum.closure.sessionId !== sid) return false
-            const stopMap = entry?.stopByAdmission
-            const stopOk = (stopMap && typeof stopMap === 'object' && Object.hasOwn(stopMap, aid))
-              ? stopMap[aid] === true
-              : entry?.externalTransportStopConfirmed === true
-            if (!stopOk) return false
-            const check = this.telemetry.canLinkAdmissionToStep({
+            if (!isAdmissionStopConfirmed(entry, aid)) return false
+            const check = this.telemetry.hasVerifiedStepLink({
               sessionId: sid,
               seq: sum.closure.seq,
               admissionId: aid,

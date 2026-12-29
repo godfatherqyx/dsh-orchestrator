@@ -13,7 +13,10 @@ import {
   ledgerNum as num,
   legacyStepDedupKey,
   mergeBucketsInto,
+  mergeLinkedStepEntry,
   pruneTelemetrySessions,
+  recordStepSettlementOnContainer,
+  sanitizeLinkedSteps,
   signaturesMatch,
   stepDedupKey,
   stepIdentityKeys,
@@ -593,6 +596,7 @@ export class TelemetryStore {
     this.walReplayedCount = 0
     this.walReadFault = false
     this._walConflictOrEnrichTouched = false
+    this._hasLegacyUnsubsidizedArchiveEviction = false
     this.writeFailures = 0
     this.walWriteFailures = 0
     this.lastWriteError = null
@@ -639,6 +643,7 @@ export class TelemetryStore {
               return Object.keys(out).length > 0 ? out : null
             }
             const archSigs = cleanSigs(val.foldedWalSignatures)
+            const archLinked = sanitizeLinkedSteps(val.linkedSteps)
             const archOutcomes = sanitizeAttemptOutcomes(val.attemptOutcomes)
             const archPinned = Array.isArray(val.pinnedAttemptIds)
               ? [...new Set(val.pinnedAttemptIds.filter((k) => isValidAttemptIdKey(k)))].slice(-MAX_DURABLE_ATTEMPT_OUTCOMES)
@@ -650,6 +655,8 @@ export class TelemetryStore {
               prunedStepCount: num(val.prunedStepCount),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
               ...(archSigs ? { foldedWalSignatures: archSigs } : {}),
+              ...(archLinked ? { linkedSteps: archLinked } : {}),
+              ...(val.linkedStepsEvicted === true ? { linkedStepsEvicted: true } : {}),
               ...(archOutcomes ? { attemptOutcomes: archOutcomes } : {}),
               ...(archPinned.length > 0 ? { pinnedAttemptIds: archPinned } : {}),
               ...(val.attemptOutcomesEvicted === true ? { attemptOutcomesEvicted: true } : {}),
@@ -675,6 +682,7 @@ export class TelemetryStore {
               return Object.keys(out).length > 0 ? out : null
             })()
             const recOutcomes = sanitizeAttemptOutcomes(val.attemptOutcomes)
+            const recLinked = sanitizeLinkedSteps(val.linkedSteps)
             const recPinned = Array.isArray(val.pinnedAttemptIds)
               ? [...new Set(val.pinnedAttemptIds.filter((k) => isValidAttemptIdKey(k)))].slice(-MAX_DURABLE_ATTEMPT_OUTCOMES)
               : []
@@ -685,6 +693,8 @@ export class TelemetryStore {
               ...(val.prunedStepCount !== undefined ? { prunedStepCount: num(val.prunedStepCount) } : {}),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
               ...(recSigs ? { foldedWalSignatures: recSigs } : {}),
+              ...(recLinked ? { linkedSteps: recLinked } : {}),
+              ...(val.linkedStepsEvicted === true ? { linkedStepsEvicted: true } : {}),
               ...(recOutcomes ? { attemptOutcomes: recOutcomes } : {}),
               ...(recPinned.length > 0 ? { pinnedAttemptIds: recPinned } : {}),
               ...(val.attemptOutcomesEvicted === true ? { attemptOutcomesEvicted: true } : {}),
@@ -692,6 +702,9 @@ export class TelemetryStore {
               ...(val.cumulativeIncomplete || (!hasLedgerFields && val.steps.length >= this.maxStepsPerSession) ? { cumulativeIncomplete: true } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
               ...(typeof val.workerKind === 'string' && val.workerKind ? { workerKind: val.workerKind } : {}),
+            }
+            for (const st of rec.steps) {
+              recordStepSettlementOnContainer(rec, st)
             }
             foldOverflowSteps(rec, this.maxStepsPerSession, { sessionId: sid, extraThresholds: this._extraThresholds() })
             sessions[sid] = rec
@@ -702,11 +715,44 @@ export class TelemetryStore {
       const archivedEvictedIds = Array.isArray(parsed?.archivedEvictedIds)
         ? parsed.archivedEvictedIds.filter((s) => isValidSessionId(s))
         : []
+      const retainedSettlements = Object.create(null)
+      if (parsed?.retainedSettlements && typeof parsed.retainedSettlements === 'object' && !Array.isArray(parsed.retainedSettlements)) {
+        for (const [sid, val] of Object.entries(parsed.retainedSettlements)) {
+          if (!isValidSessionId(sid) || !val || typeof val !== 'object' || Array.isArray(val)) continue
+          const retLinked = sanitizeLinkedSteps(val.linkedSteps)
+          const retOutcomes = sanitizeAttemptOutcomes(val.attemptOutcomes)
+          const retPinned = Array.isArray(val.pinnedAttemptIds)
+            ? [...new Set(val.pinnedAttemptIds.filter((k) => isValidAttemptIdKey(k)))].slice(-MAX_DURABLE_ATTEMPT_OUTCOMES)
+            : []
+          if (!retLinked && !retOutcomes && retPinned.length === 0 && val.attemptOutcomesEvicted !== true && val.linkedStepsEvicted !== true) {
+            continue
+          }
+          retainedSettlements[sid] = {
+            updatedAt: num(val.updatedAt) || 0,
+            ...(retLinked ? { linkedSteps: retLinked } : {}),
+            ...(val.linkedStepsEvicted === true ? { linkedStepsEvicted: true } : {}),
+            ...(retOutcomes ? { attemptOutcomes: retOutcomes } : {}),
+            ...(retPinned.length > 0 ? { pinnedAttemptIds: retPinned } : {}),
+            ...(val.attemptOutcomesEvicted === true ? { attemptOutcomesEvicted: true } : {}),
+          }
+        }
+      }
+      const hasRetained = Object.keys(retainedSettlements).length > 0
+      const retainedEvictedIds = Array.isArray(parsed?.retainedEvictedIds)
+        ? parsed.retainedEvictedIds.filter((s) => isValidSessionId(s))
+        : []
+      this._hasLegacyUnsubsidizedArchiveEviction = Boolean(
+        archivedEvictedIds.length > 0
+        && parsed?.retainedSettlements === undefined
+        && parsed?.retainedEvictedIds === undefined,
+      )
       this.data = {
         version: this.newerVersionDetected ? prevVersion : CURRENT_TELEMETRY_VERSION,
         sessions,
         ...(hasArchived ? { archivedLedgers } : {}),
         ...(archivedEvictedIds.length > 0 ? { archivedEvictedIds } : {}),
+        ...(hasRetained ? { retainedSettlements } : {}),
+        ...(retainedEvictedIds.length > 0 ? { retainedEvictedIds } : {}),
         ...(parsed?.archivedEvicted ? { archivedEvicted: true } : {}),
       }
       this._prune()
@@ -721,6 +767,7 @@ export class TelemetryStore {
           this.logger?.warn?.(`[dsh-orchestrator] Failed to read telemetry.json (${err instanceof Error ? err.message : String(err)}); backup failed: ${renameErr instanceof Error ? renameErr.message : String(renameErr)}`)
         }
       }
+      this._hasLegacyUnsubsidizedArchiveEviction = false
       this.data = { version: CURRENT_TELEMETRY_VERSION, sessions: Object.create(null) }
     }
     this.walReplayedCount = 0
@@ -796,7 +843,7 @@ export class TelemetryStore {
         }
       }
     }
-    const ENRICH_FIELDS = ['eventId', 'provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId', 'admissionId', 'reservationId']
+    const ENRICH_FIELDS = ['eventId', 'provider', 'model', 'reasoningEffort', 'providerRequestId', 'providerTraceId', 'admissionId', 'reservationId', 'attemptId']
     const extraThresholds = this._extraThresholds()
     const rawLines = rawWal.split('\n')
     const enrichBySeq = new Map()
@@ -817,23 +864,30 @@ export class TelemetryStore {
         continue
       }
       if (item?.type === 'attempt_pin' && isValidSessionId(item.sid) && isValidAttemptIdKey(item.attemptId)) {
-        const rec = Object.hasOwn(this.data.sessions, item.sid) ? this.data.sessions[item.sid] : null
-        if (rec) {
-          const list = Array.isArray(rec.pinnedAttemptIds) ? rec.pinnedAttemptIds : []
+        const targetContainer = (Object.hasOwn(this.data.sessions, item.sid) ? this.data.sessions[item.sid] : null)
+          || (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, item.sid) ? this.data.archivedLedgers[item.sid] : null)
+          || (this.data.retainedSettlements && Object.hasOwn(this.data.retainedSettlements, item.sid) ? this.data.retainedSettlements[item.sid] : null)
+        if (targetContainer) {
+          const list = Array.isArray(targetContainer.pinnedAttemptIds) ? targetContainer.pinnedAttemptIds : []
           if (!list.includes(item.attemptId) && list.length < MAX_DURABLE_ATTEMPT_OUTCOMES) {
             list.push(item.attemptId)
-            rec.pinnedAttemptIds = list
+            targetContainer.pinnedAttemptIds = list
             this._walConflictOrEnrichTouched = true
           }
         }
         continue
       }
       if (item?.type === 'attempt_outcomes_evicted' && isValidSessionId(item.sid)) {
-        if (!Object.hasOwn(this.data.sessions, item.sid)) {
-          this.data.sessions[item.sid] = { updatedAt: Date.now(), steps: [] }
-        }
-        if (this.data.sessions[item.sid].attemptOutcomesEvicted !== true) {
-          this.data.sessions[item.sid].attemptOutcomesEvicted = true
+        const targetContainer = (Object.hasOwn(this.data.sessions, item.sid) ? this.data.sessions[item.sid] : null)
+          || (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, item.sid) ? this.data.archivedLedgers[item.sid] : null)
+          || (this.data.retainedSettlements && Object.hasOwn(this.data.retainedSettlements, item.sid) ? this.data.retainedSettlements[item.sid] : null)
+        if (targetContainer) {
+          if (targetContainer.attemptOutcomesEvicted !== true) {
+            targetContainer.attemptOutcomesEvicted = true
+            this._walConflictOrEnrichTouched = true
+          }
+        } else {
+          this.data.sessions[item.sid] = { updatedAt: Date.now(), steps: [], attemptOutcomesEvicted: true }
           this._walConflictOrEnrichTouched = true
         }
         continue
@@ -859,7 +913,7 @@ export class TelemetryStore {
             merged[field] = cleanVal
           }
         }
-        for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict']) {
+        for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict', 'attemptIdConflict']) {
           if (item.patch[flag] === true) merged[flag] = true
         }
         enrichBySeq.set(ek, merged)
@@ -906,7 +960,7 @@ export class TelemetryStore {
           }
         }
       }
-      for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict']) {
+      for (const flag of ['providerRequestIdConflict', 'providerTraceIdConflict', 'admissionIdConflict', 'reservationIdConflict', 'attemptIdConflict']) {
         if (patch[flag] === true && !target[flag]) {
           target[flag] = true
           touched = true
@@ -925,16 +979,50 @@ export class TelemetryStore {
       if (sep <= 0) continue
       const sid = ek.slice(0, sep)
       const seq = Number(ek.slice(sep + 2))
-      const rec = this.data.sessions?.[sid]
-      if (!rec || !Array.isArray(rec.steps)) continue
-      const step = rec.steps.find((s) => s && s.seq === seq)
-      if (!step) continue
       const conflicts = enrichConflictsBySeq.get(ek)
-      const beforeKey = this._stepDedupKey(sid, step)
-      if (applyEnrich(sid, step, patch, conflicts)) {
-        existingKeys.add(beforeKey)
-        existingSigs.set(beforeKey, stepPayloadSignature(step))
-        this._summaryCache.delete(sid)
+      const rec = this.data.sessions?.[sid]
+      const step = rec && Array.isArray(rec.steps) ? rec.steps.find((s) => s && s.seq === seq) : null
+      if (step) {
+        const beforeKey = this._stepDedupKey(sid, step)
+        if (applyEnrich(sid, step, patch, conflicts)) {
+          recordStepSettlementOnContainer(rec, step)
+          existingKeys.add(beforeKey)
+          existingSigs.set(beforeKey, stepPayloadSignature(step))
+          this._summaryCache.delete(sid)
+        }
+        continue
+      }
+      const hasLinkPatch = Boolean(
+        patch.admissionId
+        || patch.reservationId
+        || patch.attemptId
+        || patch.admissionIdConflict
+        || patch.reservationIdConflict
+        || patch.attemptIdConflict
+        || (conflicts && (conflicts.has('admissionId') || conflicts.has('reservationId') || conflicts.has('attemptId'))),
+      )
+      if (!hasLinkPatch) continue
+      const container = (Object.hasOwn(this.data.sessions, sid) ? this.data.sessions[sid] : null)
+        || (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sid) ? this.data.archivedLedgers[sid] : null)
+        || (this.data.retainedSettlements && Object.hasOwn(this.data.retainedSettlements, sid) ? this.data.retainedSettlements[sid] : null)
+      if (!container) continue
+      const seqKey = String(seq)
+      if (!container.linkedSteps || typeof container.linkedSteps !== 'object') {
+        container.linkedSteps = Object.create(null)
+      }
+      const hasConflict = Boolean(
+        patch.admissionIdConflict
+        || patch.reservationIdConflict
+        || patch.attemptIdConflict
+        || (conflicts && (conflicts.has('admissionId') || conflicts.has('reservationId') || conflicts.has('attemptId'))),
+      )
+      if (mergeLinkedStepEntry(container.linkedSteps, seqKey, hasConflict
+        ? { conflict: true }
+        : { admissionId: patch.admissionId, reservationId: patch.reservationId, attemptId: patch.attemptId })) {
+        this._walConflictOrEnrichTouched = true
+      }
+      if (hasConflict) {
+        markConflictIncomplete(sid, `enrich:${sid}:${seq}`)
       }
     }
     let replayed = 0
@@ -992,6 +1080,7 @@ export class TelemetryStore {
               : null)
             if (targetStep) {
               clearDisputedStepAttribution(targetStep, entry)
+              recordStepSettlementOnContainer(rec, targetStep)
             }
           } else if (!hasArch) {
             this.data.sessions[sid] = { updatedAt: num(entry.ts) || Date.now(), steps: [], cumulativeIncomplete: true }
@@ -1124,29 +1213,61 @@ export class TelemetryStore {
    * closing a stream ledger before mutating durable `stream_close` records.
    * Checks ALL steps sharing `(sessionId, seq)` so ambiguity can never pick first-match.
    */
+  _getSettlementContainers(sessionId) {
+    const out = []
+    if (Object.hasOwn(this.data.sessions, sessionId)) out.push(this.data.sessions[sessionId])
+    if (this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)) out.push(this.data.archivedLedgers[sessionId])
+    if (this.data.retainedSettlements && Object.hasOwn(this.data.retainedSettlements, sessionId)) out.push(this.data.retainedSettlements[sessionId])
+    return out
+  }
+
   _getDurableAttemptOutcome(sessionId, attemptId) {
     if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId)) return null
-    const liveRec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
-    if (liveRec?.attemptOutcomes && Object.hasOwn(liveRec.attemptOutcomes, attemptId)) {
-      return liveRec.attemptOutcomes[attemptId]
+    let found = null
+    for (const c of this._getSettlementContainers(sessionId)) {
+      if (!c?.attemptOutcomes || !Object.hasOwn(c.attemptOutcomes, attemptId)) continue
+      const item = c.attemptOutcomes[attemptId]
+      if (!item || typeof item !== 'object') continue
+      if (item.kind === 'conflict') return { kind: 'conflict' }
+      if (!found) {
+        found = item
+      } else if (found.kind !== item.kind || (found.kind === 'committed' && found.seq !== item.seq)) {
+        return { kind: 'conflict' }
+      }
     }
-    const archRec = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
-      ? this.data.archivedLedgers[sessionId]
-      : null
-    if (archRec?.attemptOutcomes && Object.hasOwn(archRec.attemptOutcomes, attemptId)) {
-      return archRec.attemptOutcomes[attemptId]
+    return found
+  }
+
+  _isAttemptPinned(sessionId, attemptId) {
+    if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId)) return false
+    for (const c of this._getSettlementContainers(sessionId)) {
+      if (Array.isArray(c?.pinnedAttemptIds) && c.pinnedAttemptIds.includes(attemptId)) return true
     }
-    return null
+    return false
+  }
+
+  _hasAttemptOutcomeEviction(sessionId) {
+    if (!isValidSessionId(sessionId)) return false
+    for (const c of this._getSettlementContainers(sessionId)) {
+      if (c?.attemptOutcomesEvicted === true) return true
+    }
+    if (Array.isArray(this.data.retainedEvictedIds) && this.data.retainedEvictedIds.includes(sessionId)) {
+      return true
+    }
+    if (this._hasLegacyUnsubsidizedArchiveEviction && Array.isArray(this.data.archivedEvictedIds) && this.data.archivedEvictedIds.includes(sessionId)) {
+      return true
+    }
+    return false
   }
 
   _pinAttemptOutcome(sessionId, attemptId) {
     if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId)) return
-    if (!Object.hasOwn(this.data.sessions, sessionId)) return
-    const rec = this.data.sessions[sessionId]
-    const list = Array.isArray(rec.pinnedAttemptIds) ? rec.pinnedAttemptIds : []
+    const target = this._getSettlementContainers(sessionId)[0]
+    if (!target) return
+    const list = Array.isArray(target.pinnedAttemptIds) ? target.pinnedAttemptIds : []
     if (!list.includes(attemptId) && list.length < MAX_DURABLE_ATTEMPT_OUTCOMES) {
       list.push(attemptId)
-      rec.pinnedAttemptIds = list
+      target.pinnedAttemptIds = list
       if (!this.newerVersionDetected) {
         this._enqueueWalAppend(`${JSON.stringify({ type: 'attempt_pin', sid: sessionId, attemptId })}\n`)
       }
@@ -1159,6 +1280,7 @@ export class TelemetryStore {
     if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId) || !norm) {
       return { changed: false, outcome: null, evictedUnlinked: false }
     }
+    const existingAnyTier = this._getDurableAttemptOutcome(sessionId, attemptId)
     if (!Object.hasOwn(this.data.sessions, sessionId)) {
       this.data.sessions[sessionId] = { updatedAt: Date.now(), steps: [] }
     }
@@ -1166,45 +1288,159 @@ export class TelemetryStore {
     if (!rec.attemptOutcomes || typeof rec.attemptOutcomes !== 'object') {
       rec.attemptOutcomes = Object.create(null)
     }
-    const prev = Object.hasOwn(rec.attemptOutcomes, attemptId) ? rec.attemptOutcomes[attemptId] : null
+    const prev = existingAnyTier || (Object.hasOwn(rec.attemptOutcomes, attemptId) ? rec.attemptOutcomes[attemptId] : null)
     if (prev) {
-      if (prev.kind === 'conflict') return { changed: false, outcome: prev, evictedUnlinked: false }
+      if (prev.kind === 'conflict') {
+        rec.attemptOutcomes[attemptId] = { kind: 'conflict' }
+        return { changed: false, outcome: prev, evictedUnlinked: false }
+      }
       if (prev.kind === norm.kind && (norm.kind !== 'committed' || prev.seq === norm.seq)) {
         return { changed: false, outcome: prev, evictedUnlinked: false }
       }
       const next = { kind: 'conflict' }
       rec.attemptOutcomes[attemptId] = next
+      for (const c of this._getSettlementContainers(sessionId)) {
+        if (c !== rec && c?.attemptOutcomes && Object.hasOwn(c.attemptOutcomes, attemptId)) {
+          c.attemptOutcomes[attemptId] = next
+        }
+      }
       return { changed: true, outcome: next, evictedUnlinked: false }
     }
     let evictedUnlinked = false
     const keys = Object.keys(rec.attemptOutcomes)
     if (keys.length >= MAX_DURABLE_ATTEMPT_OUTCOMES) {
-      const pinnedSet = new Set(Array.isArray(rec.pinnedAttemptIds) ? rec.pinnedAttemptIds : [])
-      const linkedSeqs = new Set(
-        (rec.steps || [])
-          .filter((s) => s && typeof s.admissionId === 'string' && s.admissionId)
-          .map((s) => s.seq),
-      )
-      // Priority 1: evict already-linked committed outcomes without losing unresolved evidence.
+      const pinnedSet = new Set()
+      for (const c of this._getSettlementContainers(sessionId)) {
+        if (Array.isArray(c?.pinnedAttemptIds)) {
+          for (const pid of c.pinnedAttemptIds) pinnedSet.add(pid)
+        }
+      }
+      const linkedSeqs = new Set()
+      for (const s of (rec.steps || [])) {
+        if (s && typeof s.admissionId === 'string' && s.admissionId) linkedSeqs.add(s.seq)
+      }
+      if (rec.linkedSteps && typeof rec.linkedSteps === 'object') {
+        for (const [sk, lv] of Object.entries(rec.linkedSteps)) {
+          if (lv && !lv.conflict && lv.admissionId) linkedSeqs.add(Number(sk))
+        }
+      }
+      // Priority 1: evict already-linked committed outcomes first, while still recording eviction flag.
       let evictKey = keys.find((k) => rec.attemptOutcomes[k]?.kind === 'committed' && !pinnedSet.has(k) && linkedSeqs.has(rec.attemptOutcomes[k].seq))
       if (!evictKey) {
-        // Priority 2: evict oldest unpinned committed outcome and record durable eviction flag.
+        // Priority 2: evict oldest unpinned committed outcome.
         evictKey = keys.find((k) => rec.attemptOutcomes[k]?.kind === 'committed' && !pinnedSet.has(k))
           || keys.find((k) => !pinnedSet.has(k))
           || keys[0]
-        if (evictKey) {
-          if (rec.attemptOutcomesEvicted !== true) evictedUnlinked = true
-          rec.attemptOutcomesEvicted = true
-        }
       }
-      if (evictKey) delete rec.attemptOutcomes[evictKey]
+      if (evictKey) {
+        delete rec.attemptOutcomes[evictKey]
+        if (rec.attemptOutcomesEvicted !== true) evictedUnlinked = true
+        rec.attemptOutcomesEvicted = true
+      }
     }
     rec.attemptOutcomes[attemptId] = norm
     return { changed: true, outcome: norm, evictedUnlinked }
   }
 
+  _findAttemptStepBinding(sessionId, attemptId, targetSeq, admissionId = null) {
+    if (!isValidSessionId(sessionId) || typeof attemptId !== 'string' || !attemptId) return null
+    const cleanAttempt = attemptId.trim()
+    if (!cleanAttempt) return null
+    const liveRec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
+    if (liveRec && Array.isArray(liveRec.steps)) {
+      for (const s of liveRec.steps) {
+        if (!s || s.attemptId !== cleanAttempt) continue
+        if (s.seq !== targetSeq) return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+        if (s.admissionId && admissionId && s.admissionId !== admissionId) return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
+      }
+    }
+    for (const c of this._getSettlementContainers(sessionId)) {
+      if (!c?.linkedSteps || typeof c.linkedSteps !== 'object') continue
+      for (const [sk, lv] of Object.entries(c.linkedSteps)) {
+        if (!lv || lv.conflict === true || lv.attemptId !== cleanAttempt) continue
+        const boundSeq = Number(sk)
+        if (boundSeq !== targetSeq) return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+        if (lv.admissionId && admissionId && lv.admissionId !== admissionId) return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
+      }
+    }
+    return null
+  }
+
+  _getFoldedOrRetainedStepLink(sessionId, seq) {
+    if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) return null
+    const seqKey = String(seq)
+    let found = null
+    for (const c of this._getSettlementContainers(sessionId)) {
+      if (c?.linkedSteps && Object.hasOwn(c.linkedSteps, seqKey)) {
+        const entry = c.linkedSteps[seqKey]
+        if (!entry || typeof entry !== 'object') continue
+        if (entry.conflict === true) return { conflict: true }
+        if (!found) {
+          found = { ...entry }
+        } else if (
+          found.admissionId !== entry.admissionId
+          || (found.reservationId && entry.reservationId && found.reservationId !== entry.reservationId)
+          || (found.attemptId && entry.attemptId && found.attemptId !== entry.attemptId)
+        ) {
+          return { conflict: true }
+        } else {
+          if (!found.reservationId && entry.reservationId) found.reservationId = entry.reservationId
+          if (!found.attemptId && entry.attemptId) found.attemptId = entry.attemptId
+        }
+      }
+    }
+    if (found) return found
+    // Legacy compatibility: recover admissionId/reservationId from folded 20-element WAL signatures.
+    const sigKey = JSON.stringify(['seq', sessionId, seq])
+    for (const c of this._getSettlementContainers(sessionId)) {
+      const rawSig = c?.foldedWalSignatures && Object.hasOwn(c.foldedWalSignatures, sigKey)
+        ? c.foldedWalSignatures[sigKey]
+        : null
+      if (typeof rawSig !== 'string') continue
+      try {
+        const arr = JSON.parse(rawSig)
+        if (Array.isArray(arr) && arr.length === 20 && typeof arr[18] === 'string' && /^[0-9a-f]{64}$/.test(arr[18])) {
+          return {
+            admissionId: arr[18],
+            ...(typeof arr[19] === 'string' && arr[19] ? { reservationId: arr[19] } : {}),
+          }
+        }
+      } catch { /* ignore malformed legacy sig */ }
+    }
+    return null
+  }
+
+  _isStepAlreadyCleanlyLinkedTo(sessionId, seq, admissionId, reservationId = null, attemptId = null) {
+    const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
+    const cleanAttempt = typeof attemptId === 'string' && attemptId.trim() ? attemptId.trim() : null
+    const liveRec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
+    const matches = liveRec && Array.isArray(liveRec.steps) ? liveRec.steps.filter((s) => s && s.seq === seq) : []
+    if (matches.length > 1) return { linked: false, reason: 'AMBIGUOUS_STEP_TARGET' }
+    if (matches.length === 1) {
+      const step = matches[0]
+      if (step.identityConflict === true) return { linked: false, reason: 'IDENTITY_CONFLICT' }
+      if (step.admissionIdConflict === true) return { linked: false, reason: 'ADMISSION_ID_CONFLICT' }
+      if (step.reservationIdConflict === true) return { linked: false, reason: 'RESERVATION_ID_CONFLICT' }
+      if (step.attemptIdConflict === true) return { linked: false, reason: 'ATTEMPT_OUTCOME_CONFLICT' }
+      if (!step.admissionId) return { linked: false, reason: 'STEP_NOT_LINKED' }
+      if (step.admissionId !== admissionId) return { linked: false, reason: 'ADMISSION_ID_CONFLICT' }
+      if (cleanRid && step.reservationId && step.reservationId !== cleanRid) return { linked: false, reason: 'RESERVATION_ID_CONFLICT' }
+      if (cleanAttempt && step.attemptId && step.attemptId !== cleanAttempt) return { linked: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+      return { linked: true }
+    }
+    const folded = this._getFoldedOrRetainedStepLink(sessionId, seq)
+    if (!folded) return { linked: false, reason: 'STEP_NOT_FOUND' }
+    if (folded.conflict === true) return { linked: false, reason: 'ADMISSION_ID_CONFLICT' }
+    if (folded.admissionId !== admissionId) return { linked: false, reason: 'ADMISSION_ID_CONFLICT' }
+    if (cleanRid && folded.reservationId && folded.reservationId !== cleanRid) return { linked: false, reason: 'RESERVATION_ID_CONFLICT' }
+    if (cleanAttempt && folded.attemptId && folded.attemptId !== cleanAttempt) return { linked: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+    return { linked: true }
+  }
+
   _checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq, admissionId = null) {
     if (typeof attemptId !== 'string' || !attemptId) return null
+    const bindingErr = this._findAttemptStepBinding(sessionId, attemptId, seq, admissionId)
+    if (bindingErr) return bindingErr
     const durable = this._getDurableAttemptOutcome(sessionId, attemptId)
     if (durable) {
       if (durable.kind === 'abandoned') {
@@ -1227,26 +1463,35 @@ export class TelemetryStore {
     if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
       return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
     }
-    const liveRec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
-    const archRec = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
-      ? this.data.archivedLedgers[sessionId]
-      : null
-    if (liveRec?.attemptOutcomesEvicted === true || archRec?.attemptOutcomesEvicted === true) {
+    if (this._isAttemptPinned(sessionId, attemptId)) {
+      return { ok: false, reason: 'ATTEMPT_OUTCOME_EVICTED' }
+    }
+    if (this._hasAttemptOutcomeEviction(sessionId)) {
       // Allow idempotent replay only when this exact admission is already cleanly linked to the target step.
-      const matches = liveRec && Array.isArray(liveRec.steps) ? liveRec.steps.filter((s) => s && s.seq === seq) : []
-      if (
-        matches.length === 1
-        && admissionId
-        && matches[0].admissionId === admissionId
-        && !matches[0].identityConflict
-        && !matches[0].admissionIdConflict
-        && !matches[0].reservationIdConflict
-      ) {
+      if (admissionId && this._isStepAlreadyCleanlyLinkedTo(sessionId, seq, admissionId, null, attemptId).linked === true) {
         return null
       }
       return { ok: false, reason: 'ATTEMPT_OUTCOME_EVICTED' }
     }
     return null
+  }
+
+  /**
+   * Verify that `(sessionId, seq)` was previously settled/linked to this exact
+   * `admissionId` without conflict, including after step folding, archiving,
+   * or archive eviction. Never treats an unlinked step as proof of settlement.
+   */
+  hasVerifiedStepLink({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
+    if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
+      return { ok: false, reason: 'INVALID_TARGET' }
+    }
+    if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
+      return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+    }
+    const attemptErr = this._checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq, admissionId)
+    if (attemptErr) return attemptErr
+    const prior = this._isStepAlreadyCleanlyLinkedTo(sessionId, seq, admissionId, reservationId, attemptId)
+    return prior.linked ? { ok: true } : { ok: false, reason: prior.reason || 'STEP_NOT_LINKED' }
   }
 
   canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
@@ -1258,9 +1503,24 @@ export class TelemetryStore {
     }
     const attemptErr = this._checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq, admissionId)
     if (attemptErr) return attemptErr
+    const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
+    const cleanAttempt = typeof attemptId === 'string' && attemptId.trim() ? attemptId.trim() : null
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
-    if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    if (matches.length === 0) {
+      const folded = this._getFoldedOrRetainedStepLink(sessionId, seq)
+      if (!folded) return { ok: false, reason: 'STEP_NOT_FOUND' }
+      if (folded.conflict === true || folded.admissionId !== admissionId) {
+        return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
+      }
+      if (cleanRid && folded.reservationId && folded.reservationId !== cleanRid) {
+        return { ok: false, reason: 'RESERVATION_ID_CONFLICT' }
+      }
+      if (cleanAttempt && folded.attemptId && folded.attemptId !== cleanAttempt) {
+        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+      }
+      return { ok: true }
+    }
     if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
     const step = matches[0]
     if (step.identityConflict === true) {
@@ -1269,15 +1529,21 @@ export class TelemetryStore {
     if (step.admissionIdConflict === true || (step.admissionId && step.admissionId !== admissionId)) {
       return { ok: false, reason: 'ADMISSION_ID_CONFLICT' }
     }
-    if (step.reservationIdConflict === true || (typeof reservationId === 'string' && reservationId.trim() && step.reservationId && step.reservationId !== reservationId.trim())) {
+    if (step.reservationIdConflict === true || (cleanRid && step.reservationId && step.reservationId !== cleanRid)) {
       return { ok: false, reason: 'RESERVATION_ID_CONFLICT' }
+    }
+    if (step.attemptIdConflict === true) {
+      return { ok: false, reason: 'ATTEMPT_OUTCOME_CONFLICT' }
+    }
+    if (cleanAttempt && step.attemptId && step.attemptId !== cleanAttempt) {
+      return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
     }
     return { ok: true }
   }
 
   /**
    * Explicitly link a verified out-of-band admission receipt to a committed `(sessionId, seq)` step.
-   * Validates the entire `(admissionId, reservationId)` pair atomically BEFORE mutating either field.
+   * Validates the entire `(admissionId, reservationId, attemptId)` tuple atomically BEFORE mutating.
    */
   linkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
@@ -1289,9 +1555,54 @@ export class TelemetryStore {
     const attemptErr = this._checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq, admissionId)
     if (attemptErr) return attemptErr
     const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
+    const cleanAttempt = typeof attemptId === 'string' && attemptId.trim() ? attemptId.trim() : null
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
-    if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
+    if (matches.length === 0) {
+      const folded = this._getFoldedOrRetainedStepLink(sessionId, seq)
+      if (!folded) return { ok: false, reason: 'STEP_NOT_FOUND' }
+      const conflictAdm = folded.conflict === true || folded.admissionId !== admissionId
+      const conflictRid = Boolean(cleanRid && folded.reservationId && folded.reservationId !== cleanRid)
+      const conflictAttempt = Boolean(cleanAttempt && folded.attemptId && folded.attemptId !== cleanAttempt)
+      if (conflictAdm || conflictRid || conflictAttempt) {
+        const container = this._getSettlementContainers(sessionId)[0]
+        if (container) {
+          if (!container.linkedSteps || typeof container.linkedSteps !== 'object') {
+            container.linkedSteps = Object.create(null)
+          }
+          container.linkedSteps[String(seq)] = { conflict: true }
+          container.cumulativeIncomplete = true
+        }
+        if (conflictAdm) this.walConflicts.push({ sid: sessionId, key: `admission:${sessionId}:${seq}` })
+        if (conflictRid) this.walConflicts.push({ sid: sessionId, key: `reservation:${sessionId}:${seq}` })
+        if (conflictAttempt) this.walConflicts.push({ sid: sessionId, key: `attempt:${sessionId}:${seq}` })
+        this._summaryCache.delete(sessionId)
+        if (!this.newerVersionDetected) {
+          const patch = {
+            ...(conflictAdm ? { admissionIdConflict: true } : {}),
+            ...(conflictRid ? { reservationIdConflict: true } : {}),
+            ...(conflictAttempt ? { attemptIdConflict: true } : {}),
+          }
+          this._enqueueWalAppend(`${JSON.stringify({ type: 'enrich', sid: sessionId, seq, patch })}\n`)
+        }
+        this.scheduleSave()
+        return {
+          ok: false,
+          reason: conflictAdm ? 'ADMISSION_ID_CONFLICT' : (conflictRid ? 'RESERVATION_ID_CONFLICT' : 'ATTEMPT_SEQ_MISMATCH'),
+          sessionId,
+          seq,
+          admissionId: null,
+          reservationId: null,
+        }
+      }
+      return {
+        ok: true,
+        sessionId,
+        seq,
+        admissionId: folded.admissionId,
+        reservationId: folded.reservationId || cleanRid,
+      }
+    }
     if (matches.length > 1) return { ok: false, reason: 'AMBIGUOUS_STEP_TARGET' }
     const step = matches[0]
     if (step.identityConflict === true) {
@@ -1303,9 +1614,13 @@ export class TelemetryStore {
     if (step.reservationIdConflict === true) {
       return { ok: false, reason: 'RESERVATION_ID_CONFLICT', sessionId, seq, admissionId: step.admissionId || null, reservationId: null }
     }
+    if (step.attemptIdConflict === true) {
+      return { ok: false, reason: 'ATTEMPT_OUTCOME_CONFLICT', sessionId, seq, admissionId: step.admissionId || null, reservationId: step.reservationId || null }
+    }
     const admConflict = Boolean(step.admissionId && step.admissionId !== admissionId)
     const resConflict = Boolean(cleanRid && step.reservationId && step.reservationId !== cleanRid)
-    if (admConflict || resConflict) {
+    const attemptConflict = Boolean(cleanAttempt && step.attemptId && step.attemptId !== cleanAttempt)
+    if (admConflict || resConflict || attemptConflict) {
       const patch = {}
       if (admConflict) {
         delete step.admissionId
@@ -1319,6 +1634,13 @@ export class TelemetryStore {
         patch.reservationIdConflict = true
         this.walConflicts.push({ sid: sessionId, key: `reservation:${sessionId}:${seq}` })
       }
+      if (attemptConflict) {
+        delete step.attemptId
+        step.attemptIdConflict = true
+        patch.attemptIdConflict = true
+        this.walConflicts.push({ sid: sessionId, key: `attempt:${sessionId}:${seq}` })
+      }
+      recordStepSettlementOnContainer(rec, step)
       rec.cumulativeIncomplete = true
       this._summaryCache.delete(sessionId)
       if (!this.newerVersionDetected) {
@@ -1327,7 +1649,7 @@ export class TelemetryStore {
       this.scheduleSave()
       return {
         ok: false,
-        reason: admConflict ? 'ADMISSION_ID_CONFLICT' : 'RESERVATION_ID_CONFLICT',
+        reason: admConflict ? 'ADMISSION_ID_CONFLICT' : (resConflict ? 'RESERVATION_ID_CONFLICT' : 'ATTEMPT_SEQ_MISMATCH'),
         sessionId,
         seq,
         admissionId: step.admissionId || null,
@@ -1343,7 +1665,12 @@ export class TelemetryStore {
       step.reservationId = cleanRid
       patch.reservationId = cleanRid
     }
+    if (cleanAttempt && !step.attemptId) {
+      step.attemptId = cleanAttempt
+      patch.attemptId = cleanAttempt
+    }
     if (Object.keys(patch).length > 0) {
+      recordStepSettlementOnContainer(rec, step)
       this._summaryCache.delete(sessionId)
       if (!this.newerVersionDetected) {
         this._enqueueWalAppend(`${JSON.stringify({ type: 'enrich', sid: sessionId, seq, patch })}\n`)

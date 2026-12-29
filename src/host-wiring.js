@@ -900,6 +900,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           ...controlledSessions.get(trackedControlledSid),
           admissionIds: [...controlledSessions.get(trackedControlledSid).admissionIds],
           pendingAdmissionIds: [...controlledSessions.get(trackedControlledSid).pendingAdmissionIds],
+          ...(Array.isArray(controlledSessions.get(trackedControlledSid).recoveredAdmissionIds)
+            ? { recoveredAdmissionIds: [...controlledSessions.get(trackedControlledSid).recoveredAdmissionIds] }
+            : {}),
+          ...(controlledSessions.get(trackedControlledSid).stopByAdmission && typeof controlledSessions.get(trackedControlledSid).stopByAdmission === 'object'
+            ? { stopByAdmission: { ...controlledSessions.get(trackedControlledSid).stopByAdmission } }
+            : {}),
         }
       : null
     used++
@@ -915,6 +921,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       if (!ce.pendingAdmissionIds.includes(admissionId)) {
         ce.pendingAdmissionIds.push(admissionId)
       }
+      ce.externalTransportStopConfirmed = deriveSessionStopConfirmed(ce)
       admissionToOwner.set(admissionId, trackedControlledSid)
       ce.updatedAt = Date.now()
     }

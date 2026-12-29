@@ -47,6 +47,8 @@ export class AdmissionReceiptLedger {
     this.transportAttempts = new Map()
     this.attemptsByAdmission = new Map()
     this.closures = new Map()
+    this.closuresByAttempt = new Map()
+    this.closuresByStep = new Map()
     this.conflicts = []
     this.readFault = false
     this.writeFailures = 0
@@ -70,6 +72,8 @@ export class AdmissionReceiptLedger {
     this.transportAttempts.clear()
     this.attemptsByAdmission.clear()
     this.closures.clear()
+    this.closuresByAttempt.clear()
+    this.closuresByStep.clear()
     this.conflicts = []
     this.readFault = false
     let raw
@@ -239,6 +243,38 @@ export class AdmissionReceiptLedger {
       conflict: Boolean(rec.conflict),
     }
     this.closures.set(rec.admissionId, entry)
+    if (entry.sessionId && entry.attemptId) {
+      const aKey = `${entry.sessionId}::${entry.attemptId}`
+      const otherAttempt = this.closuresByAttempt.get(aKey)
+      if (otherAttempt && otherAttempt.admissionId !== entry.admissionId) {
+        otherAttempt.conflict = true
+        entry.conflict = true
+        this.conflicts.push({
+          kind: 'attempt_closure_conflict',
+          sessionId: entry.sessionId,
+          attemptId: entry.attemptId,
+          admissionId: entry.admissionId,
+        })
+      } else {
+        this.closuresByAttempt.set(aKey, entry)
+      }
+    }
+    if (entry.sessionId && entry.seq !== null) {
+      const sKey = `${entry.sessionId}::${entry.seq}`
+      const otherStep = this.closuresByStep.get(sKey)
+      if (otherStep && otherStep.admissionId !== entry.admissionId) {
+        otherStep.conflict = true
+        entry.conflict = true
+        this.conflicts.push({
+          kind: 'step_closure_conflict',
+          sessionId: entry.sessionId,
+          seq: entry.seq,
+          admissionId: entry.admissionId,
+        })
+      } else {
+        this.closuresByStep.set(sKey, entry)
+      }
+    }
     return entry
   }
 
@@ -366,6 +402,16 @@ export class AdmissionReceiptLedger {
         && [...coveredSet].every((id) => prevSet.has(id))
       if (sameClosure) return { ok: true, idempotent: true, entry: prev }
       return { ok: false, reason: 'ALREADY_CLOSED' }
+    }
+
+    const boundAttempt = this.closuresByAttempt.get(`${closeSid}::${closeAttemptId}`)
+    if (boundAttempt && boundAttempt.admissionId !== admissionId) {
+      const reason = boundAttempt.seq !== seq ? 'ATTEMPT_SEQ_MISMATCH' : 'ADMISSION_ID_CONFLICT'
+      return { ok: false, reason, telemetryLinked: false, linkError: reason }
+    }
+    const boundStep = this.closuresByStep.get(`${closeSid}::${seq}`)
+    if (boundStep && boundStep.admissionId !== admissionId) {
+      return { ok: false, reason: 'ADMISSION_ID_CONFLICT', telemetryLinked: false, linkError: 'ADMISSION_ID_CONFLICT' }
     }
 
     if (typeof validateBeforeClose === 'function') {
