@@ -13,6 +13,7 @@ import { HANDBACK_TOOL, HANDOFF_TOOL, SHELL_TOOLS } from './protocol.js'
 import { createStrictSurface } from './strict-surface.js'
 import { bindStrictTurn } from './strict-turn.js'
 import { isValidSessionId } from './storage.js'
+import { deriveSessionStopConfirmed } from './quota-store.js'
 import { aggregateSessionTelemetry } from './telemetry.js'
 
 export function createSessionUsdReader({ telemetry, store, getRuntimeCosts = null, canAccessSession = () => true }) {
@@ -529,9 +530,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           : (val.externalTransportStopConfirmed === false ? false : null),
         admissionIds: admList,
         pendingAdmissionIds: pendingList,
+        ...(Array.isArray(val.recoveredAdmissionIds) && val.recoveredAdmissionIds.length > 0 ? { recoveredAdmissionIds: [...val.recoveredAdmissionIds] } : {}),
+        ...(val.stopByAdmission && typeof val.stopByAdmission === 'object' && !Array.isArray(val.stopByAdmission) ? { stopByAdmission: { ...val.stopByAdmission } } : {}),
         updatedAt: typeof val.updatedAt === 'number' ? val.updatedAt : Date.now(),
         ...(typeof val.recoveredAt === 'number' ? { recoveredAt: val.recoveredAt } : {}),
         ...(typeof val.recoveryReason === 'string' ? { recoveryReason: val.recoveryReason } : {}),
+      }
+      if (typeof quotaPersistence?.canOmitFromPending === 'function' && strictAdmissionGate) {
+        const pendSet = new Set(entry.pendingAdmissionIds)
+        for (const aid of admList) {
+          if (!pendSet.has(aid) && quotaPersistence.canOmitFromPending(sid, aid, entry) !== true) {
+            entry.pendingAdmissionIds.push(aid)
+            pendSet.add(aid)
+          }
+        }
+      }
+      if (entry.stopByAdmission || entry.pendingAdmissionIds.length > 0) {
+        entry.externalTransportStopConfirmed = deriveSessionStopConfirmed(entry)
       }
       if (!pendingListValid) {
         entry.faulted = true
@@ -615,6 +630,12 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         ...entry,
         admissionIds: [...entry.admissionIds],
         pendingAdmissionIds: [...entry.pendingAdmissionIds],
+        ...(Array.isArray(entry.recoveredAdmissionIds) && entry.recoveredAdmissionIds.length > 0
+          ? { recoveredAdmissionIds: [...entry.recoveredAdmissionIds] }
+          : {}),
+        ...(entry.stopByAdmission && typeof entry.stopByAdmission === 'object'
+          ? { stopByAdmission: { ...entry.stopByAdmission } }
+          : {}),
       }
     }
     return out
@@ -1097,10 +1118,16 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         const ce = candidateObj[sid]
         const isPending = Array.isArray(ce.pendingAdmissionIds) && ce.pendingAdmissionIds.includes(admissionId)
         const wasKnown = Array.isArray(ce.admissionIds) && ce.admissionIds.includes(admissionId)
-        const alreadySettled = Boolean(alreadyTerminal || (!isPending && (wasKnown || alreadyClosed)))
-        if (alreadySettled) {
-          if (externalTransportStopConfirmed === true && ce.externalTransportStopConfirmed !== true) {
-            ce.externalTransportStopConfirmed = true
+        if (!isPending) {
+          // Never let a replay or an ordinary/prior admission alter stop status of active pending admissions.
+          if (
+            wasKnown
+            && ce.pendingAdmissionIds.length === 0
+            && externalTransportStopConfirmed === true
+            && ce.stopByAdmission?.[admissionId] !== true
+          ) {
+            ce.stopByAdmission = { ...(ce.stopByAdmission || {}), [admissionId]: true }
+            ce.externalTransportStopConfirmed = deriveSessionStopConfirmed(ce)
             ce.updatedAt = Date.now()
             const saved = persistCurrent(true, candidateObj)
             if (!saved.ok) {
@@ -1111,14 +1138,16 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           }
           return { ok: true }
         }
+        ce.stopByAdmission = { ...(ce.stopByAdmission || {}) }
+        if (externalTransportStopConfirmed === true) {
+          ce.stopByAdmission[admissionId] = true
+        } else if (externalTransportStopConfirmed === false && ce.stopByAdmission[admissionId] !== true) {
+          ce.stopByAdmission[admissionId] = false
+        }
         if (!cancelRequested && settlePending) {
           ce.pendingAdmissionIds = ce.pendingAdmissionIds.filter((id) => id !== admissionId)
         }
-        if (externalTransportStopConfirmed === true) {
-          ce.externalTransportStopConfirmed = true
-        } else if (externalTransportStopConfirmed === false && ce.externalTransportStopConfirmed !== true) {
-          ce.externalTransportStopConfirmed = false
-        }
+        ce.externalTransportStopConfirmed = deriveSessionStopConfirmed(ce)
         ce.updatedAt = Date.now()
         const saved = persistCurrent(true, candidateObj)
         if (!saved.ok) {
@@ -1159,12 +1188,23 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       // Save-before-unlock: build a candidate snapshot without mutating live state.
       const candidateObj = serializeControlledSessions()
       const candidateEntry = candidateObj[targetSid]
+      const recoveredIds = Array.isArray(candidateEntry.pendingAdmissionIds) ? [...candidateEntry.pendingAdmissionIds] : []
+      if (recoveredIds.length > 0) {
+        const existingRec = Array.isArray(candidateEntry.recoveredAdmissionIds) ? candidateEntry.recoveredAdmissionIds : []
+        candidateEntry.recoveredAdmissionIds = Array.from(new Set([...existingRec, ...recoveredIds]))
+        if (confirmExternalStop === true) {
+          candidateEntry.stopByAdmission = { ...(candidateEntry.stopByAdmission || {}) }
+          for (const aid of recoveredIds) candidateEntry.stopByAdmission[aid] = true
+        }
+      }
       candidateEntry.locked = false
       candidateEntry.coldStartLocked = false
       candidateEntry.faulted = false
       candidateEntry.lockReason = null
-      if (confirmExternalStop === true) candidateEntry.externalTransportStopConfirmed = true
       candidateEntry.pendingAdmissionIds = []
+      candidateEntry.externalTransportStopConfirmed = confirmExternalStop === true
+        ? true
+        : deriveSessionStopConfirmed(candidateEntry)
       candidateEntry.recoveredAt = Date.now()
       candidateEntry.recoveryReason = cleanReason.slice(0, 240)
       candidateEntry.updatedAt = Date.now()

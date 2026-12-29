@@ -193,7 +193,41 @@ export default class OrchestratorService extends Service {
           maxUsed,
         }
       }
-      const initialQuota = this.quotaStore ? await this.quotaStore.load({ receiptSummary: getReceiptSummary() }) : {}
+      const canOmitFromPending = strictAdmissionGate
+        ? (sid, aid, entry) => {
+            // Proof B: explicit owner/operator session recovery for this exact admission ID.
+            if (
+              Array.isArray(entry?.recoveredAdmissionIds)
+              && entry.recoveredAdmissionIds.includes(aid)
+              && typeof entry?.recoveredAt === 'number'
+              && typeof entry?.recoveryReason === 'string'
+              && entry.recoveryReason.trim().length >= 3
+              && (entry?.stopByAdmission?.[aid] === true || entry?.externalTransportStopConfirmed === true)
+            ) {
+              return true
+            }
+            // Proof A: complete receipt closure, confirmed stop, and valid telemetry step link.
+            if (receiptLoadFailed || this.telemetry.walReadFault) return false
+            const sum = this.admissionReceipts.getSummary(aid)
+            if (!sum || sum.complete !== true || !sum.closure || sum.closure.sessionId !== sid) return false
+            const stopMap = entry?.stopByAdmission
+            const stopOk = (stopMap && typeof stopMap === 'object' && Object.hasOwn(stopMap, aid))
+              ? stopMap[aid] === true
+              : entry?.externalTransportStopConfirmed === true
+            if (!stopOk) return false
+            const check = this.telemetry.canLinkAdmissionToStep({
+              sessionId: sid,
+              seq: sum.closure.seq,
+              admissionId: aid,
+              reservationId: sum.closure.reservationId,
+              attemptId: sum.closure.attemptId,
+            })
+            return Boolean(check?.ok)
+          }
+        : null
+      const initialQuota = this.quotaStore
+        ? await this.quotaStore.load({ receiptSummary: getReceiptSummary(), canOmitFromPending })
+        : {}
       const initFaults = []
       if (strictAdmissionGate) {
         if (!this.config.persistHostQuota) initFaults.push('STRICT_MISSING_QUOTA_PERSISTENCE')
@@ -213,6 +247,7 @@ export default class OrchestratorService extends Service {
           admissionId: a.admissionId,
           sessionId: a.sessionId || null,
         })),
+        canOmitFromPending,
         initFaults,
         hasPersistHostQuota: Boolean(this.config.persistHostQuota && this.quotaStore),
         ...(initFaultReason ? { initFaultReason } : {}),
@@ -226,7 +261,9 @@ export default class OrchestratorService extends Service {
         onAdmissionHandoff: (handoff) => this.admissionReceipts.recordAdmission(handoff),
         onSidecarFaultUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) } : undefined,
         verifyPersisted: this.quotaStore ? (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed) : undefined,
-        recoverLock: this.quotaStore ? (opts) => this.quotaStore.recoverLock({ ...opts, receiptSummary: getReceiptSummary() }) : undefined,
+        recoverLock: this.quotaStore
+          ? (opts) => this.quotaStore.recoverLock({ ...opts, receiptSummary: getReceiptSummary(), canOmitFromPending })
+          : undefined,
         onRecover: this.quotaStore ? () => {
           this.quotaStore.writeFault = false
           this.quotaStore.writeFaultReason = null

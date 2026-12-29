@@ -468,8 +468,9 @@ test('Matrix QA09: locking controlled session during pending userQuestions.ask p
   const { OrchestratorController } = await import('../src/state-machine.js')
   const { OrchestratorStore } = await import('../src/storage.js')
   const dir = await mkdtemp(join(tmpdir(), 'dsh-mat-qa09-'))
+  let store = null
   try {
-    const store = new OrchestratorStore({ storageDir: dir })
+    store = new OrchestratorStore({ storageDir: dir })
     await store.load()
     store.updateGlobal({
       defaultEnabled: true,
@@ -504,6 +505,7 @@ test('Matrix QA09: locking controlled session during pending userQuestions.ask p
     assert.equal(spawnCalls, 0)
     assert.equal(sendCalls, 0)
   } finally {
-    await rm(dir, { recursive: true, force: true })
+    await store?.flush?.().catch(() => {})
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 })
   }
 })

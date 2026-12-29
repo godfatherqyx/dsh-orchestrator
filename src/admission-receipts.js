@@ -9,6 +9,15 @@ function cleanStr(v, max = 200) {
   return s && s.length <= max ? s : null
 }
 
+function validateOptionalStr(v, max = 200) {
+  if (v === undefined || v === null) return { valid: true, value: null }
+  if (typeof v !== 'string') return { valid: false, value: null }
+  const s = v.trim()
+  return s.length > 0 && s.length <= max
+    ? { valid: true, value: s }
+    : { valid: false, value: null }
+}
+
 function normalizeUsage(u) {
   if (!u || typeof u !== 'object' || Array.isArray(u)) return null
   const pick = (a, b) => {
@@ -92,15 +101,25 @@ export class AdmissionReceiptLedger {
         this._ingestAttempt(rec)
       } else if (rec?.type === 'stream_close' && HEX64.test(rec.admissionId || '')) {
         this._ingestClose(rec)
+      } else {
+        this.conflicts.push({ kind: 'malformed_record' })
+        if (HEX64.test(rec?.admissionId || '') && this.admissions.has(rec.admissionId)) {
+          this.admissions.get(rec.admissionId).conflict = true
+        }
       }
     }
     return { ok: true, count }
   }
 
   _ingestAdmission(rec, { persisted = true } = {}) {
+    const sidCheck = validateOptionalStr(rec.sessionId, 200)
+    const cidCheck = validateOptionalStr(rec.callerRequestId, 200)
+    const usedValid = rec.used === undefined || rec.used === null || (Number.isSafeInteger(rec.used) && rec.used >= 0)
+    const recUsed = usedValid && Number.isSafeInteger(rec.used) ? rec.used : null
+    const recInvalid = !sidCheck.valid || !cidCheck.valid || !usedValid
     const prev = this.admissions.get(rec.admissionId)
     if (prev) {
-      if (prev.sessionId !== rec.sessionId || prev.used !== rec.used || prev.auditPersisted !== rec.auditPersisted) {
+      if (recInvalid || prev.conflict || prev.sessionId !== sidCheck.value || prev.used !== recUsed || prev.auditPersisted !== (rec.auditPersisted === true)) {
         this.conflicts.push({ kind: 'admission_conflict', admissionId: rec.admissionId })
         prev.conflict = true
       }
@@ -109,11 +128,11 @@ export class AdmissionReceiptLedger {
     }
     const entry = {
       admissionId: rec.admissionId,
-      callerRequestId: cleanStr(rec.callerRequestId),
-      used: typeof rec.used === 'number' && Number.isSafeInteger(rec.used) ? rec.used : null,
+      callerRequestId: cidCheck.value,
+      used: recUsed,
       remaining: typeof rec.remaining === 'number' && Number.isSafeInteger(rec.remaining) ? rec.remaining : null,
       blocked: typeof rec.blocked === 'number' && Number.isSafeInteger(rec.blocked) ? rec.blocked : null,
-      sessionId: cleanStr(rec.sessionId),
+      sessionId: sidCheck.value,
       provider: cleanStr(rec.provider),
       model: cleanStr(rec.model),
       reasoningEffort: cleanStr(rec.reasoningEffort),
@@ -121,7 +140,10 @@ export class AdmissionReceiptLedger {
       auditPersisted: rec.auditPersisted === true,
       receiptPersisted: persisted === true && rec.receiptPersisted !== false,
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
-      conflict: false,
+      conflict: recInvalid,
+    }
+    if (recInvalid) {
+      this.conflicts.push({ kind: 'invalid_admission', admissionId: rec.admissionId })
     }
     this.admissions.set(rec.admissionId, entry)
     return entry
@@ -129,6 +151,14 @@ export class AdmissionReceiptLedger {
 
   _ingestAttempt(rec) {
     const tid = rec.transportAttemptId
+    const admValid = typeof rec.admissionId === 'string' && HEX64.test(rec.admissionId)
+    const resCheck = validateOptionalStr(rec.reservationId, 200)
+    const sidCheck = validateOptionalStr(rec.sessionId, 200)
+    const retryCheck = validateOptionalStr(rec.retryOf, 200)
+    const intentCheck = validateOptionalStr(rec.intent, 64)
+    const normUsage = normalizeUsage(rec.usage)
+    const usageInvalid = rec.usage !== undefined && rec.usage !== null && normUsage === null
+    const recInvalid = !admValid || !resCheck.valid || !resCheck.value || !sidCheck.valid || !retryCheck.valid || !intentCheck.valid || usageInvalid
     const normRoute = rec.route && typeof rec.route === 'object'
       ? {
           provider: cleanStr(rec.route.provider),
@@ -136,35 +166,48 @@ export class AdmissionReceiptLedger {
           reasoningEffort: cleanStr(rec.route.reasoningEffort),
         }
       : null
-    const normUsage = normalizeUsage(rec.usage)
     if (this.transportAttempts.has(tid)) {
       const prev = this.transportAttempts.get(tid)
-      const sameSig = prev.admissionId === rec.admissionId
-        && prev.reservationId === rec.reservationId
-        && (prev.retryOf || null) === (cleanStr(rec.retryOf) || null)
-        && (prev.intent || null) === (cleanStr(rec.intent, 64) || null)
+      const sameSig = !recInvalid
+        && !prev.conflict
+        && prev.admissionId === rec.admissionId
+        && prev.reservationId === resCheck.value
+        && (prev.sessionId || null) === sidCheck.value
+        && (prev.retryOf || null) === retryCheck.value
+        && (prev.intent || null) === intentCheck.value
         && JSON.stringify(prev.route) === JSON.stringify(normRoute)
         && JSON.stringify(prev.usage) === JSON.stringify(normUsage)
       if (!sameSig) {
-        this.conflicts.push({ kind: 'transport_attempt_conflict', transportAttemptId: tid })
+        this.conflicts.push({
+          kind: recInvalid ? (!retryCheck.valid ? 'invalid_retry_of' : 'invalid_transport_attempt') : 'transport_attempt_conflict',
+          transportAttemptId: tid,
+        })
         prev.conflict = true
+        if (admValid && rec.admissionId !== prev.admissionId) {
+          let otherBucket = this.attemptsByAdmission.get(rec.admissionId)
+          if (!otherBucket) {
+            otherBucket = []
+            this.attemptsByAdmission.set(rec.admissionId, otherBucket)
+          }
+          otherBucket.push({ ...prev, admissionId: rec.admissionId, conflict: true })
+        }
       }
       return prev
     }
-    const invalidRetryOf = rec.retryOf !== undefined && rec.retryOf !== null && !cleanStr(rec.retryOf, 200)
     const entry = {
       admissionId: rec.admissionId,
-      reservationId: rec.reservationId,
+      reservationId: resCheck.value,
+      sessionId: sidCheck.value,
       transportAttemptId: tid,
-      retryOf: cleanStr(rec.retryOf),
-      intent: cleanStr(rec.intent, 64),
+      retryOf: retryCheck.value,
+      intent: intentCheck.value,
       route: normRoute,
       usage: normUsage,
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
-      conflict: invalidRetryOf,
+      conflict: recInvalid,
     }
-    if (invalidRetryOf) {
-      this.conflicts.push({ kind: 'invalid_retry_of', transportAttemptId: tid })
+    if (recInvalid) {
+      this.conflicts.push({ kind: !retryCheck.valid ? 'invalid_retry_of' : 'invalid_transport_attempt', transportAttemptId: tid })
     }
     this.transportAttempts.set(tid, entry)
     let bucket = this.attemptsByAdmission.get(entry.admissionId)

@@ -456,6 +456,15 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       }
       mergeOutcomeMap(prevArch?.attemptOutcomes)
       mergeOutcomeMap(evicted.attemptOutcomes)
+      const pinnedSet = new Set()
+      for (const srcList of [prevArch?.pinnedAttemptIds, evicted.pinnedAttemptIds]) {
+        if (!Array.isArray(srcList)) continue
+        for (const id of srcList) {
+          if (typeof id === 'string' && id.length > 0 && id.length <= 200) pinnedSet.add(id)
+        }
+      }
+      const archivedPinned = [...pinnedSet].slice(-5000)
+      const archivedOutcomesEvicted = Boolean(prevArch?.attemptOutcomesEvicted || evicted.attemptOutcomesEvicted)
       data.archivedLedgers[k] = {
         updatedAt: ledgerNum(evicted.updatedAt) || Date.now(),
         prunedBuckets: ledgerBuckets,
@@ -464,6 +473,8 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         ...(trimmedWalKeys.length > 0 ? { foldedWalKeys: trimmedWalKeys } : {}),
         ...(Object.keys(trimmedWalSignatures).length > 0 ? { foldedWalSignatures: trimmedWalSignatures } : {}),
         ...(Object.keys(archivedOutcomes).length > 0 ? { attemptOutcomes: archivedOutcomes } : {}),
+        ...(archivedPinned.length > 0 ? { pinnedAttemptIds: archivedPinned } : {}),
+        ...(archivedOutcomesEvicted ? { attemptOutcomesEvicted: true } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
         ...(parentId ? { parentSessionId: parentId } : {}),
         ...((evicted.cumulativeIncomplete || prevArch?.cumulativeIncomplete) ? { cumulativeIncomplete: true } : {}),

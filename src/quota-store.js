@@ -1,7 +1,7 @@
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, copyFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { defaultStorageDir, isValidSessionId } from './storage.js'
 
 export const HOST_QUOTA_SCHEMA_VERSION = 1
@@ -120,6 +120,17 @@ function extractVerifiedControlledSessionsFromObject(parsed) {
         return { ok: false, sessions: Object.create(null) }
       }
     }
+    if (val.recoveredAdmissionIds !== undefined && !isValidHexIdArray(val.recoveredAdmissionIds)) {
+      return { ok: false, sessions: Object.create(null) }
+    }
+    if (val.stopByAdmission !== undefined) {
+      if (!isPlainObject(val.stopByAdmission)) return { ok: false, sessions: Object.create(null) }
+      for (const [aid, flag] of Object.entries(val.stopByAdmission)) {
+        if (!ADMISSION_HEX_RE.test(aid) || typeof flag !== 'boolean') {
+          return { ok: false, sessions: Object.create(null) }
+        }
+      }
+    }
     if (
       val.externalTransportStopConfirmed !== undefined
       && val.externalTransportStopConfirmed !== null
@@ -131,6 +142,57 @@ function extractVerifiedControlledSessionsFromObject(parsed) {
   return { ok: true, sessions: sanitizeControlledSessions(parsed.controlledSessions) }
 }
 
+export function deriveSessionStopConfirmed(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  const stopMap = isPlainObject(entry.stopByAdmission) ? entry.stopByAdmission : null
+  const pend = Array.isArray(entry.pendingAdmissionIds) ? entry.pendingAdmissionIds : []
+  if (pend.length > 0) {
+    if (stopMap) {
+      if (pend.some((id) => stopMap[id] === false)) return false
+      if (pend.every((id) => stopMap[id] === true)) return true
+    }
+    return entry.externalTransportStopConfirmed === false ? false : null
+  }
+  const lastAid = Array.isArray(entry.admissionIds) && entry.admissionIds.length > 0
+    ? entry.admissionIds[entry.admissionIds.length - 1]
+    : null
+  if (lastAid && stopMap && Object.hasOwn(stopMap, lastAid)) {
+    return Boolean(stopMap[lastAid])
+  }
+  return entry.externalTransportStopConfirmed === true
+    ? true
+    : (entry.externalTransportStopConfirmed === false ? false : null)
+}
+
+function reconcileControlledSessionsMap(sessionsMap, canOmitFromPending) {
+  if (typeof canOmitFromPending !== 'function' || !isPlainObject(sessionsMap)) return false
+  let anyRestored = false
+  for (const [sid, entry] of Object.entries(sessionsMap)) {
+    if (!isValidSessionId(sid) || !isPlainObject(entry)) continue
+    const pend = Array.isArray(entry.pendingAdmissionIds) ? entry.pendingAdmissionIds : []
+    const pendSet = new Set(pend)
+    const adms = Array.isArray(entry.admissionIds) ? entry.admissionIds : []
+    let restored = false
+    for (const aid of adms) {
+      if (pendSet.has(aid)) continue
+      if (canOmitFromPending(sid, aid, entry) !== true) {
+        pend.push(aid)
+        pendSet.add(aid)
+        restored = true
+      }
+    }
+    if (restored) {
+      entry.pendingAdmissionIds = pend
+      entry.coldStartLocked = true
+      entry.locked = true
+      entry.lockReason = entry.lockReason || 'COLD_START_LOCKED'
+      entry.externalTransportStopConfirmed = deriveSessionStopConfirmed(entry)
+      anyRestored = true
+    }
+  }
+  return anyRestored
+}
+
 function mergeControlledSessionsMap(base, extra) {
   const merged = sanitizeControlledSessions(base)
   const add = sanitizeControlledSessions(extra)
@@ -139,19 +201,36 @@ function mergeControlledSessionsMap(base, extra) {
     if (!prev) {
       merged[sid] = entry
     } else {
-      merged[sid] = {
+      const mergedStop = Object.create(null)
+      for (const src of [prev.stopByAdmission, entry.stopByAdmission]) {
+        if (!isPlainObject(src)) continue
+        for (const [aid, flag] of Object.entries(src)) {
+          if (!ADMISSION_HEX_RE.test(aid) || typeof flag !== 'boolean') continue
+          mergedStop[aid] = mergedStop[aid] === true || flag === true
+        }
+      }
+      const next = {
         ...prev,
         locked: Boolean(prev.locked || entry.locked),
         coldStartLocked: Boolean(prev.coldStartLocked || entry.coldStartLocked),
         faulted: Boolean(prev.faulted || entry.faulted),
         lockReason: prev.lockReason || entry.lockReason || null,
-        externalTransportStopConfirmed: prev.externalTransportStopConfirmed === true || entry.externalTransportStopConfirmed === true
-          ? true
-          : (prev.externalTransportStopConfirmed ?? entry.externalTransportStopConfirmed ?? null),
         admissionIds: sanitizeIdList([...prev.admissionIds, ...entry.admissionIds], 200),
         pendingAdmissionIds: sanitizeIdList([...prev.pendingAdmissionIds, ...entry.pendingAdmissionIds], 0),
         updatedAt: Math.max(prev.updatedAt || 0, entry.updatedAt || 0),
       }
+      const recIds = sanitizeIdList([
+        ...(Array.isArray(prev.recoveredAdmissionIds) ? prev.recoveredAdmissionIds : []),
+        ...(Array.isArray(entry.recoveredAdmissionIds) ? entry.recoveredAdmissionIds : []),
+      ], 0)
+      if (recIds.length > 0) next.recoveredAdmissionIds = recIds
+      if (Object.keys(mergedStop).length > 0) next.stopByAdmission = mergedStop
+      next.externalTransportStopConfirmed = Object.keys(mergedStop).length > 0
+        ? deriveSessionStopConfirmed(next)
+        : (prev.externalTransportStopConfirmed === true || entry.externalTransportStopConfirmed === true
+            ? true
+            : (prev.externalTransportStopConfirmed ?? entry.externalTransportStopConfirmed ?? null))
+      merged[sid] = next
     }
   }
   return merged
@@ -176,6 +255,21 @@ export function sanitizeControlledSessions(raw) {
       // Never silently truncate unsettled pending admissions!
       pendingAdmissionIds: sanitizeIdList(val.pendingAdmissionIds, 0),
       updatedAt: typeof val.updatedAt === 'number' && Number.isFinite(val.updatedAt) ? val.updatedAt : Date.now(),
+    }
+    const recIds = sanitizeIdList(val.recoveredAdmissionIds, 0)
+    if (recIds.length > 0) entry.recoveredAdmissionIds = recIds
+    if (isPlainObject(val.stopByAdmission)) {
+      const keepSet = new Set([...entry.admissionIds, ...entry.pendingAdmissionIds])
+      const stopOut = {}
+      const keys = Object.keys(val.stopByAdmission)
+      for (const aid of keys) {
+        if (!ADMISSION_HEX_RE.test(aid) || typeof val.stopByAdmission[aid] !== 'boolean') continue
+        if (keepSet.has(aid) || keys.length <= 400) stopOut[aid] = val.stopByAdmission[aid]
+      }
+      if (Object.keys(stopOut).length > 0) entry.stopByAdmission = stopOut
+    }
+    if (entry.stopByAdmission || (entry.pendingAdmissionIds.length > 0 && val.externalTransportStopConfirmed === null)) {
+      entry.externalTransportStopConfirmed = deriveSessionStopConfirmed(entry)
     }
     if (typeof val.recoveredAt === 'number' && Number.isFinite(val.recoveredAt)) {
       entry.recoveredAt = val.recoveredAt
@@ -364,7 +458,27 @@ export class HostQuotaStore {
     }
   }
 
-  async load({ receiptSummary = null } = {}) {
+  _resolveTrustedBackupPath(candidatePath) {
+    if (typeof candidatePath !== 'string' || !candidatePath.trim()) return null
+    try {
+      const ledgerDir = dirname(this.filePath)
+      const expectedDir = realpathSync(ledgerDir)
+      const expectedPrefix = `${basename(this.filePath)}.corrupt-`
+      const base = basename(candidatePath)
+      if (!base.startsWith(expectedPrefix) || base.includes('/') || base.includes('\\') || base.includes('..')) {
+        return null
+      }
+      if (resolve(ledgerDir, base) !== resolve(candidatePath)) return null
+      const st = lstatSync(candidatePath)
+      if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1) return null
+      if (realpathSync(dirname(candidatePath)) !== expectedDir) return null
+      return resolve(candidatePath)
+    } catch {
+      return null
+    }
+  }
+
+  async load({ receiptSummary = null, canOmitFromPending = null } = {}) {
     this.corrupt = false
     this.corruptBackupPath = null
     this.corruptControlledUnverified = false
@@ -374,11 +488,21 @@ export class HostQuotaStore {
     this.writeFaultReason = null
     const sidecar = this._readSidecarFaultSync()
     const sidecarBlocked = Number.isSafeInteger(sidecar?.blocked) && sidecar.blocked >= 0 ? sidecar.blocked : 0
+    const sidecarUsed = Number.isSafeInteger(sidecar?.usedFloor) && sidecar.usedFloor >= 0 ? sidecar.usedFloor : 0
+    const auditSummary = this.readAuditSummarySync()
     let raw
     try {
       raw = await readFile(this.filePath, 'utf8')
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        const witnessFloor = Math.max(
+          0,
+          sidecarUsed,
+          auditSummary.count,
+          auditSummary.maxUsed,
+          Number.isSafeInteger(receiptSummary?.count) && receiptSummary.count >= 0 ? receiptSummary.count : 0,
+          Number.isSafeInteger(receiptSummary?.maxUsed) && receiptSummary.maxUsed >= 0 ? receiptSummary.maxUsed : 0,
+        )
         if (sidecar && sidecar.readFault) {
           this.readFault = true
           this.writeFault = true
@@ -392,13 +516,13 @@ export class HostQuotaStore {
             protectDiskLedger: true,
             writeFault: true,
             writeFaultReason: this.writeFaultReason,
-            used: Number.isSafeInteger(sidecar.usedFloor) && sidecar.usedFloor >= 0 ? sidecar.usedFloor : 0,
+            used: witnessFloor,
             blocked: sidecarBlocked,
             events: [],
           }
         }
-        this._lastTrustedIdentity = { missing: true, used: 0, dev: null, ino: null }
-        return { corrupt: false, corruptBackupPath: null, readFault: false, protectDiskLedger: false, writeFault: false, writeFaultReason: null, used: 0, blocked: 0, events: [] }
+        this._lastTrustedIdentity = { missing: true, used: witnessFloor, dev: null, ino: null }
+        return { corrupt: false, corruptBackupPath: null, readFault: false, protectDiskLedger: false, writeFault: false, writeFaultReason: null, used: witnessFloor, blocked: 0, events: [] }
       }
       // Unreadable file (e.g. EACCES, EPERM, EBUSY, EIO): fail closed WITHOUT touching/overwriting filePath.
       this.readFault = true
@@ -428,13 +552,19 @@ export class HostQuotaStore {
       }
       if (parsed.schemaVersion === HOST_QUOTA_SCHEMA_VERSION && parsed.corruptLocked === true) {
         this.corrupt = true
-        this.corruptBackupPath = typeof parsed.corruptBackupPath === 'string' ? parsed.corruptBackupPath : null
-        this.corruptControlledUnverified = Boolean(parsed.corruptControlledUnverified)
+        const rawBackupRef = typeof parsed.corruptBackupPath === 'string' ? parsed.corruptBackupPath : null
+        this.corruptBackupPath = this._resolveTrustedBackupPath(rawBackupRef)
+        this.corruptControlledUnverified = Boolean(parsed.corruptControlledUnverified || (rawBackupRef && !this.corruptBackupPath))
         this.lastWriteError = 'corrupt_quota_ledger'
-        const recoveredFloor = Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0
+        const witnessFloor = Math.max(0, sidecarUsed, this._extractUsedFloor(raw, { receiptSummary, auditSummary }))
+        const recoveredFloor = Math.max(
+          Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0,
+          witnessFloor,
+        )
         const recoveredControlled = parsed.recoveredControlledSessions
           ? sanitizeControlledSessions(parsed.recoveredControlledSessions)
           : Object.create(null)
+        reconcileControlledSessionsMap(recoveredControlled, canOmitFromPending)
         this.logger?.warn?.('[dsh-orchestrator] host quota ledger remains corrupt-locked; failing closed')
         return {
           corrupt: true,
@@ -461,9 +591,15 @@ export class HostQuotaStore {
       if (!verifiedCtrl.ok) {
         throw new Error('Invalid host quota controlledSessions schema')
       }
+      const witnessFloor = Math.max(
+        parsed.used,
+        sidecarUsed,
+        this._extractUsedFloor(raw, { receiptSummary, auditSummary }),
+      )
       this.writeFault = Boolean(parsed.writeFault)
       this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
       const controlledSessions = verifiedCtrl.sessions
+      reconcileControlledSessionsMap(controlledSessions, canOmitFromPending)
       if (!this.writeFault) this._recordTrustedIdentity(parsed.used)
       return {
         corrupt: false,
@@ -472,7 +608,7 @@ export class HostQuotaStore {
         protectDiskLedger: false,
         writeFault: this.writeFault,
         writeFaultReason: this.writeFaultReason,
-        used: parsed.used,
+        used: witnessFloor,
         blocked: parsed.blocked,
         events: sanitizeEvents(parsed.events),
         admissions: sanitizeAdmissions(parsed.admissions),
@@ -701,7 +837,7 @@ export class HostQuotaStore {
    * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
    * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
    */
-  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false, receiptSummary = null } = {}) {
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false, receiptSummary = null, canOmitFromPending = null } = {}) {
     const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
     if (cleanReason.length < 3) {
       return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
@@ -714,6 +850,8 @@ export class HostQuotaStore {
     let diskControlledSessions = Object.create(null)
     let needsBackup = false
     let diskIsCorruptSentinel = false
+    let sentinelUnverified = false
+    let rawSentinelBackup = null
     try {
       diskRaw = await readFile(this.filePath, 'utf8')
       try {
@@ -721,6 +859,8 @@ export class HostQuotaStore {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           if (parsed.corruptLocked === true) {
             diskIsCorruptSentinel = true
+            sentinelUnverified = Boolean(parsed.corruptControlledUnverified || this.corruptControlledUnverified)
+            rawSentinelBackup = typeof parsed.corruptBackupPath === 'string' ? parsed.corruptBackupPath : null
             diskUsed = Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0
             diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
             if (parsed.recoveredControlledSessions !== undefined) {
@@ -766,7 +906,16 @@ export class HostQuotaStore {
     }
 
     let backupUsed = 0
-    let backupPath = this.corruptBackupPath
+    let backupPath = this._resolveTrustedBackupPath(this.corruptBackupPath)
+    if (diskIsCorruptSentinel) {
+      const trustedSentinelBackup = this._resolveTrustedBackupPath(rawSentinelBackup)
+      if (requireVerifiedControlled) {
+        if (!rawSentinelBackup || !trustedSentinelBackup || (backupPath && backupPath !== trustedSentinelBackup)) {
+          return { ok: false, error: 'Corrupt sentinel has no trusted verifiable backup ledger; repair original ledger and reload.' }
+        }
+      }
+      backupPath = trustedSentinelBackup || backupPath
+    }
     let backupControlledSessions = Object.create(null)
     let backupRaw = null
     if (needsBackup) {
@@ -802,6 +951,12 @@ export class HostQuotaStore {
         } else if (requireVerifiedControlled) {
           return { ok: false, error: 'Corrupt backup ledger cannot be verified for unresolved controlled sessions; repair original ledger and reload.' }
         }
+      }
+    }
+
+    if (diskIsCorruptSentinel && requireVerifiedControlled) {
+      if (sentinelUnverified || backupRaw === null || !extractVerifiedControlledSessions(backupRaw).ok) {
+        return { ok: false, error: 'Corrupt sentinel backup cannot be verified for unresolved controlled sessions; repair original ledger and reload.' }
       }
     }
 
@@ -878,6 +1033,7 @@ export class HostQuotaStore {
       mergeControlledSessionsMap(diskControlledSessions, backupControlledSessions),
       memControlled,
     )
+    reconcileControlledSessionsMap(mergedControlled, canOmitFromPending)
     const hasMergedControlled = Object.keys(mergedControlled).length > 0
     const payload = JSON.stringify({
       schemaVersion: HOST_QUOTA_SCHEMA_VERSION,
