@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 const HEX64 = /^[0-9a-f]{64}$/
@@ -81,6 +81,20 @@ export class AdmissionReceiptLedger {
       raw = readFileSync(this.filePath, 'utf8')
     } catch (err) {
       if (err && err.code === 'ENOENT') {
+        // On Windows, reading under a non-directory parent path throws ENOENT instead of ENOTDIR.
+        try {
+          if (!statSync(dirname(this.filePath)).isDirectory()) {
+            this.readFault = true
+            this.lastError = err instanceof Error ? err.message : String(err)
+            return { ok: false, error: this.lastError }
+          }
+        } catch (parentErr) {
+          if (parentErr && parentErr.code && parentErr.code !== 'ENOENT') {
+            this.readFault = true
+            this.lastError = parentErr instanceof Error ? parentErr.message : String(parentErr)
+            return { ok: false, error: this.lastError }
+          }
+        }
         return { ok: true, count: 0 }
       }
       this.readFault = true
