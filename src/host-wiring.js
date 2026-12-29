@@ -504,6 +504,8 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   let protectDiskLedger = Boolean(enabled && quotaPersistence?.protectDiskLedger)
   let live = true
   const currentRemaining = () => (corruptLocked || readFaultLocked || writeFault) ? 0 : Math.max(0, (limit ?? 0) - used)
+  let strictAdmissionFaultLocked = false
+  let strictAdmissionFaultReason = null
   const startupFaults = new Set()
   const admissionToOwner = new Map()
   const receiptOwners = new Map()
@@ -513,7 +515,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     for (const [sid, val] of Object.entries(sourceMap)) {
       if (!isValidSessionId(sid) || !val || typeof val !== 'object') continue
       const admList = Array.isArray(val.admissionIds) ? [...val.admissionIds] : []
-      const pendingList = Array.isArray(val.pendingAdmissionIds) ? [...val.pendingAdmissionIds] : []
+      const pendingListValid = Array.isArray(val.pendingAdmissionIds)
+        && val.pendingAdmissionIds.every((id) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id.trim()))
+      const pendingList = pendingListValid ? [...val.pendingAdmissionIds] : []
       const entry = {
         sessionId: sid,
         locked: Boolean(val.locked),
@@ -528,6 +532,13 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         updatedAt: typeof val.updatedAt === 'number' ? val.updatedAt : Date.now(),
         ...(typeof val.recoveredAt === 'number' ? { recoveredAt: val.recoveredAt } : {}),
         ...(typeof val.recoveryReason === 'string' ? { recoveryReason: val.recoveryReason } : {}),
+      }
+      if (!pendingListValid) {
+        entry.faulted = true
+        entry.locked = true
+        entry.coldStartLocked = true
+        entry.lockReason = 'CORRUPT_CONTROLLED_SESSION'
+        if (strictAdmissionGate) startupFaults.add('STRICT_LOAD_FAULT')
       }
       if (applyColdStart && strictAdmissionGate) {
         const hasUnresolved = pendingList.length > 0 || entry.faulted || entry.locked || entry.coldStartLocked
@@ -548,6 +559,21 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       controlledSessions.set(sid, entry)
     }
   }
+  const crossCheckReceiptOwners = () => {
+    if (!strictAdmissionGate) return
+    let conflicted = false
+    for (const [aid, rSid] of receiptOwners.entries()) {
+      const existingOwner = admissionToOwner.get(aid)
+      if (existingOwner && existingOwner !== rSid) {
+        startupFaults.add('STRICT_CONTROLLED_SESSION_CONFLICT')
+        conflicted = true
+      }
+    }
+    if (conflicted) {
+      strictAdmissionFaultLocked = true
+      strictAdmissionFaultReason = [...startupFaults][0]
+    }
+  }
   ingestControlledSessions(quotaPersistence?.controlledSessions, { applyColdStart: true })
   if (Array.isArray(quotaPersistence?.receiptAdmissions)) {
     for (const r of quotaPersistence.receiptAdmissions) {
@@ -560,12 +586,9 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
       } else {
         receiptOwners.set(aid, rSid)
       }
-      const existingOwner = admissionToOwner.get(aid)
-      if (existingOwner && existingOwner !== rSid) {
-        if (strictAdmissionGate) startupFaults.add('STRICT_CONTROLLED_SESSION_CONFLICT')
-      }
     }
   }
+  crossCheckReceiptOwners()
   const activeStreams = new Map() // admissionId -> { sessionId, status, cancelRequestedAt, closedAt, lateReceipts }
   const getOrCreateControlled = (sid) => {
     let entry = controlledSessions.get(sid)
@@ -698,8 +721,6 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
   }
   let recoverDepth = 0
   let recoverQueue = Promise.resolve()
-  let strictAdmissionFaultLocked = false
-  let strictAdmissionFaultReason = null
   if (strictAdmissionGate) {
     if (Array.isArray(quotaPersistence?.initFaults)) {
       for (const f of quotaPersistence.initFaults) {
@@ -1016,6 +1037,16 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
     isRecoveryInProgress() {
       return recoverDepth > 0
     },
+    getStrictLedgerBlockReason() {
+      if (!strictAdmissionGate) return null
+      if (recoverDepth > 0) return 'RECOVERY_IN_PROGRESS'
+      if (startupFaults.has('STRICT_CONTROLLED_SESSION_CONFLICT')) return 'CONTROLLED_SESSION_CONFLICT'
+      if (strictReceiptLoadFailed || startupFaults.has('STRICT_RECEIPT_READ_FAULT')) return 'RECEIPT_NOT_LOADED'
+      if (startupFaults.has('STRICT_TELEMETRY_WAL_READ_FAULT')) return 'TELEMETRY_NOT_LOADED'
+      if (readFaultLocked || corruptLocked || protectDiskLedger) return 'QUOTA_NOT_LOADED'
+      if (writeFault) return 'QUOTA_WRITE_FAULT'
+      return null
+    },
     getControlledSessionState(sid = controlledSessionId) {
       const targetSid = typeof sid === 'string' && isValidSessionId(sid) ? sid : controlledSessionId
       const entry = targetSid ? controlledSessions.get(targetSid) : null
@@ -1049,21 +1080,43 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
         existing.lateReceipts += 1
       }
     },
-    notifyAdmissionClosed({ admissionId, cancelRequested = false, settlePending = true, externalTransportStopConfirmed = null } = {}) {
-      if (recoverDepth > 0) return { ok: false, reason: 'RECOVERY_IN_PROGRESS' }
+    notifyAdmissionClosed({ admissionId, cancelRequested = false, settlePending = true, externalTransportStopConfirmed = null, alreadyClosed = false } = {}) {
+      const blockReason = this.getStrictLedgerBlockReason()
+      if (blockReason) return { ok: false, reason: blockReason }
       if (typeof admissionId !== 'string' || !admissionId) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
+      const quotaOwner = admissionToOwner.get(admissionId) || null
+      const receiptOwner = receiptOwners.get(admissionId) || null
+      if (strictAdmissionGate && quotaOwner && receiptOwner && quotaOwner !== receiptOwner) {
+        return { ok: false, reason: 'CONTROLLED_SESSION_CONFLICT' }
+      }
       const rec = activeStreams.get(admissionId)
       const alreadyTerminal = rec?.status === 'terminal'
-      const sid = admissionToOwner.get(admissionId) || receiptOwners.get(admissionId) || rec?.sessionId || null
+      const sid = quotaOwner || receiptOwner || rec?.sessionId || null
       if (sid && controlledSessions.has(sid)) {
         const candidateObj = serializeControlledSessions()
         const ce = candidateObj[sid]
+        const isPending = Array.isArray(ce.pendingAdmissionIds) && ce.pendingAdmissionIds.includes(admissionId)
+        const wasKnown = Array.isArray(ce.admissionIds) && ce.admissionIds.includes(admissionId)
+        const alreadySettled = Boolean(alreadyTerminal || (!isPending && (wasKnown || alreadyClosed)))
+        if (alreadySettled) {
+          if (externalTransportStopConfirmed === true && ce.externalTransportStopConfirmed !== true) {
+            ce.externalTransportStopConfirmed = true
+            ce.updatedAt = Date.now()
+            const saved = persistCurrent(true, candidateObj)
+            if (!saved.ok) {
+              const code = saved.err?.code === 'QUOTA_WRITE_FAULT' ? 'QUOTA_WRITE_FAULT' : 'CLOSE_PERSIST_FAILED'
+              return { ok: false, reason: code }
+            }
+            controlledSessions.set(sid, ce)
+          }
+          return { ok: true }
+        }
         if (!cancelRequested && settlePending) {
           ce.pendingAdmissionIds = ce.pendingAdmissionIds.filter((id) => id !== admissionId)
         }
         if (externalTransportStopConfirmed === true) {
           ce.externalTransportStopConfirmed = true
-        } else if (externalTransportStopConfirmed === false && !alreadyTerminal && !(cancelRequested && ce.externalTransportStopConfirmed === true)) {
+        } else if (externalTransportStopConfirmed === false && ce.externalTransportStopConfirmed !== true) {
           ce.externalTransportStopConfirmed = false
         }
         ce.updatedAt = Date.now()
@@ -1173,6 +1226,7 @@ function bindHostAttemptLimit(ctx, limit, quotaPersistence = null) {
           controlledSessions.clear()
           admissionToOwner.clear()
           ingestControlledSessions(res.controlledSessions, { applyColdStart: true })
+          crossCheckReceiptOwners()
         }
         for (let i = 1; i <= deltaBlocked; i += 1) {
           if (events.length === 20) events.shift()

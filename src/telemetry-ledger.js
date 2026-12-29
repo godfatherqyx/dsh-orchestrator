@@ -434,6 +434,28 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
       for (const fk of trimmedWalKeys) {
         if (Object.hasOwn(foldedWalSignatures, fk)) trimmedWalSignatures[fk] = foldedWalSignatures[fk]
       }
+      const archivedOutcomes = Object.create(null)
+      const mergeOutcomeMap = (src) => {
+        if (!src || typeof src !== 'object' || Array.isArray(src)) return
+        for (const [aid, out] of Object.entries(src)) {
+          if (!aid || aid === '__proto__' || aid === 'constructor' || aid === 'prototype') continue
+          if (!out || typeof out !== 'object') continue
+          const prev = archivedOutcomes[aid]
+          if (!prev) {
+            if (out.kind === 'abandoned' || out.kind === 'conflict') {
+              archivedOutcomes[aid] = { kind: out.kind }
+            } else if (out.kind === 'committed' && Number.isSafeInteger(out.seq) && out.seq >= 0) {
+              archivedOutcomes[aid] = { kind: 'committed', seq: out.seq }
+            }
+          } else if (prev.kind === 'conflict') {
+            continue
+          } else if (prev.kind !== out.kind || (prev.kind === 'committed' && prev.seq !== out.seq)) {
+            archivedOutcomes[aid] = { kind: 'conflict' }
+          }
+        }
+      }
+      mergeOutcomeMap(prevArch?.attemptOutcomes)
+      mergeOutcomeMap(evicted.attemptOutcomes)
       data.archivedLedgers[k] = {
         updatedAt: ledgerNum(evicted.updatedAt) || Date.now(),
         prunedBuckets: ledgerBuckets,
@@ -441,6 +463,7 @@ export function pruneTelemetrySessions(data, { maxSessions, maxArchivedLedgers, 
         prunedStepCount,
         ...(trimmedWalKeys.length > 0 ? { foldedWalKeys: trimmedWalKeys } : {}),
         ...(Object.keys(trimmedWalSignatures).length > 0 ? { foldedWalSignatures: trimmedWalSignatures } : {}),
+        ...(Object.keys(archivedOutcomes).length > 0 ? { attemptOutcomes: archivedOutcomes } : {}),
         ...(foldedChildIds.length > 0 ? { foldedChildIds } : {}),
         ...(parentId ? { parentSessionId: parentId } : {}),
         ...((evicted.cumulativeIncomplete || prevArch?.cumulativeIncomplete) ? { cumulativeIncomplete: true } : {}),

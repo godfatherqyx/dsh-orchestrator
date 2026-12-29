@@ -182,7 +182,18 @@ export default class OrchestratorService extends Service {
       : null
     let quotaPersistence = null
     if (strictAdmissionGate || (this.quotaStore && this.config.maxHostModelAttempts !== undefined)) {
-      const initialQuota = this.quotaStore ? await this.quotaStore.load() : {}
+      const getReceiptSummary = () => {
+        let maxUsed = 0
+        for (const adm of this.admissionReceipts.admissions.values()) {
+          if (Number.isSafeInteger(adm?.used) && adm.used > maxUsed) maxUsed = adm.used
+        }
+        return {
+          ok: !receiptLoadFailed && !this.admissionReceipts.conflicts.some((c) => c.kind === 'corrupt_line'),
+          count: this.admissionReceipts.admissions.size,
+          maxUsed,
+        }
+      }
+      const initialQuota = this.quotaStore ? await this.quotaStore.load({ receiptSummary: getReceiptSummary() }) : {}
       const initFaults = []
       if (strictAdmissionGate) {
         if (!this.config.persistHostQuota) initFaults.push('STRICT_MISSING_QUOTA_PERSISTENCE')
@@ -215,7 +226,7 @@ export default class OrchestratorService extends Service {
         onAdmissionHandoff: (handoff) => this.admissionReceipts.recordAdmission(handoff),
         onSidecarFaultUpdate: this.quotaStore ? (snapshot) => { this.quotaStore.saveSidecarFaultSync(snapshot) } : undefined,
         verifyPersisted: this.quotaStore ? (expectedUsed) => this.quotaStore.verifyTrustedUncommittedSync(expectedUsed) : undefined,
-        recoverLock: this.quotaStore ? (opts) => this.quotaStore.recoverLock(opts) : undefined,
+        recoverLock: this.quotaStore ? (opts) => this.quotaStore.recoverLock({ ...opts, receiptSummary: getReceiptSummary() }) : undefined,
         onRecover: this.quotaStore ? () => {
           this.quotaStore.writeFault = false
           this.quotaStore.writeFaultReason = null
@@ -295,16 +306,16 @@ export default class OrchestratorService extends Service {
   }
 
   recordAdmissionAttempt(payload) {
-    if (this.#hostStreams?.isRecoveryInProgress?.()) {
-      return { ok: false, reason: 'RECOVERY_IN_PROGRESS' }
+    const blockReason = this.#hostStreams?.getStrictLedgerBlockReason?.()
+    if (blockReason) {
+      return { ok: false, reason: blockReason }
     }
-    const faultState = this.#hostStreams?.getAdmissionFaultState?.()
-    if (faultState?.startupFaults?.includes('STRICT_CONTROLLED_SESSION_CONFLICT')) {
+    const hostOwner = payload?.admissionId ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || null) : null
+    const receiptOwner = payload?.admissionId ? (this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null) : null
+    if (hostOwner && receiptOwner && hostOwner !== receiptOwner) {
       return { ok: false, reason: 'CONTROLLED_SESSION_CONFLICT' }
     }
-    const owner = payload?.admissionId
-      ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null)
-      : null
+    const owner = hostOwner || receiptOwner || null
     if (owner && payload?.sessionId && payload.sessionId !== owner) {
       return { ok: false, reason: 'SESSION_OWNER_MISMATCH' }
     }
@@ -319,16 +330,16 @@ export default class OrchestratorService extends Service {
   }
 
   closeAdmissionStream(payload) {
-    if (this.#hostStreams?.isRecoveryInProgress?.()) {
-      return { ok: false, settled: false, reason: 'RECOVERY_IN_PROGRESS' }
+    const blockReason = this.#hostStreams?.getStrictLedgerBlockReason?.()
+    if (blockReason) {
+      return { ok: false, settled: false, reason: blockReason }
     }
-    const faultState = this.#hostStreams?.getAdmissionFaultState?.()
-    if (faultState?.startupFaults?.includes('STRICT_CONTROLLED_SESSION_CONFLICT')) {
+    const hostOwner = payload?.admissionId ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || null) : null
+    const receiptOwner = payload?.admissionId ? (this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null) : null
+    if (hostOwner && receiptOwner && hostOwner !== receiptOwner) {
       return { ok: false, settled: false, reason: 'CONTROLLED_SESSION_CONFLICT' }
     }
-    const owner = payload?.admissionId
-      ? (this.#hostStreams?.getAdmissionOwner?.(payload.admissionId) || this.admissionReceipts.admissions.get(payload.admissionId)?.sessionId || null)
-      : null
+    const owner = hostOwner || receiptOwner || null
     if (owner && payload?.sessionId && payload.sessionId !== owner) {
       return { ok: false, settled: false, reason: 'SESSION_OWNER_MISMATCH' }
     }
@@ -383,6 +394,7 @@ export default class OrchestratorService extends Service {
         cancelRequested: false,
         settlePending: canSettle,
         externalTransportStopConfirmed: payload.externalTransportStopConfirmed ?? null,
+        alreadyClosed: Boolean(res?.idempotent),
       }) || { ok: true }
     }
     if (notifyRes.ok === false) {

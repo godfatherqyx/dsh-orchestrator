@@ -109,10 +109,22 @@ function extractVerifiedControlledSessionsFromObject(parsed) {
     if (!isValidSessionId(sid) || !isPlainObject(val)) {
       return { ok: false, sessions: Object.create(null) }
     }
+    if (!isValidHexIdArray(val.pendingAdmissionIds)) {
+      return { ok: false, sessions: Object.create(null) }
+    }
     if (val.admissionIds !== undefined && !isValidHexIdArray(val.admissionIds)) {
       return { ok: false, sessions: Object.create(null) }
     }
-    if (val.pendingAdmissionIds !== undefined && !isValidHexIdArray(val.pendingAdmissionIds)) {
+    for (const bf of ['locked', 'coldStartLocked', 'faulted']) {
+      if (val[bf] !== undefined && typeof val[bf] !== 'boolean') {
+        return { ok: false, sessions: Object.create(null) }
+      }
+    }
+    if (
+      val.externalTransportStopConfirmed !== undefined
+      && val.externalTransportStopConfirmed !== null
+      && typeof val.externalTransportStopConfirmed !== 'boolean'
+    ) {
       return { ok: false, sessions: Object.create(null) }
     }
   }
@@ -216,12 +228,102 @@ export class HostQuotaStore {
     }
   }
 
-  _extractUsedFloor(raw) {
-    if (typeof raw !== 'string') return 0
-    const m = /"used"\s*:\s*(\d+)/.exec(raw)
-    if (!m) return 0
-    const n = Number(m[1])
-    return Number.isSafeInteger(n) && n >= 0 ? n : 0
+  readAuditSummarySync() {
+    const ids = new Set()
+    let exists = false
+    let readFault = false
+    let maxUsed = 0
+    let raw
+    try {
+      raw = readFileSync(this.auditFilePath, 'utf8')
+      exists = true
+    } catch (err) {
+      if (!err || err.code !== 'ENOENT') readFault = true
+      return { exists, readFault, count: 0, maxUsed: 0 }
+    }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (!isPlainObject(parsed)) {
+          readFault = true
+          continue
+        }
+        if (typeof parsed.admissionId === 'string' && ADMISSION_HEX_RE.test(parsed.admissionId.trim())) {
+          ids.add(parsed.admissionId.trim())
+        }
+        if (Number.isSafeInteger(parsed.used) && parsed.used >= 0 && parsed.used > maxUsed) {
+          maxUsed = parsed.used
+        }
+        if (Number.isSafeInteger(parsed.preservedUsed) && parsed.preservedUsed >= 0 && parsed.preservedUsed > maxUsed) {
+          maxUsed = parsed.preservedUsed
+        }
+      } catch {
+        readFault = true
+      }
+    }
+    return { exists, readFault, count: ids.size, maxUsed }
+  }
+
+  _extractUsedFloor(raw, { receiptSummary = null, auditSummary = null } = {}) {
+    let floor = 0
+    const bump = (v) => {
+      if (Number.isSafeInteger(v) && v > floor) floor = v
+    }
+    if (typeof raw === 'string') {
+      for (const m of raw.matchAll(/"used"\s*:\s*(\d+)/g)) {
+        bump(Number(m[1]))
+      }
+      try {
+        const parsed = JSON.parse(raw)
+        if (isPlainObject(parsed)) {
+          bump(parsed.used)
+          bump(parsed.recoveredUsedFloor)
+          if (Array.isArray(parsed.events)) {
+            for (const ev of parsed.events) {
+              if (ev && typeof ev === 'object') bump(ev.used)
+            }
+          }
+          if (Array.isArray(parsed.admissions)) {
+            const admIds = new Set()
+            for (const a of parsed.admissions) {
+              if (!a || typeof a !== 'object') continue
+              bump(a.used)
+              if (typeof a.admissionId === 'string' && ADMISSION_HEX_RE.test(a.admissionId.trim())) {
+                admIds.add(a.admissionId.trim())
+              }
+            }
+            bump(admIds.size)
+          }
+          const ctrlIds = new Set()
+          const scanCtrl = (obj) => {
+            if (!isPlainObject(obj)) return
+            for (const val of Object.values(obj)) {
+              if (!isPlainObject(val)) continue
+              for (const listKey of ['admissionIds', 'pendingAdmissionIds']) {
+                if (Array.isArray(val[listKey])) {
+                  for (const id of val[listKey]) {
+                    if (typeof id === 'string' && ADMISSION_HEX_RE.test(id.trim())) {
+                      ctrlIds.add(id.trim())
+                    }
+                  }
+                }
+              }
+            }
+          }
+          scanCtrl(parsed.controlledSessions)
+          scanCtrl(parsed.recoveredControlledSessions)
+          bump(ctrlIds.size)
+        }
+      } catch { /* raw regex max already applied */ }
+    }
+    const aud = auditSummary || this.readAuditSummarySync()
+    bump(aud?.count)
+    bump(aud?.maxUsed)
+    bump(receiptSummary?.count)
+    bump(receiptSummary?.maxUsed)
+    return floor
   }
 
   _readSidecarFaultSync() {
@@ -262,7 +364,7 @@ export class HostQuotaStore {
     }
   }
 
-  async load() {
+  async load({ receiptSummary = null } = {}) {
     this.corrupt = false
     this.corruptBackupPath = null
     this.corruptControlledUnverified = false
@@ -355,9 +457,13 @@ export class HostQuotaStore {
       ) {
         throw new Error('Invalid host quota ledger schema')
       }
+      const verifiedCtrl = extractVerifiedControlledSessionsFromObject(parsed)
+      if (!verifiedCtrl.ok) {
+        throw new Error('Invalid host quota controlledSessions schema')
+      }
       this.writeFault = Boolean(parsed.writeFault)
       this.writeFaultReason = this.writeFault && typeof parsed.writeFaultReason === 'string' ? parsed.writeFaultReason : null
-      const controlledSessions = sanitizeControlledSessions(parsed.controlledSessions)
+      const controlledSessions = verifiedCtrl.sessions
       if (!this.writeFault) this._recordTrustedIdentity(parsed.used)
       return {
         corrupt: false,
@@ -375,7 +481,7 @@ export class HostQuotaStore {
     } catch {
       this.corrupt = true
       this.lastWriteError = 'corrupt_quota_ledger'
-      const recoveredUsedFloor = this._extractUsedFloor(raw)
+      const recoveredUsedFloor = this._extractUsedFloor(raw, { receiptSummary })
       const verifiedCtrl = extractVerifiedControlledSessions(raw)
       this.corruptControlledUnverified = !verifiedCtrl.ok
       const hasRecoveredCtrl = verifiedCtrl.ok && Object.keys(verifiedCtrl.sessions).length > 0
@@ -595,23 +701,26 @@ export class HostQuotaStore {
    * Refuses if the original ledger is still unreadable on disk or if `reason` is empty.
    * Strictly preserves the maximum known historical `used` count (never zeroes prior usage).
    */
-  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false } = {}) {
+  async recoverLock({ reason, inMemoryUsed = 0, inMemoryBlocked = 0, inMemoryAdmissions = [], inMemoryControlledSessions = null, floorUsed = 0, limit = null, requireVerifiedControlled = false, receiptSummary = null } = {}) {
     const cleanReason = typeof reason === 'string' ? reason.trim().replace(/\s+/g, ' ').slice(0, 240) : ''
     if (cleanReason.length < 3) {
       return { ok: false, error: 'Recovery reason is required (at least 3 characters).' }
     }
+    const auditSummary = this.readAuditSummarySync()
     let diskRaw = null
     let diskUsed = 0
     let diskBlocked = 0
     let diskAdmissions = []
     let diskControlledSessions = Object.create(null)
     let needsBackup = false
+    let diskIsCorruptSentinel = false
     try {
       diskRaw = await readFile(this.filePath, 'utf8')
       try {
         const parsed = JSON.parse(diskRaw)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           if (parsed.corruptLocked === true) {
+            diskIsCorruptSentinel = true
             diskUsed = Number.isSafeInteger(parsed.recoveredUsedFloor) && parsed.recoveredUsedFloor >= 0 ? parsed.recoveredUsedFloor : 0
             diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
             if (parsed.recoveredControlledSessions !== undefined) {
@@ -626,20 +735,28 @@ export class HostQuotaStore {
               }
             }
           } else {
-            diskUsed = Number.isSafeInteger(parsed.used) && parsed.used >= 0 ? parsed.used : this._extractUsedFloor(diskRaw)
+            diskUsed = Math.max(
+              Number.isSafeInteger(parsed.used) && parsed.used >= 0 ? parsed.used : 0,
+              this._extractUsedFloor(diskRaw, { receiptSummary, auditSummary }),
+            )
             diskBlocked = Number.isSafeInteger(parsed.blocked) && parsed.blocked >= 0 ? parsed.blocked : 0
             diskAdmissions = sanitizeAdmissions(parsed.admissions)
-            diskControlledSessions = sanitizeControlledSessions(parsed.controlledSessions)
+            const verifiedDiskCtrl = extractVerifiedControlledSessionsFromObject(parsed)
+            if (verifiedDiskCtrl.ok) {
+              diskControlledSessions = verifiedDiskCtrl.sessions
+            } else {
+              needsBackup = true
+            }
           }
-          if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION || (parsed.corruptLocked !== true && (!Number.isSafeInteger(parsed.used) || !Array.isArray(parsed.events)))) {
+          if (parsed.schemaVersion !== HOST_QUOTA_SCHEMA_VERSION || (parsed.corruptLocked !== true && (!Number.isSafeInteger(parsed.used) || parsed.used < 0 || !Array.isArray(parsed.events)))) {
             needsBackup = true
           }
         } else {
-          diskUsed = this._extractUsedFloor(diskRaw)
+          diskUsed = this._extractUsedFloor(diskRaw, { receiptSummary, auditSummary })
           needsBackup = true
         }
       } catch {
-        diskUsed = this._extractUsedFloor(diskRaw)
+        diskUsed = this._extractUsedFloor(diskRaw, { receiptSummary, auditSummary })
         needsBackup = true
       }
     } catch (err) {
@@ -651,6 +768,7 @@ export class HostQuotaStore {
     let backupUsed = 0
     let backupPath = this.corruptBackupPath
     let backupControlledSessions = Object.create(null)
+    let backupRaw = null
     if (needsBackup) {
       if (diskRaw !== null) {
         const rawCtrl = extractVerifiedControlledSessions(diskRaw)
@@ -669,21 +787,42 @@ export class HostQuotaStore {
       }
     }
     if (backupPath) {
-      let bRaw = null
       try {
-        bRaw = await readFile(backupPath, 'utf8')
-        backupUsed = this._extractUsedFloor(bRaw)
+        backupRaw = await readFile(backupPath, 'utf8')
+        backupUsed = this._extractUsedFloor(backupRaw, { receiptSummary, auditSummary })
       } catch {
         if (requireVerifiedControlled) {
           return { ok: false, error: 'Corrupt backup ledger is unreadable; cannot safely recover controlled sessions.' }
         }
       }
-      if (bRaw !== null) {
-        const bCtrl = extractVerifiedControlledSessions(bRaw)
+      if (backupRaw !== null) {
+        const bCtrl = extractVerifiedControlledSessions(backupRaw)
         if (bCtrl.ok) {
           backupControlledSessions = mergeControlledSessionsMap(backupControlledSessions, bCtrl.sessions)
         } else if (requireVerifiedControlled) {
           return { ok: false, error: 'Corrupt backup ledger cannot be verified for unresolved controlled sessions; repair original ledger and reload.' }
+        }
+      }
+    }
+
+    if (requireVerifiedControlled) {
+      const sourceRaw = diskIsCorruptSentinel ? backupRaw : diskRaw
+      if (sourceRaw !== null) {
+        let sourceHasValidUsed = false
+        try {
+          const sourceObj = JSON.parse(sourceRaw)
+          sourceHasValidUsed = Boolean(isPlainObject(sourceObj) && Number.isSafeInteger(sourceObj.used) && sourceObj.used >= 0)
+        } catch {
+          sourceHasValidUsed = false
+        }
+        if (!sourceHasValidUsed) {
+          const hasAuditWitness = !auditSummary.readFault && auditSummary.exists && auditSummary.count > 0
+          const hasReceiptWitness = receiptSummary?.ok === true && receiptSummary.count > 0
+          const hasOwnerFloor = Number.isSafeInteger(floorUsed) && floorUsed > 0
+          const witnessOk = !auditSummary.readFault && receiptSummary?.ok !== false && (hasAuditWitness || hasReceiptWitness || hasOwnerFloor)
+          if (!witnessOk) {
+            return { ok: false, error: 'Quota ledger top-level used count is corrupt and witness history is insufficient; repair original ledger or supply verified floor.' }
+          }
         }
       }
     }
@@ -698,6 +837,10 @@ export class HostQuotaStore {
       diskUsed,
       backupUsed,
       sidecarUsed,
+      auditSummary.count,
+      auditSummary.maxUsed,
+      Number.isSafeInteger(receiptSummary?.count) && receiptSummary.count >= 0 ? receiptSummary.count : 0,
+      Number.isSafeInteger(receiptSummary?.maxUsed) && receiptSummary.maxUsed >= 0 ? receiptSummary.maxUsed : 0,
     )
     const preservedBlocked = Math.max(
       0,

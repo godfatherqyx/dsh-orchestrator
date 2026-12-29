@@ -538,6 +538,36 @@ export function compareArms(baselineSummary, orchestratorSummary, baselineCost =
   }
 }
 
+const MAX_DURABLE_ATTEMPT_OUTCOMES = 5000
+
+function isValidAttemptIdKey(v) {
+  return typeof v === 'string' && v.length > 0 && v.length <= 200 && v !== '__proto__' && v !== 'constructor' && v !== 'prototype'
+}
+
+function normalizeAttemptOutcome(outcome) {
+  if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return null
+  if (outcome.kind === 'abandoned') return { kind: 'abandoned' }
+  if (outcome.kind === 'conflict') return { kind: 'conflict' }
+  if (outcome.kind === 'committed' && Number.isSafeInteger(outcome.seq) && outcome.seq >= 0) {
+    return { kind: 'committed', seq: outcome.seq }
+  }
+  return null
+}
+
+function sanitizeAttemptOutcomes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out = Object.create(null)
+  let count = 0
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isValidAttemptIdKey(k)) continue
+    const norm = normalizeAttemptOutcome(v)
+    if (!norm) continue
+    out[k] = norm
+    count += 1
+  }
+  return count > 0 ? out : null
+}
+
 /** Durable atomic JSON store for live per-session Token & Cache telemetry. */
 export class TelemetryStore {
   constructor(options = {}) {
@@ -609,6 +639,7 @@ export class TelemetryStore {
               return Object.keys(out).length > 0 ? out : null
             }
             const archSigs = cleanSigs(val.foldedWalSignatures)
+            const archOutcomes = sanitizeAttemptOutcomes(val.attemptOutcomes)
             archivedLedgers[sid] = {
               updatedAt: num(val.updatedAt) || 0,
               prunedBuckets,
@@ -616,6 +647,7 @@ export class TelemetryStore {
               prunedStepCount: num(val.prunedStepCount),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
               ...(archSigs ? { foldedWalSignatures: archSigs } : {}),
+              ...(archOutcomes ? { attemptOutcomes: archOutcomes } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
               ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
               ...(val.cumulativeIncomplete ? { cumulativeIncomplete: true } : {}),
@@ -637,6 +669,7 @@ export class TelemetryStore {
               }
               return Object.keys(out).length > 0 ? out : null
             })()
+            const recOutcomes = sanitizeAttemptOutcomes(val.attemptOutcomes)
             const rec = {
               updatedAt: num(val.updatedAt) || Date.now(),
               steps: val.steps.slice(),
@@ -644,6 +677,7 @@ export class TelemetryStore {
               ...(val.prunedStepCount !== undefined ? { prunedStepCount: num(val.prunedStepCount) } : {}),
               ...(Array.isArray(val.foldedWalKeys) ? { foldedWalKeys: val.foldedWalKeys.filter((k) => typeof k === 'string') } : {}),
               ...(recSigs ? { foldedWalSignatures: recSigs } : {}),
+              ...(recOutcomes ? { attemptOutcomes: recOutcomes } : {}),
               ...(Array.isArray(val.foldedChildIds) ? { foldedChildIds: val.foldedChildIds.filter((c) => isValidSessionId(c)) } : {}),
               ...(val.cumulativeIncomplete || (!hasLedgerFields && val.steps.length >= this.maxStepsPerSession) ? { cumulativeIncomplete: true } : {}),
               ...(typeof val.parentSessionId === 'string' && val.parentSessionId ? { parentSessionId: val.parentSessionId } : {}),
@@ -765,6 +799,11 @@ export class TelemetryStore {
       try {
         item = JSON.parse(trimmed)
       } catch {
+        continue
+      }
+      if (item?.type === 'attempt_end' && isValidSessionId(item.sid) && isValidAttemptIdKey(item.attemptId)) {
+        const res = this._recordDurableAttemptOutcome(item.sid, item.attemptId, item.outcome)
+        if (res.changed) this._walConflictOrEnrichTouched = true
         continue
       }
       if (item?.type === 'enrich' && isValidSessionId(item.sid) && Number.isSafeInteger(item.seq) && item.patch && typeof item.patch === 'object') {
@@ -1053,6 +1092,73 @@ export class TelemetryStore {
    * closing a stream ledger before mutating durable `stream_close` records.
    * Checks ALL steps sharing `(sessionId, seq)` so ambiguity can never pick first-match.
    */
+  _getDurableAttemptOutcome(sessionId, attemptId) {
+    if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId)) return null
+    const liveRec = Object.hasOwn(this.data.sessions, sessionId) ? this.data.sessions[sessionId] : null
+    if (liveRec?.attemptOutcomes && Object.hasOwn(liveRec.attemptOutcomes, attemptId)) {
+      return liveRec.attemptOutcomes[attemptId]
+    }
+    const archRec = this.data.archivedLedgers && Object.hasOwn(this.data.archivedLedgers, sessionId)
+      ? this.data.archivedLedgers[sessionId]
+      : null
+    if (archRec?.attemptOutcomes && Object.hasOwn(archRec.attemptOutcomes, attemptId)) {
+      return archRec.attemptOutcomes[attemptId]
+    }
+    return null
+  }
+
+  _recordDurableAttemptOutcome(sessionId, attemptId, outcome) {
+    const norm = normalizeAttemptOutcome(outcome)
+    if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId) || !norm) {
+      return { changed: false, outcome: null }
+    }
+    if (!Object.hasOwn(this.data.sessions, sessionId)) {
+      this.data.sessions[sessionId] = { updatedAt: Date.now(), steps: [] }
+    }
+    const rec = this.data.sessions[sessionId]
+    if (!rec.attemptOutcomes || typeof rec.attemptOutcomes !== 'object') {
+      rec.attemptOutcomes = Object.create(null)
+    }
+    const prev = Object.hasOwn(rec.attemptOutcomes, attemptId) ? rec.attemptOutcomes[attemptId] : null
+    if (prev) {
+      if (prev.kind === 'conflict') return { changed: false, outcome: prev }
+      if (prev.kind === norm.kind && (norm.kind !== 'committed' || prev.seq === norm.seq)) {
+        return { changed: false, outcome: prev }
+      }
+      const next = { kind: 'conflict' }
+      rec.attemptOutcomes[attemptId] = next
+      return { changed: true, outcome: next }
+    }
+    const keys = Object.keys(rec.attemptOutcomes)
+    if (keys.length >= MAX_DURABLE_ATTEMPT_OUTCOMES) {
+      // Evict older committed outcomes first; preserve abandoned/conflict veto evidence.
+      const evictCandidate = keys.find((k) => rec.attemptOutcomes[k]?.kind === 'committed')
+      if (evictCandidate) delete rec.attemptOutcomes[evictCandidate]
+    }
+    rec.attemptOutcomes[attemptId] = norm
+    return { changed: true, outcome: norm }
+  }
+
+  _checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq) {
+    if (typeof attemptId !== 'string' || !attemptId) return null
+    const durable = this._getDurableAttemptOutcome(sessionId, attemptId)
+    if (durable) {
+      if (durable.kind === 'abandoned') return { ok: false, reason: 'ATTEMPT_ABANDONED' }
+      if (durable.kind === 'conflict') return { ok: false, reason: 'ATTEMPT_OUTCOME_CONFLICT' }
+      if (durable.kind === 'committed' && durable.seq !== seq) {
+        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+      }
+      return null
+    }
+    const aKey = this._attemptKey(sessionId, attemptId)
+    if (this._abandonedAttempts.has(aKey)) return { ok: false, reason: 'ATTEMPT_ABANDONED' }
+    const committedSeq = this._attemptCommittedSeq.get(aKey)
+    if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
+      return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
+    }
+    return null
+  }
+
   canLinkAdmissionToStep({ sessionId, seq, admissionId, reservationId = null, attemptId = null } = {}) {
     if (!isValidSessionId(sessionId) || !Number.isSafeInteger(seq) || seq < 0) {
       return { ok: false, reason: 'INVALID_TARGET' }
@@ -1060,14 +1166,8 @@ export class TelemetryStore {
     if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     }
-    if (typeof attemptId === 'string' && attemptId) {
-      const aKey = this._attemptKey(sessionId, attemptId)
-      if (this._abandonedAttempts.has(aKey)) return { ok: false, reason: 'ATTEMPT_ABANDONED' }
-      const committedSeq = this._attemptCommittedSeq.get(aKey)
-      if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
-        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
-      }
-    }
+    const attemptErr = this._checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq)
+    if (attemptErr) return attemptErr
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
     if (matches.length === 0) return { ok: false, reason: 'STEP_NOT_FOUND' }
@@ -1096,14 +1196,8 @@ export class TelemetryStore {
     if (typeof admissionId !== 'string' || !/^[0-9a-f]{64}$/.test(admissionId)) {
       return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     }
-    if (typeof attemptId === 'string' && attemptId) {
-      const aKey = this._attemptKey(sessionId, attemptId)
-      if (this._abandonedAttempts.has(aKey)) return { ok: false, reason: 'ATTEMPT_ABANDONED' }
-      const committedSeq = this._attemptCommittedSeq.get(aKey)
-      if (Number.isSafeInteger(committedSeq) && committedSeq !== seq) {
-        return { ok: false, reason: 'ATTEMPT_SEQ_MISMATCH' }
-      }
-    }
+    const attemptErr = this._checkAttemptOutcomeAgainstSeq(sessionId, attemptId, seq)
+    if (attemptErr) return attemptErr
     const cleanRid = typeof reservationId === 'string' && reservationId.trim() ? reservationId.trim() : null
     const rec = this.data.sessions?.[sessionId]
     const matches = rec && Array.isArray(rec.steps) ? rec.steps.filter((s) => s && s.seq === seq) : []
@@ -1180,10 +1274,18 @@ export class TelemetryStore {
    * Pairs `attemptId` with committed `(sessionId, seq)` or marks `abandoned` without billing.
    */
   recordAttemptStreamEnd({ sessionId, attemptId, outcome = null } = {}) {
-    if (!isValidSessionId(sessionId) || typeof attemptId !== 'string' || !attemptId) return null
+    if (!isValidSessionId(sessionId) || !isValidAttemptIdKey(attemptId)) return null
     const key = this._attemptKey(sessionId, attemptId)
-    if (!outcome || typeof outcome !== 'object') return null
-    if (outcome.kind === 'abandoned') {
+    const norm = normalizeAttemptOutcome(outcome)
+    if (!norm) return null
+    const durableRes = this._recordDurableAttemptOutcome(sessionId, attemptId, norm)
+    if (durableRes.changed) {
+      if (!this.newerVersionDetected) {
+        this._enqueueWalAppend(`${JSON.stringify({ type: 'attempt_end', sid: sessionId, attemptId, outcome: durableRes.outcome })}\n`)
+      }
+      this.scheduleSave()
+    }
+    if (norm.kind === 'abandoned') {
       this._attemptRouteMeta.delete(key)
       this._attemptCommittedSeq.delete(key)
       this._abandonedAttempts.add(key)
@@ -1193,17 +1295,17 @@ export class TelemetryStore {
       }
       return { kind: 'abandoned' }
     }
-    if (outcome.kind === 'committed' && Number.isSafeInteger(outcome.seq)) {
-      this._attemptCommittedSeq.set(key, outcome.seq)
+    if (norm.kind === 'committed') {
+      this._attemptCommittedSeq.set(key, norm.seq)
       this._capMap(this._attemptCommittedSeq, 500)
       const meta = this._attemptRouteMeta.get(key)
       if (meta) {
         this._attemptRouteMeta.delete(key)
-        this._backfillCommittedAttempt(sessionId, outcome.seq, meta)
+        this._backfillCommittedAttempt(sessionId, norm.seq, meta)
       }
-      return { kind: 'committed', seq: outcome.seq }
+      return { kind: 'committed', seq: norm.seq }
     }
-    return null
+    return durableRes.outcome
   }
 
   recordSessionEvent(session, event, roleHint = 'single', routeHint = null, meta = null) {

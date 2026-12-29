@@ -151,6 +151,7 @@ export class AdmissionReceiptLedger {
       }
       return prev
     }
+    const invalidRetryOf = rec.retryOf !== undefined && rec.retryOf !== null && !cleanStr(rec.retryOf, 200)
     const entry = {
       admissionId: rec.admissionId,
       reservationId: rec.reservationId,
@@ -160,7 +161,10 @@ export class AdmissionReceiptLedger {
       route: normRoute,
       usage: normUsage,
       ts: typeof rec.ts === 'number' ? rec.ts : Date.now(),
-      conflict: false,
+      conflict: invalidRetryOf,
+    }
+    if (invalidRetryOf) {
+      this.conflicts.push({ kind: 'invalid_retry_of', transportAttemptId: tid })
     }
     this.transportAttempts.set(tid, entry)
     let bucket = this.attemptsByAdmission.get(entry.admissionId)
@@ -224,7 +228,16 @@ export class AdmissionReceiptLedger {
     if (!HEX64.test(admissionId || '')) return { ok: false, reason: 'INVALID_ADMISSION_ID' }
     const adm = this.admissions.get(admissionId)
     if (!adm) return { ok: false, reason: 'UNKNOWN_ADMISSION' }
-    const cleanAttemptSid = cleanStr(sessionId)
+    if (sessionId !== undefined && sessionId !== null && !cleanStr(sessionId, 200)) {
+      return { ok: false, reason: 'INVALID_SESSION_ID' }
+    }
+    if (retryOf !== undefined && retryOf !== null && !cleanStr(retryOf, 200)) {
+      return { ok: false, reason: 'INVALID_RETRY_OF' }
+    }
+    if (intent !== undefined && intent !== null && !cleanStr(intent, 64)) {
+      return { ok: false, reason: 'INVALID_INTENT' }
+    }
+    const cleanAttemptSid = cleanStr(sessionId, 200)
     if (adm.sessionId && cleanAttemptSid && adm.sessionId !== cleanAttemptSid) {
       return { ok: false, reason: 'SESSION_MISMATCH' }
     }
